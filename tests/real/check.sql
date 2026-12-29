@@ -1,0 +1,11 @@
+CREATE TABLE t(id INTEGER PRIMARY KEY, a INT, b REAL, c TEXT);
+WITH RECURSIVE n(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM n WHERE i<5000) INSERT INTO t SELECT i, (i*7919)%1009, i/7.0, printf('row%05d', i) FROM n;
+CREATE INDEX ta ON t(a);
+SELECT count(*), sum(a), round(avg(b),6), min(c), max(c) FROM t;
+SELECT a, count(*) c FROM t GROUP BY a ORDER BY c DESC, a LIMIT 5;
+SELECT x.id, y.id FROM t x JOIN t y ON x.a=y.a AND x.id<y.id ORDER BY x.id, y.id LIMIT 5;
+SELECT id, sum(a) OVER (ORDER BY id ROWS 3 PRECEDING) FROM t WHERE id<8;
+UPDATE t SET a=a+1 WHERE id%3=0; DELETE FROM t WHERE a>900;
+SELECT count(*), sum(a), hex(substr(group_concat(c),1,12)) FROM t;
+SELECT json_extract('{"a":[1,2,{"b":3}]}','$.a[2].b'), upper('abc'), 'x' LIKE 'X', 7/2, 7%4, 1e3;
+PRAGMA integrity_check;
