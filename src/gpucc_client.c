@@ -17,7 +17,6 @@ static const char *const ENV_KEYS[] = {
     "GPUCC_TRACE",
     "GPUCC_NO_PCH",
     "GPUCC_MAX_PCHS",
-    "GPUCC_NO_COMP_PCH",
     "GPUCC_KEEP_ASM",
     "GPUCC_NO_INPROC_ASM",
     "GPUCC_NO_TAIL_SCHED",

@@ -383,6 +383,11 @@ __device__ __forceinline__ void parse_number_token(
         }
         if (lcnt >= 2) fl |= TF_LLONG;
         else if (lcnt == 1) fl |= TF_LONG;
+        // The type is the first that fits: int, long, long long. Only hex, octal and binary
+        // literals also try the unsigned ones (C99 6.4.4.1). The flags hold the result.
+        const bool is_dec = s[0] != '0' || len == 1;
+        if (lcnt == 0 && (v > 0xFFFFFFFFULL || (v > 0x7FFFFFFFULL && is_dec && !(fl & TF_UNSIGNED)))) fl |= TF_LONG;
+        if (v > 0x7FFFFFFFFFFFFFFFULL || (v > 0x7FFFFFFFULL && !is_dec && !(fl & (TF_LONG | TF_LLONG)))) fl |= TF_UNSIGNED;
         out_val = v;
         out_flags = fl;
     } else {

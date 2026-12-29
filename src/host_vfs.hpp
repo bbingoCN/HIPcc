@@ -146,7 +146,7 @@ struct RawByteVec {
 struct VfsIncReq {
     bool is_quoted;
     bool is_next;
-    bool pre_def;
+    bool leading;
     std::string rel;
 };
 
@@ -373,7 +373,7 @@ struct HostVfsBuilder {
     uint32_t cur_data_off = 0;
 
     std::vector<std::vector<int32_t>> file_direct_incs;
-    std::vector<std::vector<int32_t>> file_pre_def_incs;
+    std::vector<std::vector<int32_t>> file_leading_incs;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
     std::unordered_map<std::string, int32_t> angle_inc_cache;
@@ -494,6 +494,45 @@ struct HostVfsBuilder {
         return r;
     }
 
+    // Collects the `#` of every include at the start of a file, up to the first other
+    // directive or code. `#define pr_fmt` is let through: Linux files put it before their
+    // includes, and it only changes the text of log messages.
+    static void find_leading_includes(const char* p, const char* end, std::vector<const char*>& out) {
+        while (true) {
+            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
+            if (p >= end) return;
+            if (*p == '/' && p + 1 < end && p[1] == '*') {
+                p += 2;
+                while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
+                p += 2;
+                continue;
+            }
+            if (*p == '/' && p + 1 < end && p[1] == '/') {
+                while (p < end && *p != '\n') p++;
+                continue;
+            }
+            if (*p != '#') return;
+            const char* hash = p++;
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            const char* w = p;
+            while (p < end && ((*p >= 'a' && *p <= 'z') || *p == '_')) p++;
+            const size_t wn = (size_t)(p - w);
+            while (p < end && (*p == ' ' || *p == '\t')) p++;
+            const bool is_include = (wn == 7 && memcmp(w, "include", 7) == 0) || (wn == 12 && memcmp(w, "include_next", 12) == 0);
+            const bool is_pr_fmt  = wn == 6 && memcmp(w, "define", 6) == 0 && p + 6 < end && memcmp(p, "pr_fmt", 6) == 0 && (p[6] == '(' || p[6] == ' ' || p[6] == '\t');
+            if (is_include) {
+                if (p >= end || (*p != '"' && *p != '<')) return; // the name comes from a macro
+                const char close = (*p == '"') ? '"' : '>';
+                for (p++; p < end && *p != close && *p != '\n'; p++) {}
+                if (p >= end || *p != close) return;
+                p++;
+                out.push_back(hash);
+            } else if (is_pr_fmt) {
+                while (p < end && *p != '\n') p += (*p == '\\' && p + 1 < end) ? 2 : 1;
+            } else return;
+        }
+    }
+
     // ============================================================
     // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
     // ============================================================
@@ -501,8 +540,10 @@ struct HostVfsBuilder {
         reqs.clear();
         char* const base = buf;
         char* const end = buf + rd;
-        bool seen_def = false;
-        int  if_depth = 0;
+        // `#`s of the includes that nothing but comments and other includes precede.
+        std::vector<const char*> lead;
+        find_leading_includes(base, end, lead);
+        size_t next_lead = 0;
 
         auto handle_hash = [&](const char* hp) {
             const char* b = hp;
@@ -523,27 +564,7 @@ struct HostVfsBuilder {
             } else if (p + 7 <= le && memcmp(p, "include", 7) == 0 &&
                        (p + 7 == le || p[7] == ' ' || p[7] == '\t' || p[7] == '\r' || p[7] == '<' || p[7] == '"')) {
                 p += 7;
-            } else {
-                if (p + 6 <= le && memcmp(p, "define", 6) == 0 && (p + 6 == le || p[6] == ' ' || p[6] == '\t' || p[6] == '\r')) {
-                    // `#define pr_fmt(...)` is Linux's printk prefix macro (only affects log prefix strings;
-                    // TU redefines pr_fmt at its own epoch after PCH state, NEVER changes header ABI/types!)
-                    const char* m = p + 6;
-                    while (m < le && (*m == ' ' || *m == '\t' || *m == '\r')) m++;
-                    bool is_pr_fmt = (m + 6 <= le && memcmp(m, "pr_fmt", 6) == 0 &&
-                                      (m + 6 == le || m[6] == '(' || m[6] == ' ' || m[6] == '\t' || m[6] == '\r'));
-                    if (!is_pr_fmt) seen_def = true;
-                } else if (p + 5 <= le && memcmp(p, "undef", 5) == 0 && (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r')) {
-                    seen_def = true;
-                } else if ((p + 2 <= le && memcmp(p, "if", 2) == 0 && (p + 2 == le || p[2] == ' ' || p[2] == '\t' || p[2] == '\r' || p[2] == '(')) ||
-                           (p + 5 <= le && memcmp(p, "ifdef", 5) == 0 && (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r')) ||
-                           (p + 6 <= le && memcmp(p, "ifndef", 6) == 0 && (p + 6 == le || p[6] == ' ' || p[6] == '\t' || p[6] == '\r'))) {
-                    if_depth++;
-                } else if (p + 5 <= le && memcmp(p, "endif", 5) == 0 &&
-                           (p + 5 == le || p[5] == ' ' || p[5] == '\t' || p[5] == '\r' || p[5] == '/')) {
-                    if (if_depth > 0) if_depth--;
-                }
-                return;
-            }
+            } else return;
             while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
             if (p >= le) return;
             char open_ch = *p;
@@ -553,7 +574,9 @@ struct HostVfsBuilder {
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
             if (!ne || ne == ns) return;
-            reqs.push_back({open_ch == '"', is_next, (!seen_def && if_depth == 0), std::string(ns, (size_t)(ne - ns))});
+            bool is_lead = next_lead < lead.size() && lead[next_lead] == hp;
+            if (is_lead) next_lead++;
+            reqs.push_back({open_ch == '"', is_next, is_lead, std::string(ns, (size_t)(ne - ns))});
         };
 
         size_t i = 0;
@@ -929,7 +952,7 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
-        file_pre_def_incs.emplace_back();
+        file_leading_incs.emplace_back();
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
@@ -1015,7 +1038,7 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
-        file_pre_def_incs.emplace_back();
+        file_leading_incs.emplace_back();
         path_to_id[vpath] = id;
         return id;
     }
@@ -1146,20 +1169,24 @@ struct HostVfsBuilder {
             std::vector<int32_t> resolved_all, resolved_pre;
             resolved_all.reserve(rq_vec.size());
             resolved_pre.reserve(rq_vec.size());
+            bool lead_ok = true;
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 int64_t ref = req_ref[i][r];
                 int32_t target = (ref <= -2) ? job_fid[(size_t)(-2 - ref)] : (int32_t)ref;
+                if (target < 0 && rq_vec[r].leading) lead_ok = false; // the sequence ends at a missing file
                 if (target >= 0) {
                     resolved_all.push_back(target);
-                    if (rq_vec[r].pre_def) resolved_pre.push_back(target);
+                    if (rq_vec[r].leading && lead_ok) resolved_pre.push_back(target);
                 }
             }
             file_direct_incs[fid] = std::move(resolved_all);
-            file_pre_def_incs[fid] = std::move(resolved_pre);
+            file_leading_incs[fid] = std::move(resolved_pre);
         }
     }
 
-    // Ultra-Fast Parallel Memoized Strict-Subset Subsystem-Aware Composite Multi-PCH Discovery (<3ms!)
+    // Chooses which headers to compile once and share. A header may depend on everything
+    // included before it (types, macros such as GCC's GTY()), so only an identical leading
+    // sequence of includes is shared, never a header on its own.
     void plan_multi_pch(
         const std::vector<int32_t>& tu_fids,
         const std::vector<int32_t>& force_fids,
@@ -1173,411 +1200,98 @@ struct HostVfsBuilder {
         if (max_pchs == 0 || tu_fids.size() < 16 || files.empty()) return;
 
         const uint32_t nf = (uint32_t)files.size();
-        const uint32_t W = (nf + 63u) / 64u;
-        auto compute_closure = [&](const std::vector<int32_t>& roots, uint64_t* out_bs) {
-            memset(out_bs, 0, sizeof(uint64_t) * W);
-            std::vector<int32_t> stk = roots;
+        const uint32_t nt = (uint32_t)tu_fids.size();
+
+        // Prefix tree over the include sequences: a node is one sequence.
+        struct Node {
+            int32_t               hdr;
+            uint32_t              parent;
+            uint64_t              bytes;    // size of all files the sequence pulls in
+            std::vector<uint64_t> closure;  // those files, one bit each
+            std::vector<uint32_t> tus;      // files that start with the sequence
+            std::unordered_map<int32_t, uint32_t> kids;
+        };
+        std::vector<Node> nodes(1);
+        std::vector<int32_t> stk;
+        auto add_closure = [&](Node& n, const std::vector<int32_t>& roots, bool count) {
+            stk = roots;
             while (!stk.empty()) {
                 int32_t u = stk.back(); stk.pop_back();
                 if (u < 0 || (uint32_t)u >= nf) continue;
-                uint64_t mask = 1ULL << ((uint32_t)u & 63u);
-                if (out_bs[(uint32_t)u >> 6] & mask) continue;
-                out_bs[(uint32_t)u >> 6] |= mask;
-                for (int32_t v : file_direct_incs[u]) {
-                    if (v >= 0 && (uint32_t)v < nf && !(out_bs[(uint32_t)v >> 6] & (1ULL << ((uint32_t)v & 63u))))
-                        stk.push_back(v);
-                }
+                uint64_t& w = n.closure[(uint32_t)u >> 6];
+                const uint64_t bit = 1ULL << ((uint32_t)u & 63u);
+                if (w & bit) continue;
+                w |= bit;
+                if (count) n.bytes += files[u].data_len;
+                for (int32_t v : file_direct_incs[u]) stk.push_back(v);
             }
         };
+        nodes[0].hdr = -1; nodes[0].parent = 0; nodes[0].bytes = 0;
+        nodes[0].closure.assign((nf + 63u) / 64u, 0);
+        add_closure(nodes[0], force_fids, false); // -include files come first and are shared separately
 
-        std::vector<uint64_t> forced_bs(W, 0);
-        compute_closure(force_fids, forced_bs.data());
-
-        const uint32_t nt = (uint32_t)tu_fids.size();
-        std::vector<uint32_t> direct_freq(nf, 0);
-        std::vector<uint64_t> direct_pos_sum(nf, 0);
-        std::vector<int32_t> uniq_hdr_slot(nf, -1);
-        std::vector<int32_t> uniq_hdrs;
-        uniq_hdrs.reserve(1024);
         for (uint32_t t = 0; t < nt; t++) {
-            int32_t tfid = tu_fids[t];
-            const auto& pin = file_pre_def_incs[tfid];
-            for (size_t pos = 0; pos < pin.size(); pos++) {
-                int32_t h = pin[pos];
-                if (h >= 0 && (uint32_t)h < nf) {
-                    direct_pos_sum[h] += (uint64_t)pos;
-                    if (direct_freq[h]++ == 0) {
-                        uniq_hdr_slot[h] = (int32_t)uniq_hdrs.size();
-                        uniq_hdrs.push_back(h);
-                    }
+            uint32_t cur = 0;
+            for (int32_t h : file_leading_incs[tu_fids[t]]) {
+                // The file still includes the header itself, so its include guard has to skip it.
+                if (files[h].guard_hash == 0) break;
+                auto it = nodes[cur].kids.find(h);
+                if (it != nodes[cur].kids.end()) cur = it->second;
+                else {
+                    const uint32_t id = (uint32_t)nodes.size();
+                    nodes.emplace_back();
+                    Node& n = nodes.back();
+                    n.hdr = h; n.parent = cur; n.bytes = nodes[cur].bytes; n.closure = nodes[cur].closure;
+                    add_closure(n, {h}, true);
+                    nodes[cur].kids.emplace(h, id);
+                    cur = id;
                 }
+                nodes[cur].tus.push_back(t);
             }
         }
 
-        const size_t nh = uniq_hdrs.size();
-        std::vector<uint64_t> hdr_closures(nh * W, 0);
-        global_vfs_pool().parallel_for(nh, [&](size_t idx) {
-            int32_t h = uniq_hdrs[idx];
-            uint64_t* bs = hdr_closures.data() + idx * W;
-            compute_closure({h}, bs);
-            for (uint32_t w = 0; w < W; w++) bs[w] &= ~forced_bs[w];
-        }, 8);
-
-        std::vector<uint64_t> tu_pre_bs((size_t)nt * W, 0);
-        global_vfs_pool().parallel_for(nt, [&](size_t t) {
-            int32_t tfid = tu_fids[t];
-            uint64_t* dst = tu_pre_bs.data() + t * W;
-            for (int32_t h : file_pre_def_incs[tfid]) {
-                if (h >= 0 && (uint32_t)h < nf) {
-                    int32_t sl = uniq_hdr_slot[h];
-                    if (sl >= 0) {
-                        const uint64_t* src = hdr_closures.data() + (size_t)sl * W;
-                        for (uint32_t w = 0; w < W; w++) dst[w] |= src[w];
-                    }
-                }
-            }
-        }, 64);
-
-        auto bitset_bytes = [&](const uint64_t* bs) -> uint64_t {
-            uint64_t cb = 0;
-            for (uint32_t w = 0; w < W; w++) {
-                uint64_t bits = bs[w];
-                while (bits) {
-                    uint32_t b = (uint32_t)__builtin_ctzll(bits);
-                    uint32_t fid = (w << 6) + b;
-                    if (fid < nf) cb += files[fid].data_len;
-                    bits &= bits - 1;
-                }
-            }
-            return cb;
-        };
-        auto delta_bytes = [&](const uint64_t* add_bs, const uint64_t* cur_bs) -> uint64_t {
-            uint64_t cb = 0;
-            for (uint32_t w = 0; w < W; w++) {
-                uint64_t bits = add_bs[w] & ~cur_bs[w];
-                while (bits) {
-                    uint32_t b = (uint32_t)__builtin_ctzll(bits);
-                    uint32_t fid = (w << 6) + b;
-                    if (fid < nf) cb += files[fid].data_len;
-                    bits &= bits - 1;
-                }
-            }
-            return cb;
-        };
-        auto is_subset = [W](const uint64_t* sub, const uint64_t* sup) -> bool {
-            for (uint32_t w = 0; w < W; w++) {
-                if (sub[w] & ~sup[w]) return false;
-            }
-            return true;
-        };
-
-        // Candidate anchors: pure include-guarded, directly #included by >= min_df TUs, >= min_cb closure
-        // NO artificial 64-cap! Deduplicate identical closure bitsets so subsystem headers (net/sock.h,
-        // linux/netdevice.h, linux/pci.h, acpi/acpi.h, linux/blkdev.h, FFmpeg codec headers) are NEVER dropped!
-        const uint32_t min_df = (nt >= 256) ? 4u : 3u;
-        const uint64_t min_cb = (force_fids.empty() ? 24576ULL : 65536ULL);
-        struct Cand { int32_t fid; uint64_t cbytes; uint64_t score; uint64_t bs_hash; double avg_pos; const uint64_t* bs; };
-        std::vector<Cand> raw_cands;
-        raw_cands.reserve(512);
-        for (uint32_t h = 0; h < nf; h++) {
-            if (direct_freq[h] < min_df) continue;
-            if (forced_bs[h >> 6] & (1ULL << (h & 63u))) continue;
-            if (files[h].guard_hash == 0) continue;
-            int32_t sl = uniq_hdr_slot[h];
-            if (sl < 0) continue;
-            const uint64_t* bs = hdr_closures.data() + (size_t)sl * W;
-            uint64_t cb = bitset_bytes(bs);
-            if (cb < min_cb) continue;
-            uint32_t hw = h >> 6;
-            uint64_t hm = 1ULL << (h & 63u);
-            uint32_t freq = 0;
-            for (uint32_t t = 0; t < nt; t++) {
-                if (tu_pre_bs[(size_t)t * W + hw] & hm) freq++;
-            }
-            if (freq < min_df) continue;
-            uint64_t bsh = 14695981039346656037ULL;
-            for (uint32_t w = 0; w < W; w++) { bsh ^= bs[w]; bsh *= 1099511628211ULL; }
-            double apos = (double)direct_pos_sum[h] / (double)direct_freq[h];
-            raw_cands.push_back({(int32_t)h, cb, (uint64_t)freq * cb, bsh, apos, bs});
-        }
-        std::sort(raw_cands.begin(), raw_cands.end(), [&](const Cand& a, const Cand& b) {
-            if (a.score != b.score) return a.score > b.score;
-            return direct_freq[a.fid] > direct_freq[b.fid];
-        });
-        // Deduplicate exact-identical closures (keep highest-direct_freq representative)
-        std::vector<Cand> cands;
-        cands.reserve(raw_cands.size());
-        std::unordered_map<uint64_t, std::vector<size_t>> bs_buckets;
-        bs_buckets.reserve(raw_cands.size() * 2 + 16);
-        for (const auto& rc : raw_cands) {
-            bool dup = false;
-            auto it = bs_buckets.find(rc.bs_hash);
-            if (it != bs_buckets.end()) {
-                for (size_t prev : it->second) {
-                    if (cands[prev].cbytes == rc.cbytes && memcmp(cands[prev].bs, rc.bs, sizeof(uint64_t) * W) == 0) {
-                        dup = true;
-                        break;
-                    }
-                }
-            }
-            if (!dup) {
-                bs_buckets[rc.bs_hash].push_back(cands.size());
-                cands.push_back(rc);
-                if (cands.size() >= 512) break;
-            }
-        }
-
-        const bool allow_composite = (getenv("GPUCC_NO_COMP_PCH") == nullptr);
-        const uint64_t min_pch_gain = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
-
+        const uint64_t min_bytes = force_fids.empty() ? 24576ULL : 65536ULL;
+        const uint64_t max_bytes = 10ULL * 1024 * 1024;
+        const uint64_t min_gain  = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
         std::vector<uint64_t> tu_saved(nt, 0);
-        std::vector<bool> used_seed(cands.size(), false);
-        std::vector<uint64_t> cand_gains(cands.size(), 0);
-        std::vector<uint64_t> comp_bs(W, 0);
-
-        // Track already-built PCH bitsets/bytes/groups so subsequent iterations can ALSO extend
-        // any existing PCH[p] with a complementary subsystem header (e.g. security.h + module.h + pci.h,
-        // or net/sock.h + net/tcp.h + module.h) even when single headers are smaller than tu_saved[t]!
-        std::vector<std::vector<uint64_t>> pch_bs_list;
-        std::vector<uint64_t>              pch_bytes_list;
-        pch_bs_list.reserve(max_pchs);
-        pch_bytes_list.reserve(max_pchs);
 
         for (uint32_t k = 0; k < max_pchs; k++) {
-            // 1. Evaluate all single-header seeds in parallel
-            global_vfs_pool().parallel_for(cands.size(), [&](size_t ci) {
-                if (used_seed[ci]) { cand_gains[ci] = 0; return; }
-                uint64_t gain = 0;
-                uint64_t cb = cands[ci].cbytes;
-                const uint64_t* cbs = cands[ci].bs;
-                uint32_t aw = (uint32_t)cands[ci].fid >> 6;
-                uint64_t am = 1ULL << ((uint32_t)cands[ci].fid & 63u);
-                for (uint32_t t = 0; t < nt; t++) {
-                    if (cb <= tu_saved[t]) continue;
-                    const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
-                    if (!(tbs[aw] & am)) continue;
-                    if (is_subset(cbs, tbs)) gain += (cb - tu_saved[t]);
-                }
-                cand_gains[ci] = gain;
-            }, 8);
-
-            int best_ci = -1;
-            int best_base_p = -1;
+            uint32_t best = 0;
             uint64_t best_gain = 0;
-            for (size_t ci = 0; ci < cands.size(); ci++) {
-                if (!used_seed[ci] && cand_gains[ci] > best_gain) {
-                    best_gain = cand_gains[ci];
-                    best_ci = (int)ci;
-                }
+            for (uint32_t i = 1; i < (uint32_t)nodes.size(); i++) {
+                const Node& n = nodes[i];
+                if (n.tus.size() < 3 || n.bytes < min_bytes || n.bytes > max_bytes) continue;
+                uint64_t gain = 0;
+                for (uint32_t t : n.tus) if (n.bytes > tu_saved[t]) gain += n.bytes - tu_saved[t];
+                if (gain > best_gain) { best_gain = gain; best = i; }
             }
+            if (best == 0 || best_gain < min_gain) break;
 
-            // 2. Hierarchical Existing-PCH Extension: test PCH[p] U {cands[ci]} for every existing PCH p!
-            if (allow_composite && !pch_bs_list.empty()) {
-                const uint32_t np = (uint32_t)pch_bs_list.size();
-                // Group TUs currently assigned to each existing PCH p
-                std::vector<std::vector<uint32_t>> owners(np);
-                for (uint32_t t = 0; t < nt; t++) {
-                    int8_t pid = plan.tu_pch_id[t];
-                    if (pid >= 0 && (uint32_t)pid < np) owners[(uint32_t)pid].push_back(t);
-                }
-                struct ExtTask { uint32_t p; size_t ci; };
-                std::vector<ExtTask> tasks;
-                tasks.reserve(np * 32);
-                for (uint32_t p = 0; p < np; p++) {
-                    if (owners[p].size() < 12 || plan.anchor_groups[p].size() >= 6) continue;
-                    if (pch_bytes_list[p] >= (9ULL * 1024 * 1024)) continue; // keep well within P_SYMS/P_TYPES!
-                    const uint64_t* pbs = pch_bs_list[p].data();
-                    // Pick top 24 candidates that appear in >= 8 owner TUs and aren't already in pbs
-                    std::vector<std::pair<uint32_t, size_t>> top_c;
-                    top_c.reserve(64);
-                    for (size_t ci = 0; ci < cands.size(); ci++) {
-                        int32_t hf = cands[ci].fid;
-                        uint32_t aw = (uint32_t)hf >> 6;
-                        uint64_t am = 1ULL << ((uint32_t)hf & 63u);
-                        if (pbs[aw] & am) continue;
-                        uint32_t cnt = 0;
-                        for (uint32_t t : owners[p]) {
-                            if (tu_pre_bs[(size_t)t * W + aw] & am) cnt++;
-                        }
-                        if (cnt >= 8u) top_c.push_back({cnt, ci});
-                    }
-                    if (top_c.size() > 24) {
-                        std::partial_sort(top_c.begin(), top_c.begin() + 24, top_c.end(),
-                                          [](const auto& a, const auto& b) { return a.first > b.first; });
-                        top_c.resize(24);
-                    }
-                    for (const auto& tc : top_c) tasks.push_back({p, tc.second});
-                }
-                if (!tasks.empty()) {
-                    std::vector<uint64_t> task_gains(tasks.size(), 0);
-                    global_vfs_pool().parallel_for(tasks.size(), [&](size_t ti) {
-                        uint32_t p = tasks[ti].p;
-                        size_t ci  = tasks[ti].ci;
-                        const uint64_t* pbs = pch_bs_list[p].data();
-                        uint64_t add_b = delta_bytes(cands[ci].bs, pbs);
-                        if (add_b < 65536ULL) return;
-                        uint64_t ub = pch_bytes_list[p] + add_b;
-                        if (ub > (10ULL * 1024 * 1024)) return;
-                        uint32_t aw = (uint32_t)cands[ci].fid >> 6;
-                        uint64_t am = 1ULL << ((uint32_t)cands[ci].fid & 63u);
-                        const uint64_t* cbs = cands[ci].bs;
-                        uint64_t g = 0;
-                        uint32_t cnt = 0;
-                        for (uint32_t t : owners[p]) {
-                            if (ub <= tu_saved[t]) continue;
-                            const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
-                            if (!(tbs[aw] & am)) continue;
-                            if (is_subset(cbs, tbs)) {
-                                g += (ub - tu_saved[t]);
-                                cnt++;
-                            }
-                        }
-                        if (cnt >= 8u) task_gains[ti] = g;
-                    }, 8);
-                    for (size_t ti = 0; ti < tasks.size(); ti++) {
-                        if (task_gains[ti] > best_gain) {
-                            best_gain   = task_gains[ti];
-                            best_base_p = (int)tasks[ti].p;
-                            best_ci     = (int)tasks[ti].ci;
-                        }
-                    }
-                }
-            }
+            std::vector<int32_t> seq;
+            for (uint32_t i = best; i != 0; i = nodes[i].parent) seq.push_back(nodes[i].hdr);
+            std::reverse(seq.begin(), seq.end());
 
-            if (best_ci < 0 || best_gain < min_pch_gain) break;
-
-            // Initialize composite PCH k (either from single seed OR from existing PCH[best_base_p] + best_ci!)
-            std::vector<int32_t> comp_fids;
-            uint64_t comp_bytes = 0;
-            if (best_base_p >= 0) {
-                comp_fids = plan.anchor_groups[(size_t)best_base_p];
-                comp_fids.push_back(cands[best_ci].fid);
-                memcpy(comp_bs.data(), pch_bs_list[(size_t)best_base_p].data(), sizeof(uint64_t) * W);
-                uint64_t add_b = delta_bytes(cands[best_ci].bs, comp_bs.data());
-                for (uint32_t w = 0; w < W; w++) comp_bs[w] |= cands[best_ci].bs[w];
-                comp_bytes = pch_bytes_list[(size_t)best_base_p] + add_b;
-            } else {
-                comp_fids.push_back(cands[best_ci].fid);
-                memcpy(comp_bs.data(), cands[best_ci].bs, sizeof(uint64_t) * W);
-                comp_bytes = cands[best_ci].cbytes;
-            }
-            uint64_t comp_gain = best_gain;
-
-            // Collect ALL TUs matching comp_bs with comp_bytes > tu_saved[t]
-            std::vector<uint32_t> match_tus;
-            match_tus.reserve(nt);
-            for (uint32_t t = 0; t < nt; t++) {
-                if (comp_bytes <= tu_saved[t]) continue;
-                const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
-                bool ok = true;
-                for (int32_t hf : comp_fids) {
-                    if (!(tbs[(uint32_t)hf >> 6] & (1ULL << ((uint32_t)hf & 63u)))) { ok = false; break; }
-                }
-                if (ok && is_subset(comp_bs.data(), tbs)) match_tus.push_back(t);
-            }
-            // Recompute exact comp_gain across ALL matching TUs (extension may also benefit TUs outside owners[p]!)
-            comp_gain = 0;
-            for (uint32_t t : match_tus) comp_gain += (comp_bytes - tu_saved[t]);
-
-            // Greedily augment with additional pure-guarded headers while strictly increasing total byte savings!
-            if (allow_composite && match_tus.size() >= 8) {
-                while (comp_fids.size() < 6 && comp_bytes < (9ULL * 1024 * 1024)) {
-                    global_vfs_pool().parallel_for(cands.size(), [&](size_t ci) {
-                        int32_t hf = cands[ci].fid;
-                        uint32_t aw = (uint32_t)hf >> 6;
-                        uint64_t am = 1ULL << ((uint32_t)hf & 63u);
-                        if (comp_bs[aw] & am) { cand_gains[ci] = 0; return; }
-                        uint64_t add_b = delta_bytes(cands[ci].bs, comp_bs.data());
-                        if (add_b < 65536ULL) { cand_gains[ci] = 0; return; }
-                        uint64_t ub = comp_bytes + add_b;
-                        if (ub > (10ULL * 1024 * 1024)) { cand_gains[ci] = 0; return; }
-                        uint64_t ug = 0;
-                        uint32_t ucnt = 0;
-                        const uint64_t* cbs = cands[ci].bs;
-                        for (uint32_t t : match_tus) {
-                            if (ub <= tu_saved[t]) continue;
-                            const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
-                            if (!(tbs[aw] & am)) continue;
-                            if (is_subset(cbs, tbs)) {
-                                ug += (ub - tu_saved[t]);
-                                ucnt++;
-                            }
-                        }
-                        cand_gains[ci] = (ucnt >= 6u) ? ug : 0ULL;
-                    }, 8);
-
-                    int aug_ci = -1;
-                    uint64_t aug_gain = comp_gain;
-                    for (size_t ci = 0; ci < cands.size(); ci++) {
-                        if (cand_gains[ci] > aug_gain) {
-                            aug_gain = cand_gains[ci];
-                            aug_ci = (int)ci;
-                        }
-                    }
-                    if (aug_ci < 0 || aug_gain < comp_gain + (comp_gain >> 6) + 524288ULL) break;
-
-                    int32_t hf = cands[aug_ci].fid;
-                    uint64_t add_b = delta_bytes(cands[aug_ci].bs, comp_bs.data());
-                    for (uint32_t w = 0; w < W; w++) comp_bs[w] |= cands[aug_ci].bs[w];
-                    comp_bytes += add_b;
-                    comp_gain = aug_gain;
-                    comp_fids.push_back(hf);
-
-                    std::vector<uint32_t> next_tus;
-                    next_tus.reserve(match_tus.size());
-                    uint32_t aw = (uint32_t)hf >> 6;
-                    uint64_t am = 1ULL << ((uint32_t)hf & 63u);
-                    const uint64_t* cbs = cands[aug_ci].bs;
-                    for (uint32_t t : match_tus) {
-                        const uint64_t* tbs = tu_pre_bs.data() + (size_t)t * W;
-                        if ((tbs[aw] & am) && is_subset(cbs, tbs)) next_tus.push_back(t);
-                    }
-                    match_tus.swap(next_tus);
-                    if (match_tus.size() < 8) break;
-                }
-            }
-
-            if (best_base_p < 0 && comp_fids.size() == 1) used_seed[best_ci] = true;
-
-            if (comp_fids.size() > 1) {
-                std::sort(comp_fids.begin(), comp_fids.end(), [&](int32_t a, int32_t b) {
-                    double pa = direct_freq[a] ? ((double)direct_pos_sum[a] / (double)direct_freq[a]) : 1e9;
-                    double pb = direct_freq[b] ? ((double)direct_pos_sum[b] / (double)direct_freq[b]) : 1e9;
-                    return pa < pb;
-                });
-            }
-
-            int8_t pid = (int8_t)plan.anchor_fids.size();
-            plan.anchor_fids.push_back(comp_fids[0]);
-            plan.anchor_groups.push_back(comp_fids);
-            pch_bs_list.push_back(comp_bs);
-            pch_bytes_list.push_back(comp_bytes);
-
+            const int8_t pid = (int8_t)plan.anchor_fids.size();
             uint32_t cnt = 0;
-            for (uint32_t t : match_tus) {
-                if (comp_bytes <= tu_saved[t]) continue;
-                tu_saved[t] = comp_bytes;
+            for (uint32_t t : nodes[best].tus) {
+                if (nodes[best].bytes <= tu_saved[t]) continue;
+                tu_saved[t] = nodes[best].bytes;
                 plan.tu_pch_id[t] = pid;
                 cnt++;
             }
-            std::string vpath = "/__gpucc_pch_" + std::to_string((int)pid) + ".c";
-            std::string vsrc;
-            std::string trace_names;
-            for (size_t hi = 0; hi < comp_fids.size(); hi++) {
-                int32_t hf = comp_fids[hi];
-                std::string apath(paths_buf.c_str() + files[hf].path_off, files[hf].path_len);
-                vsrc += "#include \"" + apath + "\"\n";
-                if (getenv("GPUCC_TRACE")) {
-                    if (hi > 0) trace_names += " + ";
-                    size_t sl = apath.rfind("/include/");
-                    trace_names += (sl != std::string::npos) ? apath.substr(sl + 9) : apath;
-                }
+            std::string vsrc, names;
+            for (int32_t h : seq) {
+                std::string path(paths_buf.c_str() + files[h].path_off, files[h].path_len);
+                vsrc += "#include \"" + path + "\"\n";
+                if (!names.empty()) names += " + ";
+                names += path.substr(path.rfind('/') + 1);
             }
-            int32_t sfid = add_virtual_file(vpath, vsrc);
-            plan.synth_fids.push_back(sfid);
+            plan.anchor_fids.push_back(seq[0]);
+            plan.anchor_groups.push_back(std::move(seq));
+            plan.synth_fids.push_back(add_virtual_file("/__gpucc_pch_" + std::to_string((int)pid) + ".c", vsrc));
             if (getenv("GPUCC_TRACE")) {
                 fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
-                        (int)pid, trace_names.c_str(), comp_bytes / 1024.0, comp_gain / 1048576.0, cnt);
+                        (int)pid, names.c_str(), nodes[best].bytes / 1024.0, best_gain / 1048576.0, cnt);
             }
         }
     }

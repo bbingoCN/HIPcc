@@ -90,6 +90,9 @@ struct DeclScratchHdr {
     uint32_t           is_hdr_only;
 };
 
+// Members a worker can hold while it parses nested structs.
+static constexpr uint32_t FIELD_STACK_CAP = 4096u;
+
 struct DeclScratch {
     uint32_t           field_sp;
     uint32_t           param_sp;
@@ -103,7 +106,7 @@ struct DeclScratch {
     uint32_t           max_deferred_structs;
     uint32_t           cur_tu_id;
     uint32_t           is_hdr_only;
-    FieldRec           field_stack[2048];
+    FieldRec           field_stack[FIELD_STACK_CAP];
     FuncParamRec       param_stack[256];
 
     __device__ __forceinline__ void init(
@@ -2277,7 +2280,8 @@ __device__ inline bool layout_struct_fields_dev(
         if (field_align_ov > fal) fal = field_align_ov;
         if (pack_align > 0 && fal > pack_align) fal = pack_align;
         uint32_t fsz = ft.size;
-        if (fal > max_align) max_align = fal;
+        // Padding bit-fields do not raise the alignment of the struct.
+        if (fal > max_align && !(field_is_padding(f) && f.bit_width != 0)) max_align = fal;
 
         if (is_union) {
             f.offset = 0;
@@ -2299,6 +2303,8 @@ __device__ inline bool layout_struct_fields_dev(
                         total_bit = unit_start_bit + unit_bits;
                     }
                     uint32_t base_byte = (total_bit / unit_bits) * (unit_bits / 8);
+                    // Packed fields may cross a unit; address them from the byte they start in.
+                    if (total_bit + bw > base_byte * 8 + unit_bits) base_byte = total_bit / 8;
                     f.offset = base_byte;
                     f.bit_offset = (uint8_t)(total_bit - base_byte * 8);
                     total_bit += bw;
@@ -2682,14 +2688,31 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
     return true;
 }
 
+// Upper bound for the members of the struct body `{ lb ... rb }`: its separators
+// outside nested brackets.
+__device__ inline uint32_t count_struct_members(const TokenStreamSoA& ts, uint32_t lb, uint32_t rb) {
+    uint32_t n = 1u;
+    for (uint32_t p = lb + 1u; p < rb; p++) {
+        uint8_t k = __ldg(ts.d_kind + p);
+        if (k == TK_SEMI || k == TK_COMMA) n++;
+        else if (k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK) {
+            uint32_t m = __ldg(ts.d_match + p);
+            if (m != UINT32_MAX && m < rb) p = m; // unmatched: count what is inside too
+        }
+    }
+    return n;
+}
+
 static __device__ __noinline__ void parse_struct_body_fields_dev(
     const TokenStreamSoA& ts, const DeferredStructDef& def, TuEnv& env, DeclScratchHdr* ds)
 {
     TokCursor cur{&ts, def.lbrace + 1u, def.rbrace + 1u, ds};
     uint32_t fmark = ds ? ds->field_sp : 0;
-    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
+    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : FIELD_STACK_CAP)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
-    uint32_t max_lf = (fcap < 256u) ? fcap : 256u;
+    uint32_t want  = count_struct_members(ts, def.lbrace, def.rbrace);
+    if (want > fcap) atomicOr(&env.overflow, 1u << TBL_FIELDS);
+    uint32_t max_lf = (fcap < want) ? fcap : want;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
     int nf = 0;
@@ -3033,11 +3056,13 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
     cur.pos++; // consume '{'
 
     // Collect fields in per-worker VRAM scratchpad (zero 8KB stack array!)
-    // Adaptive slice sizes support 25+ nested anonymous structs/unions (e.g. Linux `struct slab`) while keeping 256 top-level fields!
     uint32_t fmark = ds ? ds->field_sp : 0;
-    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : 2048u)) : 0u;
+    uint32_t fcap_tot = ds ? (ds->field_cap ? ds->field_cap : (ds->is_hdr_only ? 0u : FIELD_STACK_CAP)) : 0u;
     uint32_t fcap  = (ds && fmark < fcap_tot) ? (fcap_tot - fmark) : 0u;
-    uint32_t want  = (depth <= 1) ? 256u : ((depth <= 3) ? 128u : 64u);
+    uint32_t lb    = cur.pos - 1u;
+    uint32_t rb    = cur.ts->d_match ? cur.ts->d_match[lb] : UINT32_MAX;
+    uint32_t want  = (rb != UINT32_MAX) ? count_struct_members(*cur.ts, lb, rb) : 256u;
+    if (want > fcap && ds && !ds->is_hdr_only) atomicOr(&env.overflow, 1u << TBL_FIELDS);
     uint32_t max_lf = (fcap < want) ? fcap : want;
     FieldRec* fbase_ptr = ds ? (ds->fbuf ? ds->fbuf : (ds->is_hdr_only ? nullptr : ((DeclScratch*)ds)->field_stack)) : nullptr;
     FieldRec* lfields = fbase_ptr ? (fbase_ptr + fmark) : nullptr;
@@ -4085,6 +4110,21 @@ __device__ inline void write_data_scalar(TuEnv& env, uint32_t data_off, uint32_t
     }
 }
 
+// Initializes one member of the struct at `struct_off`, bit-field or not.
+static __device__ __noinline__ void emit_global_field_init(TokCursor& cur, TuEnv& env, uint32_t struct_off, const FieldRec& f, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
+    if (f.bit_width == 0) {
+        emit_global_init(cur, env, struct_off + f.offset, f.type_id, depth, target_sec, ltabs);
+        return;
+    }
+    const bool braced = cur.match(TK_LBRACE);
+    GlobalInitVal v = eval_global_scalar_init(cur, env, depth, ltabs);
+    if (braced) { cur.match(TK_COMMA); cur.match(TK_RBRACE); }
+    uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
+    uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
+    uint32_t off = struct_off + f.offset, fsz = env.types[f.type_id].size;
+    for (uint32_t b = 0; b < fsz && off + b < env.data_cap; b++) env.data[off + b] |= (uint8_t)(bits >> (b * 8));
+}
+
 static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth, uint8_t target_sec, const LocalTypedefTable* ltabs) {
     if (depth > 16) return;
     ensure_type_complete(env, cur.ts, tid, cur.dscr, 0);
@@ -4184,7 +4224,7 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
             if (elem_is_flat_struct) {
                 for (uint32_t k = 0; k < et.members_count; k++) {
                     const FieldRec& f = env.fields[et.members_start + k];
-                    if (f.bit_width > 0 || !ty_is_int(env.types[f.type_id])) { elem_is_flat_struct = false; break; }
+                    if (f.bit_width > 0 || field_is_padding(f) || !ty_is_int(env.types[f.type_id])) { elem_is_flat_struct = false; break; }
                 }
             }
             uint32_t idx = 0;
@@ -4425,18 +4465,11 @@ static __device__ __noinline__ void emit_global_init(TokCursor& cur, TuEnv& env,
                     }
                     cur.match(TK_ASSIGN);
                 }
+                while (fidx < t.members_count && field_is_padding(env.fields[t.members_start + fidx])) fidx++;
                 if (fidx < t.members_count) {
                     const FieldRec& f = env.fields[t.members_start + fidx];
-                    if (f.bit_width > 0) {
-                        GlobalInitVal v = eval_global_scalar_init(cur, env, depth + 1, ltabs);
-                        uint64_t mask = (f.bit_width >= 64) ? ~0ULL : ((1ULL << f.bit_width) - 1ULL);
-                        uint64_t bits = ((uint64_t)v.ival & mask) << f.bit_offset;
-                        uint32_t fsz = env.types[f.type_id].size;
-                        for (uint32_t b = 0; b < fsz && data_off + f.offset + b < env.data_cap; b++) {
-                            env.data[data_off + f.offset + b] |= (uint8_t)((bits >> (b * 8)) & 0xFF);
-                        }
-                    } else if (!try_fast_int(data_off + f.offset, f.type_id)) {
-                        emit_global_init(cur, env, data_off + f.offset, f.type_id, depth + 1, target_sec, ltabs);
+                    if (f.bit_width > 0 || !try_fast_int(data_off + f.offset, f.type_id)) {
+                        emit_global_field_init(cur, env, data_off, f, depth + 1, target_sec, ltabs);
                     }
                     fidx++;
                 } else {
@@ -4985,14 +5018,14 @@ __device__ inline void run_tu_decl_pass_dev(
                     if (sid < 0) {
                         SymRec sr{};
                         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
-                        sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
+                        sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link; sr.declared_static = (dflags & SF_STATIC) ? 1 : 0;
                         sr.section = fsec; sr.is_defined = 1;
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                         sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
                         sid = tu_add_sym(env, env.sym_hash, sr);
                     } else {
                         env.syms[sid].type_id = decl_tid;
-                        env.syms[sid].linkage = link;
+                        env.syms[sid].linkage = tu_merge_func_linkage(env.syms[sid], (dflags & SF_STATIC) != 0, link);
                         env.syms[sid].section = fsec;
                         env.syms[sid].is_defined = 1;
                         if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
@@ -5021,6 +5054,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         if (is_empty_stub) {
                             env.syms[sid].is_inline_asm = 3;
                         }
+                        if (n_jobs >= job_cap_lim) env.overflow |= 1u << TBL_JOBS;
                         if (n_jobs < job_cap_lim) {
                             FuncJob& fj = my_jobs[n_jobs++];
                             memset(&fj, 0, sizeof(fj));
@@ -5043,7 +5077,7 @@ __device__ inline void run_tu_decl_pass_dev(
                         SymRec sr{};
                         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                         sr.type_id = decl_tid; sr.kind = SYM_FUNC;
-                        sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
+                        sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN); sr.declared_static = (dflags & SF_STATIC) ? 1 : 0;
                         sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
                         sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                         sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
@@ -5057,7 +5091,7 @@ __device__ inline void run_tu_decl_pass_dev(
                             env.syms[sid].alias_off = dattr.alias_off;
                             env.syms[sid].alias_len = dattr.alias_len;
                             env.syms[sid].is_defined = 1;
-                            if (!(dflags & SF_STATIC)) env.syms[sid].linkage = LINK_GLOBAL;
+                            env.syms[sid].linkage = tu_merge_func_linkage(env.syms[sid], (dflags & SF_STATIC) != 0, LINK_GLOBAL);
                         }
                         if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                     }
@@ -6693,7 +6727,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                 for (uint32_t k = 0; k < et.members_count; k++) {
                     const FieldRec& f = env.fields[et.members_start + k];
                     const TypeRec& ft = env.types[f.type_id];
-                    if (f.bit_width > 0 || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
+                    if (f.bit_width > 0 || field_is_padding(f) || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
                         f_ok = false; break;
                     }
                     ws.foff[k] = f.offset; ws.fkind[k] = ft.kind; ws.fsz[k] = (uint8_t)ft.size;
@@ -6859,6 +6893,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                             break;
                         }
                     }
+                    while (ws.gs_fidx < ws.gs_nfields && field_is_padding(env.fields[ws.gs_fstart + ws.gs_fidx])) ws.gs_fidx++;
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
@@ -6892,7 +6927,7 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec, nullptr);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -7009,7 +7044,7 @@ __device__ inline void warp_flush_func_batch_inline(
                             SymRec sr{};
                             sr.name_hash = h; sr.name_off = o; sr.name_len = l;
                             sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC;
-                            sr.linkage = (qf & SF_STATIC) ? LINK_STATIC : LINK_EXTERN;
+                            sr.linkage = (qf & SF_STATIC) ? LINK_STATIC : LINK_EXTERN; sr.declared_static = (qf & SF_STATIC) ? 1 : 0;
                             sr.section = SEC_UNDEF; sr.is_defined = 0;
                             sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
                             sr.val = (int64_t)didx;
@@ -7034,14 +7069,14 @@ __device__ inline void warp_flush_func_batch_inline(
                             if (s < 0) {
                                 SymRec sr{};
                                 sr.name_hash = h; sr.name_off = o; sr.name_len = l;
-                                sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC; sr.linkage = link;
+                                sr.type_id = UINT32_MAX; sr.kind = SYM_FUNC; sr.linkage = link; sr.declared_static = (qf & SF_STATIC) ? 1 : 0;
                                 sr.section = SEC_TEXT; sr.is_defined = 1;
                                 sr.is_weak = (qf & SF_WEAK) ? 1 : 0;
                                 sr.val = (int64_t)didx;
                                 s = tu_add_sym(env, env.sym_hash, sr);
                             } else {
                                 if (env.syms[s].type_id == UINT32_MAX) deferred_arr[(uint32_t)env.syms[s].val].skip = 1;
-                                env.syms[s].type_id = UINT32_MAX; env.syms[s].linkage = link;
+                                env.syms[s].type_id = UINT32_MAX; env.syms[s].linkage = tu_merge_func_linkage(env.syms[s], (qf & SF_STATIC) != 0, link);
                                 env.syms[s].section = SEC_TEXT; env.syms[s].is_defined = 1;
                                 if (qf & SF_WEAK) env.syms[s].is_weak = 1;
                                 env.syms[s].val = (int64_t)didx;
@@ -7056,6 +7091,7 @@ __device__ inline void warp_flush_func_batch_inline(
                                     env.syms[s].is_inline_asm = 3;
                                 }
                                 uint32_t jslot = UINT32_MAX;
+                                if (io_n_jobs >= jlim) env.overflow |= 1u << TBL_JOBS;
                                 if (io_n_jobs < jlim) {
                                     jslot = io_n_jobs++;
                                     FuncJob& fj = my_jobs[jslot];
@@ -7141,6 +7177,7 @@ __device__ inline void warp_flush_func_batch_inline(
     uint32_t job_mask = __ballot_sync(0xFFFFFFFFu, need_job);
     uint32_t my_jrank = __popc(job_mask & below);
     uint32_t my_jslot = (need_job && (base_job + my_jrank < jlim)) ? (base_job + my_jrank) : UINT32_MAX;
+    if (need_job && my_jslot == UINT32_MAX) atomicOr(&env.overflow, 1u << TBL_JOBS);
 
     // ALL 32 LANES write SymRec (only non-zero fields!), FuncJob, and DeferredFuncDecl IN PARALLEL!
     if (sym_ok) {
@@ -7155,6 +7192,7 @@ __device__ inline void warp_flush_func_batch_inline(
             dst.type_id    = UINT32_MAX;
             dst.kind       = SYM_FUNC;
             dst.linkage    = link;
+            dst.declared_static = (qflags & SF_STATIC) ? 1 : 0;
             dst.section    = (end_kind == 1) ? SEC_UNDEF : SEC_TEXT;
             dst.is_defined = (end_kind == 2) ? 1 : 0;
             dst.is_weak    = (qflags & SF_WEAK) ? 1 : 0;
@@ -7163,7 +7201,7 @@ __device__ inline void warp_flush_func_batch_inline(
             // Earlier prototype upgraded to definition!
             if (dst.type_id == UINT32_MAX) deferred_arr[(uint32_t)dst.val].skip = 1;
             dst.type_id    = UINT32_MAX;
-            dst.linkage    = ((qflags & SF_STATIC) || is_gnu_ext_inl) ? LINK_STATIC : LINK_GLOBAL;
+            dst.linkage    = tu_merge_func_linkage(dst, (qflags & SF_STATIC) != 0, is_gnu_ext_inl ? LINK_STATIC : LINK_GLOBAL);
             dst.section    = SEC_TEXT;
             dst.is_defined = 1;
             if (qflags & SF_WEAK) dst.is_weak = 1;
@@ -10025,6 +10063,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             break;
                         }
                     }
+                    while (ws.gs_fidx < ws.gs_nfields && field_is_padding(env.fields[ws.gs_fstart + ws.gs_fidx])) ws.gs_fidx++;
                     if (ws.gs_fidx >= ws.gs_nfields) break;
                     const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                     const TypeRec& ft = env.types[f.type_id];
@@ -10058,7 +10097,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                         }
                     }
                     ws.gs_pure_lit = 0u;
-                    emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                    emit_global_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec, nullptr);
                     ws.gs_fidx++;
                     if (!cur.match(TK_COMMA)) break;
                 }
@@ -10337,7 +10376,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             if (sid < 0) {
                                 SymRec sr{};
                                 sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
-                                sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link;
+                                sr.type_id = decl_tid; sr.kind = SYM_FUNC; sr.linkage = link; sr.declared_static = (dflags & SF_STATIC) ? 1 : 0;
                                 sr.section = fsec; sr.is_defined = 1;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                                 sr.asm_name_off = asm_off; sr.asm_name_len = asm_len;
@@ -10348,7 +10387,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     env.syms[sid].val = 0;
                                 }
                                 env.syms[sid].type_id = decl_tid;
-                                env.syms[sid].linkage = link;
+                                env.syms[sid].linkage = tu_merge_func_linkage(env.syms[sid], (dflags & SF_STATIC) != 0, link);
                                 env.syms[sid].section = fsec;
                                 env.syms[sid].is_defined = 1;
                                 if (dflags & SF_WEAK) env.syms[sid].is_weak = 1;
@@ -10370,7 +10409,8 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 bool is_empty_stub = (!(dflags & SF_WEAK) && tlen == 2 &&
                                                       __ldg(ts.d_kind + body_s) == TK_LBRACE && __ldg(ts.d_kind + body_e) == TK_RBRACE);
                                 if (is_empty_stub) env.syms[sid].is_inline_asm = 3;
-                                if (n_jobs < job_cap_lim) {
+                                if (n_jobs >= job_cap_lim) env.overflow |= 1u << TBL_JOBS;
+                        if (n_jobs < job_cap_lim) {
                                     FuncJob& fj = my_jobs[n_jobs++];
                                     fj.tu_id = td.tu_id; fj.sym_id = (uint32_t)sid; fj.type_id = decl_tid;
                                     fj.body_start = body_s; fj.body_end = body_e; fj.tok_len = tlen;
@@ -10386,7 +10426,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                 SymRec sr{};
                                 sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
                                 sr.type_id = decl_tid; sr.kind = SYM_FUNC;
-                                sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN);
+                                sr.linkage = (dflags & SF_STATIC) ? LINK_STATIC : ((dattr.alias_len > 0) ? LINK_GLOBAL : LINK_EXTERN); sr.declared_static = (dflags & SF_STATIC) ? 1 : 0;
                                 sr.section = SEC_UNDEF; sr.is_defined = (dattr.alias_len > 0) ? 1 : 0;
                                 sr.is_weak = (dflags & SF_WEAK) ? 1 : 0;
                                 sr.is_alias = (dattr.alias_len > 0) ? 1 : 0;
@@ -10400,7 +10440,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                     env.syms[sid].alias_off = dattr.alias_off;
                                     env.syms[sid].alias_len = dattr.alias_len;
                                     env.syms[sid].is_defined = 1;
-                                    if (!(dflags & SF_STATIC)) env.syms[sid].linkage = LINK_GLOBAL;
+                                    env.syms[sid].linkage = tu_merge_func_linkage(env.syms[sid], (dflags & SF_STATIC) != 0, LINK_GLOBAL);
                                 }
                                 if (asm_len > 0) { env.syms[sid].asm_name_off = asm_off; env.syms[sid].asm_name_len = asm_len; }
                             }
@@ -10600,6 +10640,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                     break;
                                                 }
                                             }
+                                            while (ws.gs_fidx < ws.gs_nfields && field_is_padding(env.fields[ws.gs_fstart + ws.gs_fidx])) ws.gs_fidx++;
                                             if (ws.gs_fidx >= ws.gs_nfields) break;
                                             const FieldRec& f = env.fields[ws.gs_fstart + ws.gs_fidx];
                                             const TypeRec& ft = env.types[f.type_id];
@@ -10633,7 +10674,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                                 }
                                             }
                                             ws.gs_pure_lit = 0u;
-                                            emit_global_init(cur, env, ws.st_doff + f.offset, f.type_id, 1, ws.st_vsec);
+                                            emit_global_field_init(cur, env, ws.st_doff, f, 1, ws.st_vsec, nullptr);
                                             ws.gs_fidx++;
                                             if (!cur.match(TK_COMMA)) break;
                                         }
@@ -10668,7 +10709,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                                         for (uint32_t k = 0; k < et.members_count; k++) {
                                             const FieldRec& f = env.fields[et.members_start + k];
                                             const TypeRec& ft = env.types[f.type_id];
-                                            if (f.bit_width > 0 || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
+                                            if (f.bit_width > 0 || field_is_padding(f) || (!ty_is_int(ft) && !ty_is_float(ft)) || ft.size == 0 || ft.size > 8) {
                                                 f_ok = false; break;
                                             }
                                             ws.foff[k]  = f.offset;

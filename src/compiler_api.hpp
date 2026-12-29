@@ -108,6 +108,8 @@ inline bool write_gnu_ar_archive(
 }
 
 struct CompiledObjResult {
+    std::string error;               // set when a file could not be compiled; no objects are written
+    uint32_t    error_tu = 0;        // index of that file in the batch
     std::vector<uint8_t> elf_buf;
     uint8_t* pinned_buf = nullptr;   // optional caller-owned cudaMallocHost buffer!
     size_t   pinned_cap = 0;

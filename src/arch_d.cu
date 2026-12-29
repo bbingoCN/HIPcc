@@ -4064,6 +4064,10 @@ __global__ void k_par_local_static_init(
     }
 }
 
+// IR reserved for one function, at 6 ops per token. The arena is sized from the
+// same estimate, so this only bounds a single function.
+static constexpr uint32_t MAX_FUNC_IR = 4u * 1024u * 1024u;
+
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
 __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     TokenStreamSoA ts,
@@ -4136,7 +4140,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         FuncJob& fj = d_jobs[jid];
 
         uint32_t est_ir = fj.tok_len * 6u + 1536u;
-        if (est_ir > 512 * 1024u) est_ir = 512 * 1024u;
+        if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
             fj.error_code = -99;
@@ -4201,7 +4205,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         const FuncJob& fj = d_jobs[pd.jid];
         uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
         uint32_t est_ir = c_tlen * 6u + 1536u;
-        if (est_ir > 256 * 1024u) est_ir = 256 * 1024u;
+        if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
             cr.abort_flag = 1u;
@@ -4995,16 +4999,45 @@ void gpu_arch_d_release_pool() {
     g_arch_d_pool.release_all();
 }
 
-void gpu_build_multi_pch(
+static const char* const TU_TABLE_NAMES[TBL_COUNT] = {
+    "types", "struct fields", "parameters", "symbols", "read-only data", "data", "data relocations", "generated names", "functions", "IR operations", "bytes of code", "relocations", "nested code levels"
+};
+
+// Capacity multiplier per TuTable, raised for the tables that turned out too small.
+struct TableScale {
+    // The IR, code and relocation buffers are shared by the whole batch and already large.
+    static constexpr uint32_t MAX_STACK = 4u;
+    static uint32_t max_of(uint32_t t) { return t == TBL_STACK ? MAX_STACK : (t >= TBL_IR) ? 8u : 64u; }
+    uint32_t mul[TBL_COUNT];
+    TableScale() { for (uint32_t& m : mul) m = 1u; }
+    // Returns the name of a table that is already at its maximum, or nullptr.
+    const char* grow(uint32_t full) {
+        for (uint32_t t = 0; t < TBL_COUNT; t++) {
+            if (!(full & (1u << t))) continue;
+            if (mul[t] >= max_of(t)) return TU_TABLE_NAMES[t];
+            mul[t] *= (t >= TBL_IR) ? 2u : 4u;
+        }
+        return nullptr;
+    }
+    void trace(const char* what, uint32_t full) const {
+        if (!getenv("GPUCC_TRACE")) return;
+        for (uint32_t t = 0; t < TBL_COUNT; t++)
+            if (full & (1u << t)) fprintf(stderr, "[TRACE] %s: table of %s was full, retrying with x%u\n", what, TU_TABLE_NAMES[t], mul[t]);
+    }
+};
+
+// Builds the shared headers once; returns the full tables as a TuTable bit mask.
+static uint32_t build_multi_pch_once(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
     uint32_t compile_flags,
     GpuPchContext& out_pch,
-    double& out_ms)
+    double& out_ms,
+    const TableScale& scale)
 {
     out_ms = 0.0;
     uint32_t K = (uint32_t)synth_pch_fids.size();
-    if (K == 0) return;
+    if (K == 0) return 0u;
     auto t0 = std::chrono::high_resolution_clock::now();
 
     std::vector<TuDesc> h_ptus(K);
@@ -5025,16 +5058,16 @@ void gpu_build_multi_pch(
     uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
     bool small_pch = (avg_pch_toks < 60000u);
     bool wide_pch  = (!small_pch && K >= 8u);
-    const uint32_t P_TYPES  = small_pch ? 8192  : (wide_pch ? 32768 : 49152);
-    const uint32_t P_FIELDS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
-    const uint32_t P_PARAMS = small_pch ? 16384 : (wide_pch ? 65536 : 98304);
-    const uint32_t P_SYMS   = small_pch ? 8192  : (wide_pch ? 36864 : 49152);
-    const uint32_t P_RODATA = small_pch ? (64 * 1024) : (256 * 1024);
-    const uint32_t P_DATA   = small_pch ? (64 * 1024) : (256 * 1024);
-    const uint32_t P_DRELOC = small_pch ? 2048  : 8192;
-    const uint32_t P_SYNTH  = small_pch ? (16 * 1024) : (64 * 1024);
+    const uint32_t P_TYPES  = scale.mul[TBL_TYPES] * (small_pch ? 8192  : (wide_pch ? 32768 : 49152));
+    const uint32_t P_FIELDS = scale.mul[TBL_FIELDS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
+    const uint32_t P_PARAMS = scale.mul[TBL_PARAMS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
+    const uint32_t P_SYMS   = scale.mul[TBL_SYMS] * (small_pch ? 8192  : (wide_pch ? 36864 : 49152));
+    const uint32_t P_RODATA = scale.mul[TBL_RODATA] * (small_pch ? (64 * 1024) : (256 * 1024));
+    const uint32_t P_DATA   = scale.mul[TBL_DATA] * (small_pch ? (64 * 1024) : (256 * 1024));
+    const uint32_t P_DRELOC = scale.mul[TBL_DRELOCS] * (small_pch ? 2048  : 8192);
+    const uint32_t P_SYNTH  = scale.mul[TBL_SYNTH] * (small_pch ? (16 * 1024) : (64 * 1024));
     const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (64 * 1024);
-    const uint32_t P_JOBS   = small_pch ? 4096  : (wide_pch ? 20480 : 24576);
+    const uint32_t P_JOBS   = scale.mul[TBL_JOBS] * (small_pch ? 4096  : (wide_pch ? 20480 : 24576));
 
     auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
     size_t off_types   = 0;
@@ -5176,8 +5209,9 @@ void gpu_build_multi_pch(
 
     std::vector<TuEnv> hp_post(K);
     CUDA_CHECK(cudaMemcpy(hp_post.data(), out_pch.d_pch_envs, sizeof(TuEnv) * K, cudaMemcpyDeviceToHost));
-    uint32_t max_syms = 0;
+    uint32_t max_syms = 0, full = 0;
     for (uint32_t k = 0; k < K; k++) {
+        full |= tu_full_tables(hp_post[k]);
         if (hp_post[k].num_syms > max_syms) max_syms = hp_post[k].num_syms;
     }
     // Defer copying 40-50MB pch_ts.d_src to host until rare Full-GAS fallback actually needs it (0ms on 100% of builds!)
@@ -5194,6 +5228,7 @@ void gpu_build_multi_pch(
                 K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
         fflush(stderr);
     }
+    return full;
 }
 
 void gpu_release_multi_pch(GpuPchContext& p) {
@@ -5213,14 +5248,55 @@ void gpu_release_multi_pch(GpuPchContext& p) {
     p.num_pchs = 0;
 }
 
-void gpu_run_backend_arch_d(
+void gpu_build_multi_pch(
+    const GpuVfs& vfs,
+    const std::vector<int32_t>& synth_pch_fids,
+    uint32_t compile_flags,
+    GpuPchContext& out_pch,
+    double& out_ms)
+{
+    TableScale scale;
+    while (uint32_t full = build_multi_pch_once(vfs, synth_pch_fids, compile_flags, out_pch, out_ms, scale)) {
+        if (const char* t = scale.grow(full)) {
+            fprintf(stderr, "gpucc: error: shared headers: too many %s\n", t);
+            exit(1);
+        }
+        scale.trace("shared headers", full);
+        gpu_release_multi_pch(out_pch);
+    }
+}
+
+// Finds a live function that has no complete machine code.
+__global__ void k_find_failed_func(const FuncJob* d_jobs, uint32_t num_jobs, uint32_t* d_first) {
+    uint32_t j = blockIdx.x * blockDim.x + threadIdx.x;
+    if (j >= num_jobs) return;
+    const FuncJob& fj = d_jobs[j];
+    if (fj.func_flags & (16u | 64u)) return; // dead (live duplicates already copied its code), or assembled on the host
+    if (fj.error_code != 0 || fj.code_len == 0u) atomicMin(d_first, j);
+}
+struct FailedFunc { uint32_t tu_id, tokens; int32_t error_code; char name[128]; };
+__global__ void k_describe_func(const FuncJob* d_jobs, const TuEnv* d_envs, const char* d_src, uint32_t jid, FailedFunc* d_out) {
+    const FuncJob& fj = d_jobs[jid];
+    const TuEnv& env = d_envs[fj.tu_id];
+    const SymRec& s = env.syms[fj.sym_id];
+    const char* nm = tu_str_ptr(env, d_src, s.name_off);
+    uint32_t n = (s.name_len < 127u) ? s.name_len : 127u;
+    for (uint32_t i = 0; i < n; i++) d_out->name[i] = nm[i];
+    d_out->name[n] = 0;
+    d_out->tu_id = fj.tu_id; d_out->tokens = fj.tok_len; d_out->error_code = fj.error_code;
+}
+
+// Compiles the batch once; returns the full tables as a TuTable bit mask, in
+// which case `out` holds no objects.
+static uint32_t run_backend_arch_d_once(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
     CompiledObjResult& out,
     uint32_t compile_flags,
     const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id)
+    const int8_t* d_tu_pch_id,
+    const TableScale& scale)
 {
     ArchDPool& P = g_arch_d_pool;
     P.init_events();
@@ -5233,16 +5309,16 @@ void gpu_run_backend_arch_d(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
-    const uint32_t MAX_TYPES_TU   = single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_FIELDS_TU  = single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_PARAMS_TU  = single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384));
-    const uint32_t MAX_SYMS_TU    = single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192));
-    const uint32_t MAX_RODATA_TU  = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024));
-    const uint32_t MAX_DATA_TU    = single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024));
-    const uint32_t MAX_DRELOC_TU  = single_giant ? 65536 : (heavy_tu ? 16384 : 4096);
-    const uint32_t MAX_SYNTH_TU   = single_giant ? (1024 * 1024) : (64 * 1024);
+    const uint32_t MAX_TYPES_TU   = scale.mul[TBL_TYPES] * (single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_FIELDS_TU  = scale.mul[TBL_FIELDS] * (single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_PARAMS_TU  = scale.mul[TBL_PARAMS] * (single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_SYMS_TU    = scale.mul[TBL_SYMS] * (single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_RODATA_TU  = scale.mul[TBL_RODATA] * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
+    const uint32_t MAX_DATA_TU    = scale.mul[TBL_DATA] * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
+    const uint32_t MAX_DRELOC_TU  = scale.mul[TBL_DRELOCS] * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
+    const uint32_t MAX_SYNTH_TU   = scale.mul[TBL_SYNTH] * (single_giant ? (1024 * 1024) : (64 * 1024));
     const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
-    const uint32_t MAX_JOBS_TU    = wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096);
+    const uint32_t MAX_JOBS_TU    = scale.mul[TBL_JOBS] * (wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
     FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
@@ -5290,6 +5366,7 @@ void gpu_run_backend_arch_d(
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
+        e.stack_bytes     = GPU_STACK_BYTES * scale.mul[TBL_STACK];
     }
     CUDA_CHECK(cudaMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, cudaMemcpyHostToDevice));
 
@@ -5365,7 +5442,7 @@ void gpu_run_backend_arch_d(
 
     bool tr = (getenv("GPUCC_TRACE") != nullptr);
     // Start background pinned-host alloc NOW (all PCH + Frontend + ArchDPool cudaMallocs are DONE -> zero lock contention!)
-    if (out.start_bg_pin) out.start_bg_pin();
+    if (out.start_bg_pin) { out.start_bg_pin(); out.start_bg_pin = nullptr; }
     // Phase 3: Optional Multi-PCH Clone (~2ms) + LPT Work-Stealing Decl Pass (non-atomic/non-volatile!)
     if (tr) {
         double setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - be_t0).count();
@@ -5753,6 +5830,14 @@ void gpu_run_backend_arch_d(
         cudaEventDestroy(se_6); cudaEventDestroy(se_c1); cudaEventDestroy(se_c2);
     }
 
+    auto full_tables = [&]() -> uint32_t {
+        CUDA_CHECK(cudaMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, cudaMemcpyDeviceToHost));
+        uint32_t full = 0;
+        for (const TuEnv& e : h_envs) full |= tu_full_tables(e);
+        return full;
+    };
+    if (uint32_t full = full_tables()) return full;
+
     // Clear sym_hash_ro right before ParseIR (Sort/ConstEval benefited from L1-cached read-only sym_hash!)
     k_clear_sym_hash_ro<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus);
 
@@ -5773,14 +5858,17 @@ void gpu_run_backend_arch_d(
         exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
-    uint64_t max_ir_cap      = (gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024);
+    exact_ir_need *= scale.mul[TBL_IR];
+    exact_rel_need *= scale.mul[TBL_RELOCS];
+    uint64_t max_ir_cap      = scale.mul[TBL_IR] * ((gpu_dev_info().vram_bytes >= (20ULL << 30)) ? (256ULL * 1024 * 1024) : (144ULL * 1024 * 1024));
     uint32_t IR_ARENA_CAP    = (exact_ir_need  < 4ULL * 1024 * 1024) ? (4u * 1024u * 1024u) :
                                ((exact_ir_need  > max_ir_cap) ? (uint32_t)max_ir_cap : (uint32_t)exact_ir_need);
-    uint64_t est_code_cap    = (uint64_t)total_funcs * 4096ULL + 16ULL * 1024 * 1024;
+    const uint32_t cs = scale.mul[TBL_CODE], rs = scale.mul[TBL_RELOCS];
+    uint64_t est_code_cap    = cs * ((uint64_t)total_funcs * 4096ULL + 16ULL * 1024 * 1024);
     uint32_t CODE_ARENA_CAP  = (est_code_cap < 64ULL * 1024 * 1024) ? (64u * 1024u * 1024u) :
-                               ((est_code_cap > 256ULL * 1024 * 1024) ? (256u * 1024u * 1024u) : (uint32_t)est_code_cap);
+                               ((est_code_cap > cs * 256ULL * 1024 * 1024) ? (cs * 256u * 1024u * 1024u) : (uint32_t)est_code_cap);
     uint32_t RELOC_ARENA_CAP = (exact_rel_need < 2ULL * 1024 * 1024) ? (2u * 1024u * 1024u) :
-                               ((exact_rel_need > 16ULL * 1024 * 1024) ? (16u * 1024u * 1024u) : (uint32_t)exact_rel_need);
+                               ((exact_rel_need > rs * 16ULL * 1024 * 1024) ? (rs * 16u * 1024u * 1024u) : (uint32_t)exact_rel_need);
 
     IrOp*       d_ir_arena = P.ir_arena.ensure<IrOp>(IR_ARENA_CAP);
     IrFuncMeta* d_meta     = P.meta.ensure<IrFuncMeta>(job_alloc);
@@ -6219,12 +6307,10 @@ void gpu_run_backend_arch_d(
     // ========================================================
     // Kernel D3: Zero-Divergence 32-Warps/SM (1,280 Workers) x86-64 Lowering!
     // ========================================================
+    if (uint32_t full = full_tables()) return full; // function bodies add symbols, types and data too
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-    if (ir_used > IR_ARENA_CAP) {
-        fprintf(stderr, "gpucc WARNING: IR_ARENA_CAP overflow (%u > %u)!\n", ir_used, IR_ARENA_CAP);
-        ir_used = IR_ARENA_CAP;
-    }
+    if (ir_used > IR_ARENA_CAP) return 1u << TBL_IR;
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
@@ -6251,8 +6337,28 @@ void gpu_run_backend_arch_d(
     {
         uint32_t h_cr[2] = {0, 0};
         CUDA_CHECK(cudaMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, cudaMemcpyDeviceToHost));
-        if (h_cr[0] > CODE_ARENA_CAP)  fprintf(stderr, "gpucc WARNING: CODE_ARENA_CAP overflow (%u > %u)!\n", h_cr[0], CODE_ARENA_CAP);
-        if (h_cr[1] > RELOC_ARENA_CAP) fprintf(stderr, "gpucc WARNING: RELOC_ARENA_CAP overflow (%u > %u)!\n", h_cr[1], RELOC_ARENA_CAP);
+        if (h_cr[0] > CODE_ARENA_CAP)  return 1u << TBL_CODE;
+        if (h_cr[1] > RELOC_ARENA_CAP) return 1u << TBL_RELOCS;
+    }
+
+    if (total_funcs > 0u) {
+        uint32_t first = UINT32_MAX;
+        uint32_t* d_first = d_bumps + 40;
+        CUDA_CHECK(cudaMemcpy(d_first, &first, sizeof(first), cudaMemcpyHostToDevice));
+        k_find_failed_func<<<(total_funcs + 255u) / 256u, 256>>>(d_jobs, total_funcs, d_first);
+        CUDA_CHECK(cudaMemcpy(&first, d_first, sizeof(first), cudaMemcpyDeviceToHost));
+        if (first != UINT32_MAX) {
+            FailedFunc ff{}, *d_ff = nullptr;
+            CUDA_CHECK(cudaMalloc(&d_ff, sizeof(ff)));
+            k_describe_func<<<1, 1>>>(d_jobs, d_envs, ts.d_src, first, d_ff);
+            CUDA_CHECK(cudaMemcpy(&ff, d_ff, sizeof(ff), cudaMemcpyDeviceToHost));
+            cudaFree(d_ff);
+            if (ff.error_code == ERR_NESTING && scale.mul[TBL_STACK] < TableScale::MAX_STACK) return 1u << TBL_STACK;
+            out.error = std::string("could not compile function '") + ff.name + "' (" + std::to_string(ff.tokens) + " tokens): " +
+                        (ff.error_code == ERR_NESTING ? "it is nested too deeply" : ff.error_code == -98 ? "it is too large" : ff.error_code == -99 ? "out of compiler memory" : "no code was generated");
+            out.error_tu = ff.tu_id;
+            return 0u;
+        }
     }
 
     // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!
@@ -6759,4 +6865,26 @@ void gpu_run_backend_arch_d(
         };
     }
     prof.total_code_bytes = code_sum;
+    return 0u;
+}
+
+void gpu_run_backend_arch_d(
+    const TokenStreamSoA& ts,
+    TuDesc* d_tus, uint32_t num_tus,
+    CompileProfile& prof,
+    CompiledObjResult& out,
+    uint32_t compile_flags,
+    const GpuPchContext* pch,
+    const int8_t* d_tu_pch_id)
+{
+    TableScale scale;
+    while (uint32_t full = run_backend_arch_d_once(ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale)) {
+        if (const char* t = scale.grow(full)) {
+            out.error = std::string("too many ") + t;
+            break;
+        }
+        scale.trace("batch", full);
+        if (full & (1u << TBL_STACK)) CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
+    }
+    if (scale.mul[TBL_STACK] > 1u) CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES));
 }

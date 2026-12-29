@@ -1195,7 +1195,6 @@ __device__ inline void lower_x86_warp(
         fj.code_len    = tot_code;
         fj.reloc_off   = rel_off;
         fj.reloc_count = tot_rel;
-        fj.error_code  = 0;
     }
 }
 

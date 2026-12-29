@@ -3550,6 +3550,7 @@ struct FuncCompilerT {
     }
 
     __device__ __noinline__ ExprVal gen_unary(int depth) {
+        if (gpu_stack_low(env->stack_bytes)) return fail_nesting();
         if (depth > 128) return {TID_I32, false, 0, 0};
         uint8_t k = cur.kind();
         if (k == TK_EXTENSION) { cur.pos++; return gen_unary(depth + 1); }
@@ -4476,6 +4477,41 @@ struct FuncCompilerT {
         }
     }
 
+    // True if the first operator below binary precedence in [s, e) is `&&`, `||` or an
+    // assignment. Skips nested brackets, so the scans of nested parentheses add up to
+    // one visit per token.
+    __device__ __noinline__ bool range_needs_full_expr(uint32_t s, uint32_t e) const {
+        const uint32_t* dm = cur.ts->d_match;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t k = __ldg(cur.kinds + p);
+            if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) {
+                uint32_t m = __ldg(dm + p);
+                if (m == UINT32_MAX || m >= e) return false;
+                p = m;
+            } else if (k == TK_LAND || k == TK_LOR || (k >= TK_ASSIGN && k <= TK_OR_ASSIGN)) return true;
+            else if (k == TK_QUEST || k == TK_COMMA) return false;
+        }
+        return false;
+    }
+
+    __device__ __noinline__ bool range_has_assign(uint32_t s, uint32_t e) const {
+        const uint32_t* dm = cur.ts->d_match;
+        for (uint32_t p = s; p < e; p++) {
+            uint8_t k = __ldg(cur.kinds + p);
+            if (k == TK_LPAREN || k == TK_LBRACE || k == TK_LBRACK) p = __ldg(dm + p);
+            else if (k >= TK_ASSIGN && k <= TK_OR_ASSIGN) return true;
+        }
+        return false;
+    }
+
+    // Reports code nested too deeply for the GPU stack and skips the rest of it.
+    __device__ __noinline__ ExprVal fail_nesting() {
+        err_code = ERR_NESTING;
+        cur.pos = cur.end;
+        a.mov_ri32(RAX, 0);
+        return {TID_I32, false, 0, 0};
+    }
+
     struct BinFrame {
         uint8_t  kind;   // 0 = pending binary op (prec >= 3), 1 = opened non-cast '('
         uint8_t  op;     // kind==0: binary op
@@ -4490,6 +4526,7 @@ struct FuncCompilerT {
 
     // Iterative non-recursive binary + parenthesized expression parser with direct imm/leaf emission & const folding!
     __device__ __noinline__ ExprVal gen_binop(int min_prec, int depth) {
+        if (gpu_stack_low(env->stack_bytes)) return fail_nesting();
         BinFrame stk[16];
         int sp = 0;
         uint32_t lhs_tok_s = cur.pos;
@@ -4692,6 +4729,27 @@ struct FuncCompilerT {
                         if (!def_expr && ik == TK_IDENT) {
                             int32_t li = find_local(__ldg(cur.vals + in_s), cur.src + __ldg(cur.offs + in_s), __ldg(cur.lens + in_s));
                             if (li >= 0 && sc->locals[li].kind != 2) def_expr = true;
+                        }
+                        // Decided before generating anything: a frame that meets `||` has to discard its
+                        // code and start over, which doubles the work at every nesting level.
+                        if (def_expr && range_needs_full_expr(in_s, in_e)) {
+                            uint32_t saved_end = cur.end;
+                            cur.pos = in_s;
+                            cur.end = in_e;
+                            if (range_has_assign(in_s, in_e)) lhs = gen_expr(depth + 1);
+                            else {
+                                // Same as gen_expr() here, with one stack frame per level instead of four.
+                                uint32_t ir_s = a.pos, rel_s = a.num_relocs;
+                                bool ovf_s = a.overflow;
+                                lhs = gen_binop(1, depth + 1);
+                                if (cur.kind() == TK_QUEST) lhs = gen_cond_tail(lhs, in_s, ir_s, rel_s, ovf_s, depth);
+                                while (cur.match(TK_COMMA)) lhs = gen_assign(depth + 1);
+                            }
+                            cur.end = saved_end;
+                            cur.pos = outer_rp + 1u;
+                            cur_is_imm = false;
+                            has_runtime_lhs = true;
+                            break;
                         }
                         if (def_expr) {
                             uint32_t save_la = ((num_labels & 0xFFFFu) << 16) ^ (asm_seq & 0xFFFFu);
@@ -5512,6 +5570,7 @@ struct FuncCompilerT {
                         }
                         cur.match(TK_ASSIGN);
                     }
+                    while (fidx < t.members_count && field_is_padding(env->fields[t.members_start + fidx])) fidx++;
                     if (fidx < t.members_count) {
                         const FieldRec& f = env->fields[t.members_start + fidx];
                         if (f.bit_width > 0) {
@@ -8286,6 +8345,12 @@ struct FuncCompilerT {
                     break;
                 }
             }
+        }
+
+        // Reaching the end of main returns 0 (C99 5.1.2.2.3).
+        {
+            const SymRec& fs = env->syms[func_sym_id];
+            if (fs.name_len == 4u && dev_streq_cstr(tu_str_ptr(*env, cur.ts->d_src, fs.name_off), 4u, "main")) a.mov_ri32(RAX, 0);
         }
 
         // Epilogue (all return statements jump here!)

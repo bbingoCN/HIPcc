@@ -197,6 +197,10 @@ struct PpChunk {
 };
 
 static constexpr uint32_t PP_MAX_CACHE_DEPS = 256;
+// PpTuState::err_code: a per-file table was full. The host grows it and reruns the pass.
+static constexpr int32_t  PP_ERR_MACROS     = -11;
+static constexpr int32_t  PP_ERR_CHUNKS     = -12;
+static constexpr uint32_t PP_MACRO_LIMIT    = 65534u; // macro indices are 16 bits wide
 
 struct HdrCacheMeta {
     uint32_t out_off;
@@ -625,7 +629,7 @@ __device__ __forceinline__ void pp_undef_macro(
 __device__ __forceinline__ void pp_install_macro_def(
     PpTuState& st, const PpVfsShared& sh, uint32_t def_id, uint64_t pre_nh = 0ULL)
 {
-    if (st.num_macros >= st.max_macros || st.num_macros >= 65534u) { st.err_code = -11; return; }
+    if (st.num_macros >= st.max_macros || st.num_macros >= 65534u) { st.err_code = PP_ERR_MACROS; return; }
     uint64_t nh = pre_nh ? pre_nh : sh.defs[def_id].name_hash;
     uint16_t tag = (uint16_t)(nh >> 32);
     uint32_t b = (uint32_t)(nh & (st.hash_cap - 1u));
@@ -7095,7 +7099,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             c.epoch      = st.epoch;
             c.flags      = cflags;
             c.dir_id     = cache_did;
-        }
+        } else st.err_code = PP_ERR_CHUNKS;
     };
 
     // O(1) gap emission! ZERO byte scanning in Pass 1 — all chunk splitting runs in parallel Pass 1.5 across 82 SMs!
@@ -8869,7 +8873,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 PpChunk& c = my_chunks[nchunks++];
                 c.tu_id = tu; c.file_id = fid; c.src_off = global_off; c.src_len = len;
                 c.line_start = lstart; c.epoch = lst.epoch; c.flags = cflags; c.dir_id = cache_did;
-            }
+            } else lst.err_code = PP_ERR_CHUNKS;
         };
         auto emit_gap_with_cont = [&](const PpIncFrame& fr, uint32_t rel_s, uint32_t rel_e, uint32_t line_s, uint8_t gflags, uint32_t cur_did, bool before_cond_dir) {
             if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
@@ -9184,7 +9188,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                                 cur_ep += tot_d;
                                 cur_nm += tot_d;
                                 if (cur_nc + tot_c <= chunk_lim) cur_nc += tot_c;
-                                else cur_nc = chunk_lim;
+                                else { cur_nc = chunk_lim; lst.err_code = PP_ERR_CHUNKS; }
                                 aidx += par_cnt;
                                 if (lane == 0 && d_p1_prof && tot_d > 0u) t_def += clock64() - t0;
                                 __syncwarp();
@@ -11586,6 +11590,9 @@ struct GpuPpCache {
     PpDevBuf fb_tus;
     // Persistent Multi-PCH PpTuState snapshots (K <= 4, cloned in ~0.5ms per wave!)
     uint32_t num_pch_states = 0;
+    // Per-file table sizes, raised when a file needs more and kept for the next batches.
+    uint32_t macro_cap = 0;
+    uint32_t chunk_cap = 0;
     PpDevBuf pch_hash, pch_macros, pch_bloom, pch_once, pch_states;
     // Persistent cross-wave content-keyed 2-way header expansion cache
     PpDevBuf hcache_state, hcache_meta, hcache_deps, hcache_buf, hcache_bumps;
@@ -11644,6 +11651,41 @@ struct GpuPpCache {
 };
 
 static GpuPpCache g_pp_cache;
+
+inline uint32_t pp_macros_per_tu(bool linux_hdrs) {
+    return std::max(linux_hdrs ? 49152u : 16384u, g_pp_cache.macro_cap);
+}
+
+// Empties the caches that record what a header does while it is preprocessed.
+inline void pp_reset_header_caches(const GpuVfs& vfs) {
+    GpuPpCache& C = g_pp_cache;
+    CUDA_CHECK(cudaMemset(C.p1_hdr_state.ptr, 0, sizeof(uint32_t) * (vfs.num_files + 1)));
+    CUDA_CHECK(cudaMemset(C.p1_hdr_bumps.ptr, 0, sizeof(uint32_t) * 8));
+    CUDA_CHECK(cudaMemset(C.if_fb_state.ptr, 0, sizeof(uint32_t) * ((size_t)C.total_dirs + 1u) * 2u));
+    CUDA_CHECK(cudaMemset(C.if_fb_bump.ptr, 0, sizeof(uint32_t) * 4));
+}
+
+// Raises the tables that were too small for a file. Returns true if the pass has to be
+// rerun: definitions or text past the limit are missing from its result.
+inline bool pp_grow_tables(const GpuVfs& vfs, const PpTuState* d_states, uint32_t num_tus, uint32_t max_macros, uint32_t max_chunks) {
+    std::vector<PpTuState> st(num_tus);
+    CUDA_CHECK(cudaMemcpy(st.data(), d_states, sizeof(PpTuState) * num_tus, cudaMemcpyDeviceToHost));
+    bool macros = false, chunks = false;
+    for (const PpTuState& s : st) {
+        macros |= (s.err_code == PP_ERR_MACROS);
+        chunks |= (s.err_code == PP_ERR_CHUNKS);
+    }
+    if (!macros && !chunks) return false;
+    if ((macros && max_macros >= PP_MACRO_LIMIT) || (chunks && max_chunks >= (1u << 22))) {
+        fprintf(stderr, "gpucc: error: a file has too many %s\n", macros ? "macro definitions" : "preprocessor directives");
+        exit(1);
+    }
+    if (macros) g_pp_cache.macro_cap = std::min(max_macros * 4u, 65536u);
+    if (chunks) g_pp_cache.chunk_cap = max_chunks * 8u;
+    if (getenv("GPUCC_TRACE")) fprintf(stderr, "[TRACE] preprocessor: table of %s was full, retrying\n", macros ? "macros" : "text chunks");
+    pp_reset_header_caches(vfs);
+    return true;
+}
 
 inline void pp_invalidate_cache() {
     g_pp_cache.cached_vfs_data = nullptr;
@@ -11899,7 +11941,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
     // Build Template Snapshot (CLI -D predefs + -include forced headers ONCE!)
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
-    uint32_t tmpl_max_macros = linux_hdrs ? 49152u : 16384u;
+    uint32_t tmpl_max_macros = pp_macros_per_tu(linux_hdrs);
     C.tmpl_hash_cap   = want_hash_cap;
     C.tmpl_once_words = once_words;
 
@@ -12029,23 +12071,20 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     // Initialize persistent ftlc-style Pass-1 per-header macro-batch replay cache!
     C.p1_hdr_acts_cap = heavy_hdrs ? 1572864u : 262144u;
     C.p1_hdr_deps_cap = heavy_hdrs ? 262144u  : 32768u;
-    uint32_t* d_p1s = C.p1_hdr_state.ensure<uint32_t>(vfs.num_files + 1);
+    C.p1_hdr_state.ensure<uint32_t>(vfs.num_files + 1);
     C.p1_hdr_meta.ensure<PpP1HdrMeta>(vfs.num_files + 1);
     C.p1_hdr_acts.ensure<PpP1Act>(C.p1_hdr_acts_cap);
     C.p1_hdr_deps.ensure<HdrCacheDep>(C.p1_hdr_deps_cap);
-    uint32_t* d_p1b = C.p1_hdr_bumps.ensure<uint32_t>(8);
-    CUDA_CHECK(cudaMemset(d_p1s, 0, sizeof(uint32_t) * (vfs.num_files + 1)));
-    CUDA_CHECK(cudaMemset(d_p1b, 0, sizeof(uint32_t) * 8));
+    C.p1_hdr_bumps.ensure<uint32_t>(8);
 
     // Initialize persistent 2-way dep-verified per-directive #if fallback cache!
     C.if_fb_deps_cap = heavy_hdrs ? 32768u : 8192u;
     size_t iffb_slots = ((size_t)total_dirs + 1u) * 2u;
-    uint32_t* d_iffbs = C.if_fb_state.ensure<uint32_t>(iffb_slots);
+    C.if_fb_state.ensure<uint32_t>(iffb_slots);
     C.if_fb_meta.ensure<PpIfFbMeta>(iffb_slots);
     C.if_fb_deps.ensure<HdrCacheDep>(C.if_fb_deps_cap);
-    uint32_t* d_iffbb = C.if_fb_bump.ensure<uint32_t>(4);
-    CUDA_CHECK(cudaMemset(d_iffbs, 0, sizeof(uint32_t) * iffb_slots));
-    CUDA_CHECK(cudaMemset(d_iffbb, 0, sizeof(uint32_t) * 4));
+    C.if_fb_bump.ensure<uint32_t>(4);
+    pp_reset_header_caches(vfs);
 
     if (tr0) {
         cudaEventRecord(p0e[6]);
@@ -12080,13 +12119,14 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
-inline void run_gpu_preprocessor(
+// Returns false if a table was too small; it has been raised and the call must be repeated.
+inline bool run_gpu_preprocessor_once(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     double& out_ms,
-    bool save_as_pchs = false,
-    const int8_t* d_tu_pch_id = nullptr)
+    bool save_as_pchs,
+    const int8_t* d_tu_pch_id)
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
@@ -12104,9 +12144,9 @@ inline void run_gpu_preprocessor(
     if (tr) cudaEventRecord(et0);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    const uint32_t max_macros_per_tu = pp_macros_per_tu(linux_hdrs);
     const uint32_t once_words        = C.tmpl_once_words;
-    const uint32_t max_chunks_per_tu = (num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u);
+    const uint32_t max_chunks_per_tu = std::max((num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u), g_pp_cache.chunk_cap);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
     const uint32_t max_w2            = sm_cnt * 2u;
     const uint32_t max_w16           = sm_cnt * 16u;
@@ -12231,6 +12271,10 @@ inline void run_gpu_preprocessor(
             (const uint8_t*)C.file_pure_guard.ptr,
             d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus);
+    }
+    if (pp_grow_tables(vfs, d_states, num_tus, max_macros_per_tu, max_chunks_per_tu)) {
+        if (d_p1_prof) cudaFree(d_p1_prof);
+        return false;
     }
     if (save_as_pchs && num_tus > 0) {
         // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!
@@ -12546,6 +12590,18 @@ inline void run_gpu_preprocessor(
         cudaEventDestroy(et0); cudaEventDestroy(et1); cudaEventDestroy(et2); cudaEventDestroy(et3);
     }
     out_ms = ms;
+    return true;
+}
+
+inline void run_gpu_preprocessor(
+    const GpuVfs& vfs,
+    TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts,
+    double& out_ms,
+    bool save_as_pchs = false,
+    const int8_t* d_tu_pch_id = nullptr)
+{
+    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, save_as_pchs, d_tu_pch_id)) {}
 }
 
 // Fast Tier-2 PCH macro-state refresh (when .c files changed while PCH headers are unchanged):
@@ -12568,9 +12624,9 @@ inline void run_gpu_pp_refresh_pch_states(
     pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = linux_hdrs ? 49152u : 16384u;
+    const uint32_t max_macros_per_tu = pp_macros_per_tu(linux_hdrs);
     const uint32_t once_words        = C.tmpl_once_words;
-    const uint32_t max_chunks_per_tu = 65536u;
+    const uint32_t max_chunks_per_tu = std::max(65536u, g_pp_cache.chunk_cap);
     const uint32_t skel_scratch_sz   = 65536u;
 
     uint16_t*   d_all_hash   = C.all_hash.ensure<uint16_t>((size_t)num_pchs * hash_cap_per_tu);

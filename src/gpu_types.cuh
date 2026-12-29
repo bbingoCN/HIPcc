@@ -82,6 +82,10 @@ struct FieldRec {
     uint8_t  pad;
 };
 
+// `int : 3;` and `int : 0;` only pad the layout: they take no initializer and do not
+// raise the alignment of the struct.
+__device__ __forceinline__ bool field_is_padding(const FieldRec& f) { return f.name_len == 0u && !f.is_anon; }
+
 struct FuncParamRec {
     uint64_t name_hash;
     uint32_t name_off;
@@ -154,6 +158,8 @@ struct SymRec {
     uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
+    uint8_t  declared_static; // a declaration said `static`; GNU `extern inline` is LINK_STATIC without it
+    uint8_t  pad[3];
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -187,6 +193,13 @@ struct DeclHotCache {
     int64_t  ce_vals[64];
     uint8_t  ce_ops[64];
     uint8_t  ce_vct[64];
+};
+
+// Per-file tables with a fixed capacity. A full table sets its bit in
+// TuEnv::overflow or counts past its cap; the host then reruns the batch with a
+// larger table (see tu_full_tables), so nothing is dropped silently.
+enum TuTable : uint32_t {
+    TBL_TYPES, TBL_FIELDS, TBL_PARAMS, TBL_SYMS, TBL_RODATA, TBL_DATA, TBL_DRELOCS, TBL_SYNTH, TBL_JOBS, TBL_IR, TBL_CODE, TBL_RELOCS, TBL_STACK, TBL_COUNT
 };
 
 struct TuEnv {
@@ -255,7 +268,20 @@ struct TuEnv {
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
+    uint32_t        stack_bytes;    // GPU stack per thread for this run
+    uint32_t        overflow;       // bit per TuTable, set when an allocation did not fit
 };
+
+inline uint32_t tu_full_tables(const TuEnv& e) {
+    uint32_t m = e.overflow;
+    if (e.num_types       > e.max_types)       m |= 1u << TBL_TYPES;
+    if (e.num_fields      > e.max_fields)      m |= 1u << TBL_FIELDS;
+    if (e.num_params      > e.max_params)      m |= 1u << TBL_PARAMS;
+    if (e.num_syms        > e.max_syms)        m |= 1u << TBL_SYMS;
+    if (e.num_data_relocs > e.max_data_relocs) m |= 1u << TBL_DRELOCS;
+    if (e.synth_used      > e.synth_cap)       m |= 1u << TBL_SYNTH;
+    return m;
+}
 
 // ============================================================
 // Type Pool & C99 Type Rule Helpers (__device__)
@@ -642,6 +668,14 @@ __device__ __forceinline__ bool tu_lookup_tag_tid(
     return false;
 }
 
+// Linkage of a function that is declared again. After a `static` declaration it stays
+// internal even if later ones omit the keyword (C99 6.2.2p5). A GNU `extern inline`
+// body does not count: a real definition may replace it.
+__device__ inline uint8_t tu_merge_func_linkage(SymRec& s, bool is_static, uint8_t link) {
+    if (is_static) s.declared_static = 1;
+    return s.declared_static ? (uint8_t)LINK_STATIC : link;
+}
+
 __device__ inline int32_t tu_add_sym(
     TuEnv& env, int32_t* htab, const SymRec& rec)
 {
@@ -688,25 +722,27 @@ __device__ inline int32_t tu_add_sym(
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
-__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded) {
+__device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, uint32_t bytes, uint32_t align, bool single_threaded, uint32_t* overflow, uint32_t table) {
     if (align == 0) align = 1u;
     uint32_t padded = (bytes + align - 1u) & ~(align - 1u);
     if (padded == 0) padded = align;
     if (single_threaded) {
         uint32_t off = (*size_ptr + align - 1u) & ~(align - 1u);
-        if (off + padded > cap) return 0;
+        if (off + padded > cap) { *overflow |= 1u << table; return 0; }
         *size_ptr = off + padded;
         return off;
     }
     if (align <= 1u) {
         uint32_t off = atomicAdd(size_ptr, padded);
-        return (off + padded <= cap) ? off : 0;
+        if (off + padded <= cap) return off;
+        atomicOr(overflow, 1u << table);
+        return 0;
     }
     uint32_t old = *size_ptr;
     while (true) {
         uint32_t off = (old + align - 1u) & ~(align - 1u);
         uint32_t nxt = off + padded;
-        if (nxt > cap) return 0;
+        if (nxt > cap) { atomicOr(overflow, 1u << table); return 0; }
         uint32_t prev = atomicCAS(size_ptr, old, nxt);
         if (prev == old) return off;
         old = prev;
@@ -714,15 +750,15 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
 }
 
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0, &env.overflow, TBL_RODATA);
 }
 
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0, &env.overflow, TBL_DATA);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
-    return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0);
+    return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0, &env.overflow, TBL_DATA);
 }
 
 __device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {

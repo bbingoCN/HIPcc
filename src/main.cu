@@ -213,7 +213,7 @@ struct DaemonState {
 
     void init_once() {
         cudaFree(0);
-        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+        CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES));
         (void)gpu_dev_info();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
         h_pinned_cap = high_vram ? (160ULL * 1024 * 1024) : (64ULL * 1024 * 1024);
@@ -378,7 +378,7 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
     if (!daemon) {
         cuda_init_thr = std::thread([]() {
             cudaFree(0);
-            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, 49152));
+            CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES));
             (void)gpu_dev_info();
         });
     }
@@ -427,7 +427,6 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
         req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
         req_key.append(env_key);
         req_key.push_back(enable_pch ? 'P' : 'N');
-        req_key.push_back(getenv("GPUCC_NO_COMP_PCH") ? 'S' : 'C');
         req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
         for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
     }
@@ -792,6 +791,16 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
             case ARCH_D_IR_PIPELINE: gpu_run_backend_arch_d(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                                             (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id); break;
         }
+        if (!obj_out.error.empty()) {
+            fprintf(stderr, "gpucc: error: %s: %s\n", all_rel_names[w_start + obj_out.error_tu].c_str(), obj_out.error.c_str());
+            if (writer_thr.joinable()) writer_thr.join();
+            precreator.join_all();
+            join_bg_pin();
+            // Output files are created ahead of time; an empty one would look finished to make.
+            for (uint32_t i = w_start; i < total_tus && out_dir_fd >= 0; i++) ::unlinkat(out_dir_fd, all_rel_names[i].c_str(), 0);
+            if (out_dir_fd >= 0) ::close(out_dir_fd);
+            return 1;
+        }
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 
         double this_join_ms = 0.0;
@@ -1100,7 +1109,7 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
         write_str(req, cwd);
 
         static const char* ENV_KEYS[] = {
-            "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
+            "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS",
             "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
         };
         std::vector<std::pair<std::string, std::string>> envs;
@@ -1168,7 +1177,7 @@ static int run_daemon_server(const std::string& sock_path) {
     int mf_err = (int)::syscall(SYS_memfd_create, "gpucc_err", 0);
 
     static const char* ENV_KEYS[] = {
-        "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS", "GPUCC_NO_COMP_PCH",
+        "GPUCC_TRACE", "GPUCC_NO_PCH", "GPUCC_MAX_PCHS",
         "GPUCC_KEEP_ASM", "GPUCC_NO_INPROC_ASM", "GPUCC_NO_TAIL_SCHED", "GPUCC_DISK_THREADS"
     };
 

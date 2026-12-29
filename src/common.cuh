@@ -14,6 +14,25 @@
     } \
 } while (0)
 
+// Default stack of one GPU thread. The parser recurses on nested code and checks its
+// own use with gpu_stack_low(), because running off the end is a memory fault. A batch
+// that needs more is rerun with a larger stack: every thread slot of the GPU gets one,
+// so a large default would cost gigabytes of VRAM.
+static constexpr int32_t  ERR_NESTING      = -97;    // FuncJob::error_code of code nested too deeply
+static constexpr uint32_t GPU_STACK_BYTES  = 49152u;
+static constexpr uint32_t GPU_STACK_MARGIN = 12288u; // enough for any chain of calls between two checks
+
+__device__ __forceinline__ bool gpu_stack_low(uint32_t stack_bytes) {
+#if defined(__HIP_DEVICE_COMPILE__)
+    // Private memory starts at offset 0 and the stack grows up, so the low half of a
+    // local's address is the number of bytes in use.
+    volatile char here;
+    return (uint32_t)(uintptr_t)&here > stack_bytes - GPU_STACK_MARGIN;
+#else
+    return false;
+#endif
+}
+
 struct GpuDevInfo {
     int    sm_count;
     int    cc_major;
