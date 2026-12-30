@@ -124,6 +124,13 @@ __global__ void k_tag_pch_env_offsets(
     for (uint32_t i = tid; i < nf; i += bsz) {
         tag(env.fields[i].name_off, env.fields[i].name_len);
     }
+    // `base` of a deferred struct indexes the list it was built from; the files that clone this
+    // environment have a list of their own.
+    uint32_t nt = (env.num_types <= env.max_types) ? env.num_types : env.max_types;
+    for (uint32_t i = tid; i < nt; i += bsz) {
+        TypeRec& t = env.types[i];
+        if ((t.kind == TY_STRUCT || t.kind == TY_UNION) && t.is_complete) t.base = 0u;
+    }
     uint32_t np = (env.num_params <= env.max_params) ? env.num_params : env.max_params;
     for (uint32_t i = tid; i < np; i += bsz) {
         tag(env.params[i].name_off, env.params[i].name_len);
@@ -239,11 +246,14 @@ __global__ void k_clone_pch_envs(
     if (tid == 0) {
         dst.num_types       = nt;
         dst.num_fields      = nf;
+        dst.init_error_len  = src.init_error_len;
+        dst.init_error_off  = src.init_error_off | 0x40000000u;
         dst.num_params      = np;
         dst.num_syms        = ns;
         dst.rodata_size     = rsz;
         dst.data_size       = dsz;
         dst.bss_size        = src.bss_size;
+        dst.data_align      = src.data_align;
         dst.num_data_relocs = ndr;
         dst.synth_used      = ssz;
         dst.num_custom_secs = ncs;
@@ -479,8 +489,8 @@ __global__ void k_arch_d_layout_deferred_structs(
     TuEnv* __restrict__ d_envs,
     uint32_t pass_tag,
     uint32_t force_complete,
-    uint32_t* __restrict__ d_pend_out = nullptr,
-    uint32_t* __restrict__ d_pend_cnt = nullptr)
+    uint32_t* __restrict__ d_pend_out,
+    uint32_t* __restrict__ d_pend_cnt)
 {
     uint32_t n = *d_def_struct_cnt;
     if (n > max_def_structs) n = max_def_structs;
@@ -495,7 +505,7 @@ __global__ void k_arch_d_layout_deferred_structs(
                 if (!def.done) still_pend = true;
             }
         }
-        if (d_pend_out && d_pend_cnt) {
+        {
             uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
             if (pm != 0u) {
                 uint32_t wbase = 0u;
@@ -510,7 +520,7 @@ __global__ void k_arch_d_layout_deferred_structs(
     }
 }
 
-// Phase 3B-Struct Part 2 (Passes 1..9): Active-list-only layout pass (reads ONLY still-incomplete structs!)
+// Phase 3B-Struct Part 2 (later passes): Active-list-only layout pass (reads ONLY still-incomplete structs!)
 __global__ void k_arch_d_layout_deferred_structs_list(
     DeferredStructDef* __restrict__ d_def_structs,
     const uint32_t* __restrict__ d_pend_in,
@@ -534,7 +544,7 @@ __global__ void k_arch_d_layout_deferred_structs_list(
                 if (!def.done) still_pend = true;
             }
         }
-        if (d_pend_out && d_pend_cnt) {
+        {
             uint32_t pm = __ballot_sync(0xFFFFFFFFu, still_pend);
             if (pm != 0u) {
                 uint32_t wbase = 0u;
@@ -899,7 +909,11 @@ __global__ __launch_bounds__(32, 7) void k_arch_d_decl_deferred_inits(
 
 __global__ void k_clear_sym_hash_ro(TuEnv* __restrict__ d_envs, uint32_t num_tus) {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
-    if (tu < num_tus) d_envs[tu].sym_hash_ro = 0u;
+    if (tu >= num_tus) return;
+    TuEnv& env = d_envs[tu];
+    env.sym_hash_ro   = 0u;
+    env.settled_types = env.num_types;
+    env.settled_syms  = env.num_syms;
 }
 
 // ============================================================
@@ -2566,7 +2580,7 @@ __global__ void k_icf_verify_canons(
                     if (sid >= env.num_syms) bad = 1u;
                     else if (sid >= pch_ns) remap = 1u;
                 }
-            } else if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S) {
+            } else if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t sid = (uint32_t)o.imm;
                 if (sid >= env.num_syms) bad = 1u;
                 else if (sid >= pch_ns) remap = 1u;
@@ -2624,8 +2638,7 @@ __global__ void k_icf_resolve_dups(
         bool all_ok = true;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp o = ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
-                (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+            if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t csid = (uint32_t)o.imm;
                 if (csid >= pch_ns) {
                     int32_t dsid = icf_remap_sym(can_env, dup_env, d_src, csid);
@@ -3144,6 +3157,7 @@ __global__ void k_par_plan_splits(
                     break;
                 }
             }
+            if (n_arms == 1024u) s_if_ce[n_arms - 1u] = big_if_e; // the last chunk takes the rest of the chain
             if (ok_if && n_arms >= 3u) {
                 uint32_t nc = partition_items(s_if_cs, s_if_ce, n_arms, big_if_len);
                 if (nc >= 2u) {
@@ -3449,10 +3463,10 @@ __global__ void k_par_stitch(
 
     if (tid == 0) {
         s_ok = 0u;
-        if (!pd.skel_ok) {
+        if (pd.skel_ok != SKEL_SPLIT) {
             // Skeleton never hit split point (e.g. constant switch or dead branch):
             // If skeleton compiled cleanly, d_meta[jid] already holds the complete valid IR!
-            if (d_jobs[jid].error_code != 0) {
+            if (pd.skel_ok == SKEL_BAD || d_jobs[jid].error_code != 0) {
                 uint32_t fi = atomicAdd(d_fallback_cnt, 1u);
                 if (fi < PAR_MAX_FUNCS) d_fallback_jids[fi] = jid;
             }
@@ -3642,9 +3656,11 @@ __global__ void k_par_stitch(
             return UINT32_MAX;
         };
 
+        bool no_label = false;
         for (uint32_t g = 0; g < pd.skel_num_gotos; g++) {
             uint32_t tgt = find_lbl(pd.skel_gotos[g]);
             if (tgt != UINT32_MAX) dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
+            else no_label = true;
         }
         for (uint32_t c = 0; c < pd.num_chunks; c++) {
             if (s_chunk_drop[c]) continue;
@@ -3653,11 +3669,12 @@ __global__ void k_par_stitch(
             for (uint32_t g = 0; g < cr.num_gotos; g++) {
                 uint32_t tgt = find_lbl(cr.gotos[g]);
                 if (tgt != UINT32_MAX) dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
+                else no_label = true;
             }
         }
 
         d_meta[jid] = {s_final_ir_off, s_final_len, 0, 0};
-        d_jobs[jid].error_code = 0;
+        d_jobs[jid].error_code = no_label ? ERR_NO_LABEL : 0;
     }
 }
 
@@ -4100,7 +4117,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     uint32_t* __restrict__ d_par_sched, // [0]=skel_next [1]=skel_done [2..17]=skel_ready_mask[16] [18]=fb_next [32..32+PAR_MAX_FUNCS-1]=pf_chunk_next
     DeferredLocalStaticInit* __restrict__ d_def_static,
     uint32_t* __restrict__ d_def_static_cnt,
-    uint32_t lpw = 1u,
+    uint32_t table_mul,
     uint32_t use_cas_claim = 0u,
     ParseTraceRec* __restrict__ d_trace = nullptr)
 {
@@ -4115,9 +4132,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     __shared__ int16_t         s_local_hash[2][256];
     __shared__ SymCacheEntry   s_sym_cache[2][32];
     __shared__ FieldCacheEntry s_field_cache[2][16];
-    (void)lpw;
     // 32-lane warp-parallel ONCE-per-worker init (~8 cycles in SMEM + ~8 cycles in VRAM!)
-    FuncScratch* my_sc = &d_scratches[wid];
+    FuncScratch* my_sc = FuncScratch::at(d_scratches, wid, table_mul);
     for (uint32_t i = lane; i < 256u; i += 32u) {
         s_local_hash[w_in_blk][i] = -1;
         my_sc->const_memo[i].epoch = 0u;
@@ -4127,6 +4143,8 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     if (lane == 0u) {
         my_sc->memo_epoch  = 1u;
         my_sc->cache_epoch = 1u;
+        my_sc->bind(table_mul);
+        my_sc->dscr.init();
     }
     __syncwarp();
     if (lane != 0u) return;
@@ -4139,7 +4157,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         FuncJob& fj = d_jobs[jid];
 
-        uint32_t est_ir = fj.tok_len * 6u + 1536u;
+        uint32_t est_ir = (fj.tok_len * 6u + 1536u) * table_mul; // grows with the tables if the code does not fit
         if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
@@ -4195,7 +4213,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
     auto run_par_chunk = [&](uint32_t cid) {
         ParChunkResult& cr = d_par_chunks[cid];
         const ParFuncDesc& pd = d_par_funcs[cr.par_fid & 0x7FFFFFFFu];
-        if (!pd.skel_ok) {
+        if (pd.skel_ok != SKEL_SPLIT) {
             cr.abort_flag = 0;
             cr.ir_len = 0;
             return;
@@ -4204,7 +4222,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         if (d_trace) local_prof = {};
         const FuncJob& fj = d_jobs[pd.jid];
         uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
-        uint32_t est_ir = c_tlen * 6u + 1536u;
+        uint32_t est_ir = (c_tlen * 6u + 1536u) * table_mul;
         if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
         uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
         if (ir_off + est_ir > ir_arena_cap) {
@@ -4260,7 +4278,7 @@ __global__ __launch_bounds__(64, 10) void k_arch_d_parse_to_ir(
         ParFuncDesc& pd = d_par_funcs[pf];
         run_full_func(pd.jid, &pd);
         __threadfence();
-        if (pd.skel_ok && pd.num_chunks > 0u) {
+        if (pd.skel_ok == SKEL_SPLIT && pd.num_chunks > 0u) {
             atomicOr(&d_par_sched[2u + (pf >> 5)], 1u << (pf & 31u));
             __threadfence();
         }
@@ -4448,10 +4466,6 @@ __global__ void k_post_ir_seed(
     uint32_t fs = d_tus[tu].func_start;
     uint32_t fc = d_tus[tu].func_count;
     TuEnv& env = d_envs[tu];
-    if (fc == 0) {
-        if (tid == 0) env.has_real_asm = (env.num_top_asms > 0) ? 1u : 0u;
-        return;
-    }
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
         const RelocRec& rr = env.data_relocs[k];
@@ -4468,6 +4482,10 @@ __global__ void k_post_ir_seed(
                 atomicOr((uint32_t*)&env.syms[tsid].is_referenced, 4u);
             }
         }
+    }
+    if (fc == 0) {
+        if (tid == 0) env.has_real_asm = (env.num_top_asms > 0) ? 1u : 0u;
+        return;
     }
     __syncthreads();
     for (uint32_t i = tid; i < fc; i += blockDim.x) {
@@ -4517,8 +4535,7 @@ __global__ void k_post_ir_scan(
         for (uint32_t k = lane; k < fm.ir_len; k += 32u) {
             const IrOp o = ops[k];
             if (o.op == IR_INLINE_ASM) my_asm = 1u;
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
-                (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+            if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t tsid = (uint32_t)o.imm;
                 if (need_remap && tsid >= pch_ns) {
                     int32_t dsid = icf_remap_sym(d_envs[can_tu], env, d_src, tsid);
@@ -4691,8 +4708,7 @@ __global__ void k_mini_gas_count(
         const IrOp* ops = d_ir_arena + fm.ir_off;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp& o = ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
-                (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+            if (ir_refs_sym(o.op, o.r2)) {
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
                 lstr += l;
             } else if (o.op == IR_CLABEL) {
@@ -4812,8 +4828,7 @@ __global__ void k_mini_gas_pack(
         uint32_t need_asm = 0u;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             const IrOp& o = src_ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
-                (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+            if (ir_refs_sym(o.op, o.r2)) {
                 const char* p; uint32_t l;
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
                 need_str += l;
@@ -4842,8 +4857,7 @@ __global__ void k_mini_gas_pack(
         uint32_t op_start = my_opos;
         for (uint32_t k = 0; k < fm.ir_len; k++) {
             IrOp o = src_ops[k];
-            if (o.op == IR_CALL_SYM || o.op == IR_MOV_RIP_GOT || o.op == IR_MOV_SYM_32S ||
-                (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_SYM)) {
+            if (ir_refs_sym(o.op, o.r2)) {
                 const char* p; uint32_t l;
                 mini_sym_name_slice(env, d_src, (uint32_t)o.imm, p, l);
                 uint32_t so = push_str(p, l);
@@ -4935,7 +4949,7 @@ struct ArchDPool {
     DevBuf giant_tus, tu_giant_idx, pre_items, pre_cnts;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
-    DevBuf ir_arena, meta, bumps, scratches;
+    DevBuf ir_arena, meta, bumps, scratches, outgrown;
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, cub_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
@@ -5000,14 +5014,14 @@ void gpu_arch_d_release_pool() {
 }
 
 static const char* const TU_TABLE_NAMES[TBL_COUNT] = {
-    "types", "struct fields", "parameters", "symbols", "read-only data", "data", "data relocations", "generated names", "functions", "IR operations", "bytes of code", "relocations", "nested code levels"
+    "types", "struct fields", "parameters", "symbols", "read-only data", "data", "data relocations", "generated names", "functions", "IR operations", "bytes of code", "relocations", "nested code levels", "entries of a function", "function declarations"
 };
 
 // Capacity multiplier per TuTable, raised for the tables that turned out too small.
 struct TableScale {
     // The IR, code and relocation buffers are shared by the whole batch and already large.
     static constexpr uint32_t MAX_STACK = 4u;
-    static uint32_t max_of(uint32_t t) { return t == TBL_STACK ? MAX_STACK : (t >= TBL_IR) ? 8u : 64u; }
+    static uint32_t max_of(uint32_t t) { return t == TBL_STACK ? MAX_STACK : (t >= TBL_IR && t < TBL_FUNC) ? 8u : 64u; }
     uint32_t mul[TBL_COUNT];
     TableScale() { for (uint32_t& m : mul) m = 1u; }
     // Returns the name of a table that is already at its maximum, or nullptr.
@@ -5015,7 +5029,7 @@ struct TableScale {
         for (uint32_t t = 0; t < TBL_COUNT; t++) {
             if (!(full & (1u << t))) continue;
             if (mul[t] >= max_of(t)) return TU_TABLE_NAMES[t];
-            mul[t] *= (t >= TBL_IR) ? 2u : 4u;
+            mul[t] *= (t >= TBL_IR && t < TBL_FUNC) ? 2u : 4u;
         }
         return nullptr;
     }
@@ -5025,6 +5039,42 @@ struct TableScale {
             if (full & (1u << t)) fprintf(stderr, "[TRACE] %s: table of %s was full, retrying with x%u\n", what, TU_TABLE_NAMES[t], mul[t]);
     }
 };
+
+// Lays out all deferred structs, one level of by-value nesting per pass: a struct is ready once
+// everything it holds was finished by an earlier pass. `d_cnt` needs two counters.
+static void layout_all_deferred_structs(
+    ArchDPool& P, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs,
+    uint32_t* d_cnt, uint32_t first_blocks, uint32_t sm_cnt, uint32_t& passes, uint32_t& first_rem)
+{
+    uint32_t* d_in  = P.pend_a.ensure<uint32_t>(max_defs);
+    uint32_t* d_out = P.pend_b.ensure<uint32_t>(max_defs);
+    auto read_pending = [&]() -> uint32_t {
+        uint32_t n = 0u;
+        CUDA_CHECK(cudaMemcpy(&n, d_cnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+        return (n < max_defs) ? n : max_defs;
+    };
+    CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, sizeof(uint32_t)));
+    k_arch_d_layout_deferred_structs<<<first_blocks, 128>>>(
+        d_defs, d_def_cnt, max_defs, d_envs, 2u, 0u, d_in, d_cnt);
+    uint32_t pend = first_rem = read_pending();
+    passes = 1u;
+    // Tags repeat after 254 passes, which can hide a finished struct for one pass; two passes
+    // without progress mean the rest contain themselves, which only invalid code can do.
+    for (uint32_t tag = 3u, stuck = 0u; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
+        const bool force = (stuck == 2u);
+        CUDA_CHECK(cudaMemsetAsync(d_cnt, 0, sizeof(uint32_t)));
+        uint32_t blocks = (pend + 127u) / 128u;
+        if (blocks > sm_cnt * 4u) blocks = sm_cnt * 4u;
+        k_arch_d_layout_deferred_structs_list<<<blocks, 128>>>(
+            d_defs, d_in, pend, max_defs, d_envs, tag, force ? 1u : 0u, d_out, d_cnt);
+        passes++;
+        if (force) break;
+        const uint32_t left = read_pending();
+        stuck = (left == pend) ? stuck + 1u : 0u;
+        pend  = left;
+        std::swap(d_in, d_out);
+    }
+}
 
 // Builds the shared headers once; returns the full tables as a TuTable bit mask.
 static uint32_t build_multi_pch_once(
@@ -5127,13 +5177,14 @@ static uint32_t build_multi_pch_once(
         e.data            = (uint8_t*)out_pch.d_slab_data      + (size_t)k * P_DATA;    e.data_cap        = P_DATA;
         e.data_relocs     = (RelocRec*)out_pch.d_slab_drelocs  + (size_t)k * P_DRELOC;  e.max_data_relocs = P_DRELOC;
         e.synth_names     = (char*)out_pch.d_slab_synth        + (size_t)k * P_SYNTH;   e.synth_cap       = P_SYNTH;
+        e.stack_bytes     = GPU_STACK_BYTES * scale.mul[TBL_STACK];
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
         e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
-        e.pch_src         = out_pch.pch_ts.d_src;
+        e.pch_src         = nullptr; // names are marked at the end, by k_tag_pch_env_offsets
     }
     CUDA_CHECK(cudaMemcpy(out_pch.d_pch_envs, hp.data(), sizeof(TuEnv) * K, cudaMemcpyHostToDevice));
 
@@ -5151,6 +5202,7 @@ static uint32_t build_multi_pch_once(
     uint32_t* d_next = P.bumps.ensure<uint32_t>(24); // [8]=tu_next, [9]=def_func_cnt, [10]=def_struct_cnt, [16]=def_struct_next, [17]=def_init_cnt, [18]=def_init_next
     uint32_t max_pch_def = (out_pch.pch_ts.total_tokens / 8u) + 8192u;
     if (max_pch_def > 512u * 1024u) max_pch_def = 512u * 1024u;
+    max_pch_def *= scale.mul[TBL_DECLS];
     DeferredFuncDecl* d_pch_def = P.deferred_decls.ensure<DeferredFuncDecl>(max_pch_def);
     uint32_t max_pch_dstr = (out_pch.pch_ts.total_tokens / 16u) + 4096u;
     if (max_pch_dstr > 131072u) max_pch_dstr = 131072u;
@@ -5177,10 +5229,9 @@ static uint32_t build_multi_pch_once(
     k_arch_d_decl_deferred_structs<<<p_struct_w, 1>>>(
         out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    for (uint32_t lp = 0; lp < 10u; lp++) {
-        k_arch_d_layout_deferred_structs<<<sm_cnt_p * 2u, 128>>>(
-            d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, lp + 2u, (lp == 9u) ? 1u : 0u);
-    }
+    uint32_t p_passes = 0u, p_rem = 0u; // only the per-file trace reports these
+    layout_all_deferred_structs(P, d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs,
+                                d_next + 20, sm_cnt_p * 2u, sm_cnt_p, p_passes, p_rem);
     if (tr_p) CUDA_CHECK(cudaEventRecord(pe2));
     k_arch_d_decl_deferred_funcs<<<sm_cnt_p * 16u, 32>>>(
         out_pch.pch_ts, d_pch_def, d_next + 9, max_pch_def,
@@ -5209,7 +5260,9 @@ static uint32_t build_multi_pch_once(
 
     std::vector<TuEnv> hp_post(K);
     CUDA_CHECK(cudaMemcpy(hp_post.data(), out_pch.d_pch_envs, sizeof(TuEnv) * K, cudaMemcpyDeviceToHost));
-    uint32_t max_syms = 0, full = 0;
+    uint32_t max_syms = 0, full = 0, n_defs = 0;
+    CUDA_CHECK(cudaMemcpy(&n_defs, d_next + 9, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    if (n_defs > max_pch_def) full |= 1u << TBL_DECLS;
     for (uint32_t k = 0; k < K; k++) {
         full |= tu_full_tables(hp_post[k]);
         if (hp_post[k].num_syms > max_syms) max_syms = hp_post[k].num_syms;
@@ -5262,6 +5315,7 @@ void gpu_build_multi_pch(
             exit(1);
         }
         scale.trace("shared headers", full);
+        if (full & (1u << TBL_STACK)) CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
         gpu_release_multi_pch(out_pch);
     }
 }
@@ -5284,6 +5338,78 @@ __global__ void k_describe_func(const FuncJob* d_jobs, const TuEnv* d_envs, cons
     for (uint32_t i = 0; i < n; i++) d_out->name[i] = nm[i];
     d_out->name[n] = 0;
     d_out->tu_id = fj.tu_id; d_out->tokens = fj.tok_len; d_out->error_code = fj.error_code;
+}
+
+// The rest of the sentence "could not compile ...: ".
+static const char* error_text(int32_t code) {
+    switch (code) {
+        case ERR_NESTING:     return "it is nested too deeply";
+        case -98: case ERR_TABLES: return "it is too large";
+        case -99:             return "out of compiler memory";
+        case ERR_UNION_CAST:  return "it casts a value to a union that has no member of its type";
+        case ERR_NO_LABEL:    return "it jumps to a label that does not exist";
+        case ERR_INIT:        return "an initializer does not fit the type of its object";
+        case ERR_NO_MEMBER:   return "it names a struct member that does not exist";
+        case ERR_UNDECLARED:  return "it uses a name that is not declared";
+        case ERR_OPERANDS:    return "the types of an operator, conversion or argument do not fit";
+        case ERR_COMPLEX:     return "arithmetic with _Complex is not supported";
+        case ERR_NESTED_FUNC: return "functions inside functions are not supported";
+        case ERR_ALLOCA: return "it calls alloca in the arguments of another call";
+        case ERR_VLA: return "an array of variable length can't be static or extern";
+        case ERR_BUILTIN:     return "it uses a compiler builtin that is not supported";
+        case ERR_ASM_OPERAND: return "it has an inline asm operand that is not supported";
+        case ERR_VECTOR:      return "it uses a vector operation or type that is not supported";
+        case ERR_CLEANUP:     return "a cleanup function is not declared";
+        case ERR_EXPRESSION:  return "an expression is missing or not supported";
+        case ERR_DECL_ATTR:   return "an attribute is not supported there";
+        case ERR_INCOMPLETE:  return "it needs the size of a type that is not complete";
+        case ERR_ARG_COUNT:   return "a call has the wrong number of arguments";
+        case ERR_LVALUE:      return "it needs an object to assign to or to take the address of";
+        case ERR_ASSERT:      return "a static assertion is false";
+        case ERR_ARRAY_SIZE:  return "the size of an array is negative or too large";
+        case ERR_SYNTAX:      return "a `;`, `)` or `]` is missing";
+        case ERR_TYPE_NAME:   return "its type is not declared";
+        case ERR_REDECLARED:  return "it declares a name twice in one block, or has two defaults in a switch";
+        case ERR_STRAY_CASE:  return "a case is not in a switch";
+        default:              return "no code was generated";
+    }
+}
+// A file-scope declaration that can't be compiled, or an initializer that is not constant or does not fit.
+static bool report_bad_init(const std::vector<TuEnv>& envs, const char* d_src, const char* d_pch_src, CompiledObjResult& out) {
+    for (uint32_t tu = 0; tu < envs.size(); tu++) {
+        const TuEnv& e = envs[tu];
+        if (e.init_error_len == 0u) continue;
+        const char* src = (e.init_error_off & 0x40000000u) ? d_pch_src : d_src;
+        char text[64] = {};
+        const uint32_t n = e.init_error_len < sizeof(text) - 1 ? e.init_error_len : (uint32_t)sizeof(text) - 1;
+        CUDA_CHECK(cudaMemcpy(text, src + (e.init_error_off & 0x3FFFFFFFu), n, cudaMemcpyDeviceToHost));
+        out.error = e.init_error_code != 0 ? std::string("the declaration at '") + text + "': " + error_text(e.init_error_code)
+                                           : std::string("the initializer at '") + text + "' is not constant or does not fit the type of its object";
+        out.error_tu = tu;
+        return true;
+    }
+    return false;
+}
+
+// GPUCC_POISON=1: fills the scratch memory of the function workers with garbage. New VRAM is mostly
+// zero, so a field that is used without being set only goes wrong after the pool was used before.
+__global__ void k_poison(uint32_t* d_mem, size_t words) {
+    for (size_t i = blockIdx.x * blockDim.x + threadIdx.x; i < words; i += gridDim.x * blockDim.x) d_mem[i] = 0x5B5B5B5Bu;
+}
+
+// Lists the functions that need larger tables (bit 0 of d_ctrl[1]) or a larger stack (bit 1).
+__global__ void k_find_outgrown(const FuncJob* d_jobs, uint32_t num_jobs, uint32_t* d_list, uint32_t cap, uint32_t* d_ctrl) {
+    for (uint32_t j = blockIdx.x * blockDim.x + threadIdx.x; j < num_jobs; j += gridDim.x * blockDim.x) {
+        const int32_t code = d_jobs[j].error_code;
+        const uint32_t need = (code == ERR_TABLES || code == -98) ? 1u : (code == ERR_NESTING) ? 2u : 0u;
+        if (need == 0u) continue;
+        atomicOr(&d_ctrl[1], need);
+        const uint32_t i = atomicAdd(&d_ctrl[0], 1u);
+        if (i < cap) d_list[i] = j;
+    }
+}
+__global__ void k_set_stack_bytes(TuEnv* d_envs, uint32_t num_tus, uint32_t bytes) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < num_tus; i += gridDim.x * blockDim.x) d_envs[i].stack_bytes = bytes;
 }
 
 // Compiles the batch once; returns the full tables as a TuTable bit mask, in
@@ -5331,7 +5457,8 @@ static uint32_t run_backend_arch_d_once(
     RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>((size_t)num_tus * MAX_DRELOC_TU);
     char*         d_all_synth   = P.synth.ensure<char>((size_t)num_tus * MAX_SYNTH_TU);
     CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * MAX_CUSTOM_SECS_TU);
-    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * MAX_CDATA_ITEMS_TU);
+    const uint32_t cdata_cap = MAX_CDATA_ITEMS_TU * scale.mul[TBL_SYMS];
+    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * cdata_cap);
     char*         d_all_asm_txt = P.asm_text.ensure<char>((size_t)num_tus * MAX_ASM_TXT_TU);
     TuEnv*        d_envs        = P.envs.ensure<TuEnv>(num_tus);
 
@@ -5362,7 +5489,7 @@ static uint32_t run_backend_arch_d_once(
         e.single_threaded = 1u;
         e.compile_flags   = compile_flags;
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = d_all_cdata   + (size_t)t * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
+        e.cdata_items     = d_all_cdata   + (size_t)t * cdata_cap; e.max_cdata_items = cdata_cap;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
         e.pch_src         = pch_ts.d_src;
@@ -5383,6 +5510,7 @@ static uint32_t run_backend_arch_d_once(
     DeclScratch* d_decl_scratches = P.decl_scratches.ensure<DeclScratch>(scr_cnt);
     uint32_t     max_deferred     = (ts.total_tokens / 12u) + num_tus * 32u + 8192u;
     if (max_deferred > 4000000u) max_deferred = 4000000u;
+    max_deferred *= scale.mul[TBL_DECLS];
     DeferredFuncDecl* d_deferred  = P.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
     uint32_t     max_def_structs  = (ts.total_tokens / 16u) + num_tus * 16u + 4096u;
     if (max_def_structs > 1000000u) max_def_structs = 1000000u;
@@ -5392,8 +5520,6 @@ static uint32_t run_backend_arch_d_once(
     DeferredGlobalInit* d_def_inits = P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
     uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
     uint32_t*    d_slow_structs   = P.slow_structs.ensure<uint32_t>(max_def_structs);
-    uint32_t*    d_pend_a         = P.pend_a.ensure<uint32_t>(max_def_structs);
-    uint32_t*    d_pend_b         = P.pend_b.ensure<uint32_t>(max_def_structs);
     CUDA_CHECK(cudaMemsetAsync(d_fcnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     CUDA_CHECK(cudaMemsetAsync(d_bumps + 8, 0, sizeof(uint32_t) * 32));
 
@@ -5490,6 +5616,7 @@ static uint32_t run_backend_arch_d_once(
     // Read [9]=n_def, [10]=n_def_structs, [17]=n_def_inits, [19]=n_slow_str in ONE tiny D2H!
     uint32_t h_3a_cnts[12] = {};
     CUDA_CHECK(cudaMemcpy(h_3a_cnts, d_bumps + 9, sizeof(uint32_t) * 12, cudaMemcpyDeviceToHost));
+    if (h_3a_cnts[0] > max_deferred) return 1u << TBL_DECLS;
     uint32_t h_n_def_pre    = (h_3a_cnts[0]  < max_deferred)    ? h_3a_cnts[0]  : max_deferred;
     uint32_t h_n_str_pre    = (h_3a_cnts[1]  < max_def_structs) ? h_3a_cnts[1]  : max_def_structs;
     uint32_t h_ni_pre       = (h_3a_cnts[8]  < max_def_inits)   ? h_3a_cnts[8]  : max_def_inits;
@@ -5502,35 +5629,13 @@ static uint32_t run_backend_arch_d_once(
             d_bumps + 16, d_envs, d_decl_scratches);
     }
     if (tr) CUDA_CHECK(cudaEventRecord(de_3ss));
-    // Phase 3B-Struct Part 2: Active-list iterative SysV AMD64 layout with early exit!
+    // Phase 3B-Struct Part 2: iterative SysV AMD64 layout
     uint32_t layout_passes = 0u, layout_p0_rem = 0u;
     if (h_n_str_pre > 0u) {
-        layout_passes = 1u;
         uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
         if (lg0 > sm_cnt * 4u) lg0 = sm_cnt * 4u;
-        k_arch_d_layout_deferred_structs<<<lg0, 128>>>(
-            d_def_structs, d_bumps + 10, max_def_structs, d_envs, 2u, 0u, d_pend_a, d_bumps + 20);
-        uint32_t h_pend = 0u;
-        CUDA_CHECK(cudaMemcpy(&h_pend, d_bumps + 20, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-        if (h_pend > max_def_structs) h_pend = max_def_structs;
-        layout_p0_rem = h_pend;
-        uint32_t* d_pin = d_pend_a;
-        uint32_t* d_pout = d_pend_b;
-        uint32_t* d_pcnt = d_bumps + 21;
-        for (uint32_t lp = 1u; lp < 10u && h_pend > 0u; lp++) {
-            layout_passes++;
-            CUDA_CHECK(cudaMemsetAsync(d_pcnt, 0, sizeof(uint32_t)));
-            uint32_t lg = (h_pend + 127u) / 128u;
-            if (lg > sm_cnt * 4u) lg = sm_cnt * 4u;
-            k_arch_d_layout_deferred_structs_list<<<lg, 128>>>(
-                d_def_structs, d_pin, h_pend, max_def_structs, d_envs, lp + 2u, (lp == 9u) ? 1u : 0u,
-                (lp == 9u) ? nullptr : d_pout, (lp == 9u) ? nullptr : d_pcnt);
-            if (lp == 9u) break;
-            CUDA_CHECK(cudaMemcpy(&h_pend, d_pcnt, sizeof(uint32_t), cudaMemcpyDeviceToHost));
-            if (h_pend > max_def_structs) h_pend = max_def_structs;
-            std::swap(d_pin, d_pout);
-            d_pcnt = (d_pcnt == d_bumps + 21) ? (d_bumps + 20) : (d_bumps + 21);
-        }
+        layout_all_deferred_structs(P, d_def_structs, d_bumps + 10, max_def_structs, d_envs,
+                                    d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
     }
     if (tr) CUDA_CHECK(cudaEventRecord(de_3s));
     // Phase 3B-Func is now LAZY (runs AFTER BFS on ONLY ~4% live/called functions!)
@@ -5837,6 +5942,7 @@ static uint32_t run_backend_arch_d_once(
         return full;
     };
     if (uint32_t full = full_tables()) return full;
+    if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
 
     // Clear sym_hash_ro right before ParseIR (Sort/ConstEval benefited from L1-cached read-only sym_hash!)
     k_clear_sym_hash_ro<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus);
@@ -5896,12 +6002,18 @@ static uint32_t run_backend_arch_d_once(
         int v = atoi(lpw_env);
         if (v >= 1 && v <= 8) parse_lpw = (uint32_t)v;
     }
-    const uint32_t max_parse_w = sm_cnt * parse_wps;
+    // Larger tables for huge functions: fewer workers, so that they still fit in 2 GB.
+    uint32_t table_mul            = scale.mul[TBL_FUNC];
+    const size_t   scratch_stride = FuncScratch::stride(table_mul);
+    uint32_t max_parse_w = sm_cnt * parse_wps;
+    if (table_mul > 1u) max_parse_w = std::max(PAR_MAX_FUNCS, std::min(max_parse_w, (uint32_t)((2ull << 30) / scratch_stride)));
     uint32_t num_workers = (total_funcs < max_parse_w) ? total_funcs : max_parse_w;
     if (num_workers < 1) num_workers = 1;
     uint32_t scratch_cnt = (num_workers < PAR_MAX_FUNCS) ? PAR_MAX_FUNCS : num_workers;
     if (scratch_cnt & 1u) scratch_cnt++;
-    FuncScratch* d_scratches = P.scratches.ensure<FuncScratch>(scratch_cnt * parse_lpw);
+    FuncScratch* d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * parse_lpw * scratch_stride);
+    static const bool poison = getenv("GPUCC_POISON") != nullptr;
+    if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, scratch_cnt * parse_lpw * scratch_stride / 4u);
     uint32_t* d_sm_heavy = P.sm_heavy.ensure<uint32_t>(264);
     CUDA_CHECK(cudaMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
     uint32_t* d_heavy_armed = d_sm_heavy + 128;
@@ -6080,7 +6192,7 @@ static uint32_t run_backend_arch_d_once(
         uint32_t main_blocks = (main_workers + 1u) >> 1;
         uint32_t need_sc = main_blocks * 2u * parse_lpw;
         if (need_sc > scratch_cnt * parse_lpw) {
-            d_scratches = P.scratches.ensure<FuncScratch>(need_sc);
+            d_scratches = (FuncScratch*)P.scratches.ensure<char>(need_sc * scratch_stride);
         }
         uint32_t max_solo_sms = (sm_cnt > 16u) ? 16u : (sm_cnt / 2u);
         if (const char* ss_env = getenv("GPUCC_SOLO_SMS")) {
@@ -6103,7 +6215,6 @@ static uint32_t run_backend_arch_d_once(
 
         auto launch_parse = [&](uint32_t grid_n, uint32_t bdim, uint32_t phase, const uint32_t* fb_ptr, uint32_t n_fb) {
             if (grid_n == 0) return;
-            uint32_t p_lpw = (phase == 1u) ? parse_lpw : 1u;
             uint32_t cas_cl = (phase == 1u && enable_dual_lean) ? 1u : 0u;
             if (use_kern_parse) {
                 k_arch_d_parse_to_ir<true, true><<<grid_n, bdim>>>(
@@ -6112,7 +6223,7 @@ static uint32_t run_backend_arch_d_once(
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                     d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                     d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
+                    d_def_static, d_par_ctrl + 9, table_mul, cas_cl, d_ptr);
             } else {
                 k_arch_d_parse_to_ir<false, false><<<grid_n, bdim>>>(
                     ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
@@ -6120,7 +6231,7 @@ static uint32_t run_backend_arch_d_once(
                     sm_cnt, d_sm_heavy, d_heavy_armed, phase,
                     d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
                     d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, p_lpw, cas_cl, d_ptr);
+                    d_def_static, d_par_ctrl + 9, table_mul, cas_cl, d_ptr);
             }
         };
 
@@ -6169,6 +6280,43 @@ static uint32_t run_backend_arch_d_once(
             }
         }
 
+        // 5a. Compile the few functions that outgrew their tables or the stack again, with larger ones.
+        // Only what is still too small then costs a rerun of the whole batch.
+        {
+            static constexpr uint32_t CAP = 4096u;
+            uint32_t* d_list = P.outgrown.ensure<uint32_t>(CAP + 2u);
+            const uint32_t batch_mul = table_mul;
+            uint32_t stack_mul = scale.mul[TBL_STACK];
+            for (;;) {
+                uint32_t found[2] = {0u, 0u};
+                CUDA_CHECK(cudaMemsetAsync(d_list + CAP, 0, sizeof(found)));
+                k_find_outgrown<<<(total_funcs + 255u) / 256u, 256>>>(d_jobs, total_funcs, d_list, CAP, d_list + CAP);
+                CUDA_CHECK(cudaMemcpy(found, d_list + CAP, sizeof(found), cudaMemcpyDeviceToHost));
+                if (found[0] == 0u || found[0] > CAP) break;
+                if (((found[1] & 1u) && table_mul >= TableScale::max_of(TBL_FUNC)) || ((found[1] & 2u) && stack_mul >= TableScale::MAX_STACK)) break;
+                if (found[1] & 1u) table_mul *= 4u;
+                if (found[1] & 2u) {
+                    stack_mul *= 2u;
+                    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES * stack_mul));
+                    k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * stack_mul);
+                }
+                const size_t stride = FuncScratch::stride(table_mul);
+                uint32_t blks = std::min((found[0] + 1u) / 2u, (uint32_t)((1ull << 30) / (2u * stride)));
+                blks = std::max(1u, std::min(blks, main_blocks));
+                d_scratches = (FuncScratch*)P.scratches.ensure<char>(blks * 2u * parse_lpw * stride);
+                if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, blks * 2u * stride / 4u);
+                CUDA_CHECK(cudaMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                launch_parse(blks, 64u, 2u, d_list, found[0]);
+                if (tr) fprintf(stderr, "[TRACE] %u functions compiled again: tables x%u, stack x%u\n", found[0], table_mul, stack_mul);
+            }
+            table_mul = batch_mul;
+            d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * parse_lpw * scratch_stride);
+            if (stack_mul != scale.mul[TBL_STACK]) {
+                CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
+                k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * scale.mul[TBL_STACK]);
+            }
+        }
+
         // 5b. Cross-TU GPU ICF Verification & Rare Fallback (ONLY for canonicals with rodata/asm/mismatched linkage!)
         if (enable_icf) {
             k_icf_verify_canons<<<warp_blocks, 128>>>(
@@ -6213,6 +6361,8 @@ static uint32_t run_backend_arch_d_once(
             k_icf_mark_keep<<<icf_blocks, 256>>>(d_jobs, d_icf_canon, total_funcs);
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
+    } else {
+        k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus); // tables still use names
     }
     CUDA_CHECK(cudaEventRecord(P.ev1));
     CUDA_CHECK(cudaEventSynchronize(P.ev1));
@@ -6308,6 +6458,7 @@ static uint32_t run_backend_arch_d_once(
     // Kernel D3: Zero-Divergence 32-Warps/SM (1,280 Workers) x86-64 Lowering!
     // ========================================================
     if (uint32_t full = full_tables()) return full; // function bodies add symbols, types and data too
+    if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
     uint32_t ir_used = 0;
     CUDA_CHECK(cudaMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), cudaMemcpyDeviceToHost));
     if (ir_used > IR_ARENA_CAP) return 1u << TBL_IR;
@@ -6353,9 +6504,10 @@ static uint32_t run_backend_arch_d_once(
             k_describe_func<<<1, 1>>>(d_jobs, d_envs, ts.d_src, first, d_ff);
             CUDA_CHECK(cudaMemcpy(&ff, d_ff, sizeof(ff), cudaMemcpyDeviceToHost));
             cudaFree(d_ff);
+            if ((ff.error_code == ERR_TABLES || ff.error_code == -98) && scale.mul[TBL_FUNC] < TableScale::max_of(TBL_FUNC)) return 1u << TBL_FUNC;
             if (ff.error_code == ERR_NESTING && scale.mul[TBL_STACK] < TableScale::MAX_STACK) return 1u << TBL_STACK;
             out.error = std::string("could not compile function '") + ff.name + "' (" + std::to_string(ff.tokens) + " tokens): " +
-                        (ff.error_code == ERR_NESTING ? "it is nested too deeply" : ff.error_code == -98 ? "it is too large" : ff.error_code == -99 ? "out of compiler memory" : "no code was generated");
+                        error_text(ff.error_code);
             out.error_tu = ff.tu_id;
             return 0u;
         }
@@ -6463,6 +6615,7 @@ static uint32_t run_backend_arch_d_once(
             inp.src_slice.resize(td.pp_len + 16);
             if (td.pp_len > 0) CUDA_CHECK(cudaMemcpy(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, cudaMemcpyDeviceToHost));
             inp.bss_size = e.bss_size;
+            inp.data_align = e.data_align;
 
             uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
             inp.syms.resize(nsyms);
@@ -6529,7 +6682,7 @@ static uint32_t run_backend_arch_d_once(
     }
     CUDA_CHECK(cudaEventRecord(P.ev0));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_0));
-    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs);
+    k_elf_layout_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, total_funcs, ts.d_src, d_elf_out, d_elf_szs, true);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_1));
     size_t tb_e = 0;
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(nullptr, tb_e, d_elf_szs, d_elf_offs, num_tus + 1));
@@ -6541,7 +6694,7 @@ static uint32_t run_backend_arch_d_once(
     if (total_elf_bytes > 0u) CUDA_CHECK(cudaMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     if (tr) CUDA_CHECK(cudaEventRecord(ee_2));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
-                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u);
+                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u, true);
     if (tr) CUDA_CHECK(cudaEventRecord(ee_3));
     if (total_funcs > 0u) {
         uint32_t fg = (total_funcs + 3u) / 4u;

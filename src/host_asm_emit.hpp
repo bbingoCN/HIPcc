@@ -171,6 +171,7 @@ static inline void emit_ir_func_body(
             case IR_UD2: out.append("\tud2\n", 5); break;
             case IR_RET: out.append("\tret\n", 5); break;
             case IR_RAW_BYTES:
+            case IR_CODE_BYTES:
                 if (o.r1 > 0) {
                     out.append("\t.byte ", 7);
                     for (uint8_t k = 0; k < o.r1; k++) {
@@ -253,6 +254,10 @@ static inline void emit_ir_func_body(
                 break;
             case IR_MOV_SYM_32S:
                 out.append("\tmovq $", 7); append_sym(out, o.imm); out.append(", ", 2); out.append(reg64(o.r1)); out.push_back('\n');
+                break;
+            case IR_TLS_ADDR:
+                out.append("\tmovq %fs:0, "); out.append(reg64(o.r1));
+                out.append("\n\taddq "); append_sym(out, o.imm); out.append("@GOTTPOFF(%rip), "); out.append(reg64(o.r1)); out.push_back('\n');
                 break;
             case IR_ADD_RR64:  app_rr("addq",  reg64(o.r2), reg64(o.r1)); break;
             case IR_SUB_RR64:  app_rr("subq",  reg64(o.r2), reg64(o.r1)); break;
@@ -479,6 +484,7 @@ struct TuAsmInput {
     std::vector<uint8_t>        rodata;
     std::vector<uint8_t>        data;
     uint32_t                    bss_size;
+    uint32_t                    data_align;
     std::vector<RelocRec>       data_relocs;
     std::vector<char>           synth_names;
     std::vector<CustomSecRec>   custom_secs;
@@ -608,7 +614,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         }
     }
     if (!ti.rodata.empty()) {
-        out.append("\t.section .rodata,\"a\",@progbits\n\t.p2align 4\n.Lrodata_base:\n");
+        out.append("\t.section .rodata,\"a\",@progbits\n\t.balign "); app_u64(out, ti.data_align > 16u ? ti.data_align : 16u); out.append("\n.Lrodata_base:\n");
         emit_bytes_gas(out, ti.rodata.data(), (uint32_t)ti.rodata.size());
     }
     {
@@ -621,7 +627,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
         std::vector<RelocRec> drels;
         for (const auto& rr : ti.data_relocs) if (rr.src_sec < SEC_FIRST_CUSTOM) drels.push_back(rr);
         if (!ti.data.empty() || !dlabels.empty()) {
-            out.append("\t.section .data,\"aw\",@progbits\n\t.p2align 4\n.Ldata_base:\n");
+            out.append("\t.section .data,\"aw\",@progbits\n\t.balign "); app_u64(out, ti.data_align > 16u ? ti.data_align : 16u); out.append("\n.Ldata_base:\n");
             emit_data_section_body(out, ti, h_src, ti.data.data(), (uint32_t)ti.data.size(), dlabels, drels);
         }
     }
@@ -633,7 +639,7 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
                 blabels.push_back({(uint32_t)s.val, i});
         }
         if (ti.bss_size > 0 || !blabels.empty()) {
-            out.append("\t.section .bss,\"aw\",@nobits\n\t.p2align 4\n.Lbss_base:\n");
+            out.append("\t.section .bss,\"aw\",@nobits\n\t.balign "); app_u64(out, ti.data_align > 16u ? ti.data_align : 16u); out.append("\n.Lbss_base:\n");
             std::vector<RelocRec> empty_r;
             emit_data_section_body(out, ti, h_src, nullptr, ti.bss_size, blabels, empty_r);
         }
@@ -903,6 +909,7 @@ static inline bool assemble_mini_funcs_inproc(
                     break;
                 }
                 case IR_RAW_BYTES:
+                case IR_CODE_BYTES:
                     for (uint8_t k = 0; k < o.r1; k++) enc.emit8((uint8_t)(o.imm >> (k * 8)));
                     break;
                 case IR_UD2: enc.ud2(); break;
@@ -983,6 +990,7 @@ static inline bool assemble_mini_funcs_inproc(
                     enc.mov_sym_32s(o.r1, sid);
                     break;
                 }
+                case IR_TLS_ADDR: enc.tls_addr(o.r1, elf.intern_sym(sv_from_packed(o.imm))); break;
                 case IR_ADD_RR64:  enc.alu_rr64(0x01, o.r1, o.r2); break;
                 case IR_SUB_RR64:  enc.alu_rr64(0x29, o.r1, o.r2); break;
                 case IR_AND_RR64:  enc.alu_rr64(0x21, o.r1, o.r2); break;

@@ -1,0 +1,2 @@
+V1 { global: versioned; };
+V2 { global: *; } V1;

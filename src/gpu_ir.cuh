@@ -72,8 +72,18 @@ enum IrOpcode : uint8_t {
     IR_ASM_BARRIER,
     IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_RAW_BYTES     // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    // Like IR_RAW_BYTES, but from the compiler itself: touches no callee-saved register, and reaches
+    // stack slots only through an address made by IR_LEA. Functions with it are still optimized.
+    IR_CODE_BYTES,
+    IR_TLS_ADDR      // r1 = dst, imm = sym_id of a thread-local variable
 };
+
+// Whether the op's imm is the symbol it refers to.
+__host__ __device__ __forceinline__ bool ir_refs_sym(uint8_t op, uint8_t r2) {
+    return op == IR_CALL_SYM || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S || op == IR_TLS_ADDR ||
+           (op == IR_LEA_RIP_RELOC && r2 == REL_SYM);
+}
 
 struct alignas(16) IrOp {
     uint8_t  op;
@@ -164,6 +174,9 @@ struct X64IrRec {
     __device__ __forceinline__ void mov_ri64(uint8_t d, uint64_t imm) { emit_ir(IR_MOV_RI64, d, 0, imm); }
     __device__ __forceinline__ void mov_ri32(uint8_t d, uint32_t imm) { emit_ir(IR_MOV_RI32, d, 0, imm); }
 
+    __device__ __forceinline__ bool loads_slot(uint32_t at, int32_t slot) const {
+        return ops[at].op == IR_MOV_RM64 && ops[at].r2 == RBP && ops[at].imm == (uint64_t)(int64_t)slot;
+    }
     __device__ __forceinline__ void mov_rm64(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM64, d, b, (uint64_t)(int64_t)disp); }
     __device__ __forceinline__ void mov_rm32(uint8_t d, uint8_t b, int32_t disp)   { emit_ir(IR_MOV_RM32, d, b, (uint64_t)(int64_t)disp); }
     __device__ __forceinline__ void movsxd_rm(uint8_t d, uint8_t b, int32_t disp)  { emit_ir(IR_MOVSXD_RM, d, b, (uint64_t)(int64_t)disp); }
@@ -189,6 +202,9 @@ struct X64IrRec {
     }
     __device__ __forceinline__ void mov_rip_got(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_RIP_GOT, d, 0, sym_id); }
     __device__ __forceinline__ void mov_sym_32s(uint8_t d, uint32_t sym_id) { emit_ir(IR_MOV_SYM_32S, d, 0, sym_id); }
+
+    __device__ __forceinline__ void tls_addr(uint8_t d, uint32_t sym_id)    { emit_ir(IR_TLS_ADDR, d, 0, sym_id); }
+    __device__ __forceinline__ void code_bytes(uint8_t n, uint64_t v)       { emit_ir(IR_CODE_BYTES, n, 0, v); }
 
     __device__ __forceinline__ void add_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_ADD_RR64, d, s); }
     __device__ __forceinline__ void sub_rr64(uint8_t d, uint8_t s)  { emit_ir(IR_SUB_RR64, d, s); }
@@ -218,6 +234,24 @@ struct X64IrRec {
     __device__ __forceinline__ void sub_ri32(uint8_t d, int32_t imm) { emit_ir(IR_SUB_RI32, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void xor_ri32(uint8_t d, int32_t imm) { emit_ir(IR_XOR_RI32, d, 0, (uint64_t)(int64_t)imm); }
     __device__ __forceinline__ void cmp_ri32(uint8_t d, int32_t imm) { emit_ir(IR_CMP_RI32, d, 0, (uint64_t)(int64_t)imm); }
+
+    // Bytes that the statement so far has pushed and not popped, or UINT32_MAX inside the argument list
+    // of a call. Every branch of an expression leaves the stack as it was, so the code can be read in
+    // one go.
+    __device__ __noinline__ uint32_t pushed_bytes() const {
+        int64_t n = 0, before_call = -1;
+        for (uint32_t i = 0; i < pos && i < cap; i++) {
+            const IrOp& o = ops[i];
+            if (o.op == IR_PROLOGUE_SUB_RSP) n = 0;
+            else if (o.op == IR_PUSH) n += 8;
+            else if (o.op == IR_POP) n -= 8;
+            else if (o.op == IR_ADD_RI64 && o.r1 == RSP) n -= (int64_t)o.imm;
+            else if (o.op == IR_SUB_RI64 && o.r1 == RSP) n += (int64_t)o.imm;
+            else if (o.op == IR_MOV_RR64 && o.r1 == R11 && o.r2 == RSP) before_call = n; // see begin_aligned_call()
+            else if (o.op == IR_MOV_RM64 && o.r1 == RSP && o.r2 == RSP && before_call >= 0) { n = before_call; before_call = -1; }
+        }
+        return before_call >= 0 ? UINT32_MAX : (uint32_t)n;
+    }
 
     __device__ __forceinline__ void imul_rr64(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR64, d, s); }
     __device__ __forceinline__ void imul_rr32(uint8_t d, uint8_t s) { emit_ir(IR_IMUL_RR32, d, s); }
@@ -592,6 +626,15 @@ __device__ inline void opt_regalloc_warp(
         return -1;
     };
 
+    auto is_frame_access = [](const IrOp& o) -> bool {
+        switch (o.op) {
+            case IR_MOV_RM64: case IR_MOVSXD_RM: case IR_MOV_RM32: case IR_MOVSX_RM8: case IR_MOVZX_RM8:
+            case IR_MOVSX_RM16: case IR_MOVZX_RM16: case IR_MOVSD_XM: case IR_MOVSS_XM: return o.r2 == RBP;
+            case IR_MOV_MR64: case IR_MOV_MR32: case IR_MOV_MR8: case IR_MOV_MR16: case IR_MOVSD_MX: case IR_MOVSS_MX: return o.r1 == RBP;
+            default: return false;
+        }
+    };
+
     for (uint32_t i = lane; i < n; i += 32u) {
         IrOp o = ops[i];
         uint8_t op = o.op;
@@ -635,7 +678,7 @@ __device__ inline void opt_regalloc_warp(
             }
             continue;
         }
-        if (slot < 0) continue;
+        if (slot < 0) { ws.lea_ovf = 1u; continue; } // not in the table, so the fallback below has to look at it
         uint32_t b = i >> 6;
         uint32_t w = (b < 2048u && (ws.loop_bits[b >> 5] & (1u << (b & 31u)))) ? 8u : 1u;
         uint32_t old = ws.ht_state[slot];
@@ -657,6 +700,27 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     __syncwarp();
+
+    // Bytes that accesses of a kind touch; 255 stands for several, none wider than 8.
+    auto kind_size = [](uint32_t k) -> int32_t { return (k >= 2u && k <= 4u) ? 4 : 8; };
+    {
+        // A local can't live in a register if a part of it is also accessed on its own, like the
+        // fields of a struct that was stored as one 8-byte value.
+        uint32_t drop = 0u;
+        for (uint32_t s = lane, r = 0u; s < 256u; s += 32u, r++) {
+            const int32_t cd = ws.ht_disp[s];
+            const uint32_t k = ws.ht_state[s] >> 24;
+            if (cd >= 0 || k == 0u || k == 255u) continue;
+            for (int32_t o = -7; o < kind_size(k); o++) {
+                if (o == 0 || cd + o >= 0) continue;
+                const int t = ht_find_or_add(cd + o, false);
+                if (t >= 0 && o + kind_size(ws.ht_state[t] >> 24) > 0) { drop |= 1u << r; break; }
+            }
+        }
+        __syncwarp();
+        for (uint32_t s = lane, r = 0u; s < 256u; s += 32u, r++) if ((drop >> r) & 1u) ws.ht_state[s] = 255u << 24;
+        __syncwarp();
+    }
 
     uint64_t t_s2lea = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     // Step 2B (32-lane parallel): Compact unique deduplicated LEAs from ht_lea_span[256] & check overlap!
@@ -692,9 +756,17 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     if (ws.lea_ovf != 0u) {
-        // Rare fallback (>256 distinct stack locals or >128 unique LEAs): scan ops[] in parallel
+        // Rare fallback (>192 distinct stack locals or >128 unique LEAs): scan ops[] in parallel
         for (uint32_t i = lane; i < n; i += 32u) {
             IrOp o = ops[i];
+            const int32_t ad = (int32_t)(int64_t)o.imm;
+            if (o.op != IR_NOP && o.op != IR_LEA && ad < 0 && (o.flags & 0x30u) == 0 && is_frame_access(o)) {
+                for (uint32_t s = 0; s < 256u; s++) {
+                    const int32_t cd = ws.ht_disp[s];
+                    if (cd < 0 && cd != ad && cd < ad + 8 && cd + 8 > ad) atomicOr(&ws.ht_state[s], 255u << 24);
+                }
+                continue;
+            }
             if (o.op == IR_LEA && o.r2 == RBP) {
                 int32_t bd = (int32_t)(int64_t)o.imm;
                 if (bd < 0) {
@@ -952,6 +1024,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_INLINE_ASM:
             case IR_CLABEL: break;
             case IR_RAW_BYTES:
+            case IR_CODE_BYTES:
                 for (uint8_t k = 0; k < o.r1; k++) a.emit8((uint8_t)(o.imm >> (k * 8)));
                 break;
             case IR_UD2: a.ud2(); break;
@@ -1010,6 +1083,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_LEA_RIP_RELOC: a.lea_rip_reloc(o.r1, (uint32_t)o.imm, (int32_t)o.aux, o.r2); break;
             case IR_MOV_RIP_GOT:   a.mov_rip_got(o.r1, (uint32_t)o.imm); break;
             case IR_MOV_SYM_32S:   a.mov_sym_32s(o.r1, (uint32_t)o.imm); break;
+            case IR_TLS_ADDR:      a.tls_addr(o.r1, (uint32_t)o.imm); break;
             case IR_ADD_RR64: a.add_rr64(o.r1, o.r2); break;
             case IR_SUB_RR64: a.sub_rr64(o.r1, o.r2); break;
             case IR_AND_RR64: a.and_rr64(o.r1, o.r2); break;

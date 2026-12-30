@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Compiles five real C projects with gpucc, runs the results, and compares their
-# output with the same sources built by gcc -O2. Test drivers are always built by
-# gcc, so a failure points at gpucc's objects.
+# output with the same sources built by gcc -O2. Nothing of gcc is in gpucc's programs:
+# gpucc compiles the test drivers too, and gpuld links.
 # Usage: real_world.sh [gpucc binary] [project...]
+export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; B="$ROOT/benchmarks"; cd "$ROOT" || exit 1
 CC_GPU="$(realpath "${1:-build/gpucc}")"; shift
 OUT="$ROOT/build/real_$(basename "$(dirname "$CC_GPU")")"; REF="$ROOT/build/real_ref"; mkdir -p "$OUT" "$REF"
@@ -29,6 +30,8 @@ run() { # run <name> <exe>: prints output that must match between compilers
     esac
 }
 link() { cc -O1 -w "${flags[@]}" "${drv[@]}" "$1"/*.o -o "$2" "${libs[@]}"; }
+LD_GPU="$(dirname "$CC_GPU")/gpuld"; [ -x "$LD_GPU" ] || LD_GPU="$ROOT/build/gpuld"
+gpu_link() { local d; for d in "${drv[@]}"; do "$CC_GPU" "${flags[@]}" -c "$d" -o "$1/driver_$(basename "$d" .c).o" || return; done; "$LD_GPU" "$1"/*.o -o "$2" "${libs[@]}"; }
 
 # Reference builds use every core; they finish before any GPU timing starts.
 for n in "${names[@]}"; do setup $n
@@ -43,7 +46,7 @@ for n in "${names[@]}"; do setup $n
     ms=$(( ($(date +%s%N) - t0) / 1000000 )); got=$(find "$o" -name '*.o' -size +0 | wc -l)
     line="$n: ${#files[@]} files in ${ms} ms"
     if [ $rc -ne 0 ] || [ "$got" -ne ${#files[@]} ]; then echo "FAIL $line: compiler rc=$rc, $got objects: $(tail -1 "$OUT/$n.log" | cut -c1-200)"; fail=1; continue; fi
-    if ! link "$o" "$o/exe" > "$OUT/$n.link" 2>&1; then echo "FAIL $line: link: $(grep -m1 -iE 'error|undefined|multiple' "$OUT/$n.link" | cut -c1-200)"; fail=1; continue; fi
+    if ! gpu_link "$o" "$o/exe" > "$OUT/$n.link" 2>&1; then echo "FAIL $line: link: $(grep -m1 -iE 'error|undefined|multiple' "$OUT/$n.link" | cut -c1-200)"; fail=1; continue; fi
     export -f run; export B ROOT; timeout 40 bash -c "run $n $o/exe" > "$OUT/$n.out" 2>&1
     if cmp -s "$OUT/$n.out" "$REF/$n.out"; then echo "PASS $line, output identical to gcc"; else echo "FAIL $line: output differs: $(diff "$OUT/$n.out" "$REF/$n.out" | sed -n 2p | cut -c1-160)"; fail=1; fi
 done

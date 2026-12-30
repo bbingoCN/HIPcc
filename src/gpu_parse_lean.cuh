@@ -108,6 +108,7 @@ struct LeanCompiler {
     uint32_t        rt_ops;
     bool            is_kern;
     bool            in_switch;
+    bool            sw_unsigned; // the innermost switch compares as unsigned int or wider
     bool            bail;
     uint8_t         bail_reason;
 
@@ -163,7 +164,7 @@ struct LeanCompiler {
     __device__ __forceinline__ bool is_scalar(LeanType t) const {
         if (t.ptr > 0u) return true;
         uint8_t k = env->types[t.tid].kind;
-        return (k >= TY_BOOL && k <= TY_U64) || k == TY_ENUM;
+        return ((k >= TY_BOOL && k <= TY_U64) || k == TY_ENUM) && !env->types[t.tid].is_atomic;
     }
 
     __device__ __forceinline__ bool is_int(LeanType t) const {
@@ -194,7 +195,7 @@ struct LeanCompiler {
     __device__ __forceinline__ LeanType int_promote(LeanType t) const {
         if (t.ptr > 0u) return t;
         const TypeRec& tr = env->types[t.tid];
-        return (tr.kind == TY_ENUM || tr.size < 4u) ? LeanType{TID_I32, 0} : t;
+        return (tr.kind == TY_ENUM && tr.size == 4u && tr.is_unsigned) ? LeanType{TID_U32, 0} : (tr.kind == TY_ENUM || tr.size < 4u) ? LeanType{TID_I32, 0} : t;
     }
 
     __device__ __forceinline__ LeanType usual_arith(LeanType a_t, LeanType b_t) const {
@@ -278,6 +279,7 @@ struct LeanCompiler {
 
     __device__ __forceinline__ void emit_sym_addr(uint8_t reg, uint32_t sid) {
         const SymRec& s = env->syms[sid];
+        if (s.is_tls) fail(9u);
         if (is_kern) {
             a.mov_sym_32s(reg, sid);
         } else if (s.linkage == LINK_STATIC || (s.is_defined && s.section != SEC_UNDEF)) {
@@ -732,7 +734,7 @@ struct LeanCompiler {
             const SymRec& sr = env->syms[sid];
             if (sr.kind == SYM_ENUMVAL) {
                 a.mov_ri64(RAX, (uint64_t)sr.val);
-                return {{TID_I32, 0}, false, 0};
+                return {{sr.type_id, 0}, false, 0};
             }
             if (sr.kind == SYM_VAR) {
                 rt_ops++;
@@ -1128,13 +1130,21 @@ struct LeanCompiler {
         pos++;
         if (kind() == TK_COLON) { fail(15u); return c; }
         uint32_t jf = emit_branch_cond(c.ty, true);
+        const uint32_t t_s = pos;
         LeanVal tv = gen_expr(depth + 1);
+        const uint32_t t_e = pos;
         expect(TK_COLON);
         uint32_t je = a.jmp_rel32();
         a.patch_branch(jf, a.pos);
+        const uint32_t f_s = pos;
         LeanVal fv = gen_cond(depth + 1);
         if (bail) return tv;
-        LeanType rty = (tv.ty.ptr > 0u) ? tv.ty : (fv.ty.ptr > 0u) ? fv.ty :
+        const bool t_void = tv.ty.ptr == 1u && env->types[tv.ty.tid].kind == TY_VOID;
+        const bool f_void = fv.ty.ptr == 1u && env->types[fv.ty.tid].kind == TY_VOID;
+        const bool both_ptr = tv.ty.ptr > 0u && fv.ty.ptr > 0u;
+        LeanType rty = (both_ptr && t_void && !f_void) ? (is_void_zero(kinds, vals, t_s, t_e) ? fv.ty : tv.ty) :
+                       (both_ptr && f_void && !t_void) ? (is_void_zero(kinds, vals, f_s, pos) ? tv.ty : fv.ty) :
+                       (tv.ty.ptr > 0u) ? tv.ty : (fv.ty.ptr > 0u) ? fv.ty :
                        (env->types[tv.ty.tid].kind == TY_VOID || env->types[fv.ty.tid].kind == TY_VOID) ? LeanType{TID_VOID, 0} :
                        usual_arith(tv.ty, fv.ty);
         if (rty.ptr == 0u && env->types[rty.tid].kind != TY_VOID) emit_cast(fv.ty, rty);
@@ -1460,6 +1470,7 @@ struct LeanCompiler {
             uint32_t bs = nbrk;
             wb->loops[ldep++] = {bs, ncnt, 1u};
             in_switch = true;
+            sw_unsigned = is_unsigned(sv.ty) && type_size(sv.ty) >= 4u;
             nsw_cases = 0u;
             sw_def_pos = -1;
             gen_stmt(depth + 1);
@@ -1507,6 +1518,8 @@ struct LeanCompiler {
                 fail(9u); return;
             }
             if (neg) cv = -cv;
+            // The value would have to be converted to the type of the switch.
+            if (cv > 2147483647LL || cv < (sw_unsigned ? 0LL : -2147483648LL)) { fail(9u); return; }
             if (kind() != TK_COLON) { fail(9u); return; } // bail on GNU case range `a ... b:` or complex expr!
             pos++;
             wb->sw_cases[nsw_cases++] = {cv, a.pos};
@@ -1618,7 +1631,7 @@ struct LeanCompiler {
 };
 
 __device__ __forceinline__ bool lean_tok_unsupported(uint8_t k) {
-    return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC ||
+    return (k == TK_ASM || k == TK_FLOAT || k == TK_STATIC || k == TK_ATTRIBUTE ||
             k == TK_GENERIC || k == TK_TYPEOF || k == TK_AUTO_TYPE ||
             k == TK_TYPEDEF || k == TK_EXTERN || k == TK_INT128 ||
             k == TK_FLOAT_KW || k == TK_DOUBLE || k == TK_BUILTIN_CONSTANT_P ||

@@ -424,7 +424,7 @@ static inline bool merge_elf64_objs(
                 } else {
                     // External SHN_UNDEF must be STB_GLOBAL/STB_WEAK (never STB_LOCAL!)
                     uint8_t ebind = (bind == M_STB_WEAK) ? M_STB_WEAK : M_STB_GLOBAL;
-                    OutSym os{nsv, ebind, 0, s.st_other, M_SHN_UNDEF, 0, 0};
+                    OutSym os{nsv, ebind, stt, s.st_other, M_SHN_UNDEF, 0, 0}; // a thread-local symbol says so even when undefined
                     uint32_t tag = enc_glb((uint32_t)globals.size());
                     globals.push_back(os);
                     a_sym_tag[i] = tag;
@@ -465,7 +465,7 @@ static inline bool merge_elf64_objs(
                 continue;
             }
             uint8_t ebind = (bbind == M_STB_WEAK) ? M_STB_WEAK : M_STB_GLOBAL;
-            OutSym os{nsv, ebind, 0, bs.st_other, M_SHN_UNDEF, 0, 0};
+            OutSym os{nsv, ebind, bstt, bs.st_other, M_SHN_UNDEF, 0, 0};
             uint32_t tag = enc_glb((uint32_t)globals.size());
             globals.push_back(os);
             b_sym_tag[i] = tag;

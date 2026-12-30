@@ -20,6 +20,7 @@ int main(int argc, char** argv) {
     }
 
     cudaFree(0); // warm up CUDA driver context
+    CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES)); // the evaluator of #if is recursive
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
     GpuVfs vfs{};
@@ -43,7 +44,9 @@ int main(int argc, char** argv) {
     double pp_ms = 0, dfa_ms = 0, tok_ms = 0, idx_ms = 0;
 
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, pp_ms);
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, dfa_ms, tok_ms);
+    std::vector<uint2> lex_errors;
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, dfa_ms, tok_ms, false, lex_errors);
+    if (!lex_errors.empty()) { fprintf(stderr, "%zu tokens are malformed\n", lex_errors.size()); return 1; }
     run_gpu_structural_indexer(ts, d_tus, num_tus, idx_ms);
 
     CUDA_CHECK(cudaMemcpy(h_tus.data(), d_tus, sizeof(TuDesc) * num_tus, cudaMemcpyDeviceToHost));

@@ -1,0 +1,46 @@
+#pragma once
+#include "compiler_api.hpp"
+
+// What the preprocessor and lexer found out about the files of a batch, for the driver.
+
+struct FrontendDiag {
+    uint32_t    tu;     // index in the batch
+    bool        error;  // else a warning
+    std::string file;
+    uint32_t    line;   // 0 if unknown
+    std::string text;
+};
+
+// A header that is not in the GPU's file system. The host only loads the ones it sees in plain
+// #include lines, so the driver looks for it on disk and starts over if it is there.
+struct FrontendMissingHeader {
+    uint32_t    tu;
+    std::string includer; // path of the file with the #include
+    int32_t     includer_dir;
+    std::string name;
+    bool        quoted, next;
+    bool        required; // false: only __has_include asks
+};
+
+struct FrontendReport {
+    std::vector<FrontendDiag>          diags;
+    std::vector<FrontendMissingHeader> missing;
+};
+
+// Of the last gpu_run_frontend().
+FrontendReport gpu_frontend_report(const GpuVfs& vfs);
+// Of the last gpu_run_frontend_pchs(); bit k is set if shared header k can't be used.
+uint32_t gpu_frontend_bad_pchs();
+
+struct FrontendOptions {
+    bool unsigned_char = false;
+};
+void gpu_frontend_set_options(const FrontendOptions& o);
+
+// For -E: preprocesses a batch and returns the text of each file, with `# line "file"` markers unless
+// `no_markers`. With `macros` it returns the definitions at the end of each file instead (-dM).
+void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, TokenStreamSoA& ts,
+                             bool no_markers, bool macros, std::vector<std::string>& out);
+
+// The files each file of the last batch includes, as ids, itself first (for -MD).
+std::vector<std::vector<int32_t>> gpu_frontend_included_files(uint32_t num_tus);

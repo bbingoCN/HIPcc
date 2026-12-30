@@ -3,11 +3,13 @@
 # compiled one at a time because they share one GPU; a hung kernel would
 # otherwise take the other cases down with it.
 cd "$(dirname "$0")/.." || exit 1
-declare -A want=([ret]=42 [calls]=55 [macros]=100 [hello]=0 [sections]=46 [braced_strings]=0 [big_tables]=0 [nested_logic]=0 [main_noreturn]=0 [bitfield_init]=0 [int_literals]=0 [big_struct]=0)
+export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
+ld="${GPULD:-./build/gpuld}"
+declare -A want=([ret]=42 [calls]=55 [macros]=100 [hello]=0 [sections]=46 [braced_strings]=0 [big_tables]=0 [nested_logic]=0 [main_noreturn]=0 [bitfield_init]=0 [int_literals]=0 [big_struct]=0 [nested_structs]=0 [macro_self]=0 [bitfield_types]=0 [postfix_ops]=0 [cond_types]=0 [shadowed_names]=0 [known_values]=0 [big_function]=0 [vla]=0 [split_goto]=0 [gnu_inline]=0 [call_abi]=0 [wide_numbers]=0 [cleanup_scopes]=0 [thread_local]=0 [constructors]=0 [vector_types]=0 [asm_operands]=0 [builtin_calls]=0 [computed_goto]=0 [unusual_valid]=0 [aligned_locals]=0 [sse_builtins]=0)
 mkdir -p build/smoke; fail=0
-for t in ret calls macros hello sections braced_strings big_tables nested_logic main_noreturn bitfield_init int_literals big_struct; do
+for t in ret calls macros hello sections braced_strings big_tables nested_logic main_noreturn bitfield_init int_literals big_struct nested_structs macro_self bitfield_types postfix_ops cond_types shadowed_names known_values big_function call_abi wide_numbers cleanup_scopes thread_local constructors vector_types asm_operands builtin_calls computed_goto unusual_valid aligned_locals sse_builtins vla gnu_inline split_goto; do
     rm -f "build/smoke/$t"
-    timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" "tests/smoke/$t.c" -o "build/smoke/$t" > "build/smoke/$t.log" 2>&1; rc=$?
+    timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" "tests/smoke/$t.c" -lm -o "build/smoke/$t" > "build/smoke/$t.log" 2>&1; rc=$?
     if [ $rc -ne 0 ] || [ ! -x "build/smoke/$t" ]; then echo "FAIL $t: compiler rc=$rc"; tail -4 "build/smoke/$t.log"; fail=1; continue; fi
     timeout 5 "build/smoke/$t" > "build/smoke/$t.out" 2>&1; got=$?
     if [ $got -eq "${want[$t]}" ]; then echo "PASS $t"; else echo "FAIL $t: exit $got, want ${want[$t]}"; fail=1; fi
@@ -32,6 +34,130 @@ echo "$protos int macros(void);int chunk(void);int after_chunks(void);$main retu
 timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
 if [ $rc -ne 0 ]; then echo "FAIL batch: compiler rc=$rc"; tail -2 $d/log; fail=1
 elif nm $d/out/*.o | grep -qE ' [BDC] (member|node_list|next)$'; then echo "FAIL batch: struct members became variables"; fail=1
-elif ! cc $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL batch: $(grep -m1 -E 'multiple|undefined' $d/link)"; fail=1
+elif ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL batch: $(grep -m1 -E 'multiple|undefined' $d/link)"; fail=1
 else $d/exe; got=$?; [ $got -eq 210 ] && echo "PASS batch" || { echo "FAIL batch: exit $got, want 210"; fail=1; }; fi
+
+# The same program has to give the same object every time; a race between two cores shows up as a few that differ.
+n=$(for i in $(seq 24); do
+    "${GPUCC:-./build/gpucc}" -c tests/smoke/shared_types.c -o build/smoke/shared_types.o > build/smoke/shared_types.log 2>&1
+    $ld build/smoke/shared_types.o -o build/smoke/shared_types && build/smoke/shared_types; echo "$? $(md5sum < build/smoke/shared_types.o)"
+done | sort | uniq -c)
+if [ "$(wc -l <<< "$n")" -eq 1 ] && [[ $n == *" 24 0 "* ]]; then echo "PASS shared_types"; else echo "FAIL shared_types: want 24 equal objects that exit 0, got:"; echo "$n"; fail=1; fi
+
+# Batch case: structs in each file that hold structs from a shared header.
+d=build/smoke/layout; mkdir -p $d/out
+{ printf '#ifndef SHARED_H\n#define SHARED_H\n'
+  for i in $(seq 2000); do echo "struct h$i { char c; long v[$((i % 7 + 1))]; }; /* large enough to be worth sharing */"; done; echo '#endif'; } > $d/shared.h
+main='int main(void){return '; protos=
+for i in $(seq 20); do
+    { echo '#include "shared.h"'; checks=
+      for k in $(seq 60); do
+          n=$(((k * 31 + i * 97) % 2000 + 1))
+          echo "struct t$k { struct h$n h; int x; }; struct u$k { struct t$k t; char y; }; struct w$k { struct u$k u; char tail; };"
+          checks+="{struct w$k w; if (&w.tail - (char *)&w != $((8 * (n % 7 + 4)))) return $k;}"
+      done
+      echo "int f$i(void){$checks return 0;}"; } > $d/f$i.c
+    protos+="int f$i(void);"; main+="f$i()+"
+done
+echo "$protos $main 0;}" > $d/main.c
+timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
+if [ $rc -ne 0 ] || ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL layout: compiler rc=$rc"; tail -2 $d/log; fail=1
+else $d/exe; got=$?; [ $got -eq 0 ] && echo "PASS layout" || { echo "FAIL layout: exit $got, want 0"; fail=1; }; fi
+# Only what a file uses may be undefined in its object; a linker looks for every such symbol.
+d=build/smoke/undefined; mkdir -p $d
+printf 'extern int unused_var, used_var; int unused_fn(void), used_fn(void);\nint f(void) { return used_var + used_fn(); }\n' > $d/a.c
+timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
+got=$(nm -u $d/a.o | awk '{print $2}' | sort | xargs)
+if [ "$got" = "used_fn used_var" ]; then echo "PASS undefined"; else echo "FAIL undefined: got '$got', want 'used_fn used_var'"; fail=1; fi
+
+# A file of tables without a function refers to names of other files.
+d=build/smoke/tables; mkdir -p $d
+printf 'int f(void); int g(void);\nstruct s { long k; int (*f)(void); } t = { 5, f };\nint (*u[])(void) = { f, g };\n' > $d/a.c
+timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
+got=$(nm -u $d/a.o | awk '{print $2}' | sort | xargs)
+if [ "$got" = "f g" ]; then echo "PASS tables"; else echo "FAIL tables: undefined are '$got', want 'f g'"; fail=1; fi
+
+# More declarations than the initial table holds: none may push out a function.
+d=build/smoke/many_decls; mkdir -p $d
+{ for i in $(seq 30000); do echo "extern int decl_$i(int);"; done; echo 'static int one(void) { return 1; }'; echo 'int main(void) { return one() - 1; }'; } > $d/a.c
+if timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" $d/a.c -o $d/exe > $d/log 2>&1 && $d/exe; then echo "PASS many_decls"; else echo "FAIL many_decls: $(tail -1 $d/log)"; fail=1; fi
+
+# Batch case: a function in a shared header that declares a union of its own.
+d=build/smoke/header_types; mkdir -p $d/out
+{ printf '#ifndef H_H\n#define H_H\nunion g { int code; long ops[4]; };\n'
+  for i in $(seq 3000); do echo "extern int declared_$i(union g *first, const union g *rest); /* large enough to be worth sharing */"; done
+  echo 'static inline long op(const union g *x, unsigned i) { return ((__extension__(union { const union g *from; union g *to; })x).to)->ops[i]; }'; echo '#endif'; } > $d/h.h
+main='int main(void) { union g x = { .ops = { 1, 2, 3, 4 } }; return '; protos='#include "h.h"'$'\n'
+for i in $(seq 20); do printf '#include "h.h"\nlong f%d(union g *x) { return op(x, %d); }\n' $i $((i % 4)) > $d/f$i.c; protos+="long f$i(union g *);"; main+="f$i(&x) + "; done
+echo "$protos $main 0; }" > $d/main.c
+timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
+if [ $rc -ne 0 ] || ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL header_types: compiler rc=$rc"; tail -2 $d/log; fail=1
+else $d/exe; got=$?; [ $got -eq 50 ] && echo "PASS header_types" || { echo "FAIL header_types: exit $got, want 50"; fail=1; }; fi
+
+# Compilers that run at the same time, as with `make -j`, take turns on the GPU.
+export G="${GPUCC:-./build/gpucc}"
+got=$(seq 16 | xargs -P8 -I{} bash -c 'timeout 60 $G -c tests/smoke/calls.c -o build/smoke/parallel{}.o > /dev/null 2>&1; echo $?' | sort | uniq -c | xargs)
+if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exit codes (count, code) $got"; fail=1; fi
+
+# What can't be compiled has to be an error. Each line is a part of the message and the code.
+d=build/smoke/rejected; mkdir -p $d; bad=
+while IFS='|' read -r msg code; do
+    printf '%s\n' "$code" > $d/a.c
+    timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1; rc=$?
+    [ $rc -eq 1 ] && grep -q "$msg" $d/log || { bad=1; echo "FAIL rejected: rc=$rc, $(tail -1 $d/log), for: $code"; }
+done <<'EOF'
+_Complex|double f(double x) { _Complex double z = x; z = z * z; return __real__ z; }
+functions inside|int f(int a) { int g(int b) { return a + b; } return g(1); }
+not declared|int f(void) { return missing; }
+not declared|int f(void) { return missing + 1; }
+builtin|int f(int a) { return __builtin_no_such_thing(a); }
+do not fit|struct s { int a; }; int f(struct s x) { return x + 1; }
+do not fit|struct s { int a; }; int f(struct s x, struct s y) { return x == y; }
+do not fit|struct s { int a; }; int g(int); int f(struct s x) { return g(x); }
+do not fit|int f(int a) { return *a; }
+do not fit|int f(float a) { return _Generic(a, int: 1, long: 2); }
+asm operand|int f(int a) { __asm__("nop" : "+y"(a)); return a; }
+vector|typedef int v __attribute__((vector_size(24))); v f(v a) { return a; }
+label|int f(void) { goto nowhere; return 0; }
+label|int f(int a) { static void *t[] = { &&x, &&y }; goto *t[a]; x: return 1; }
+expression|void *f(void) { static void *t[] = { &&x }; x: return t[0]; }
+expression|int f(int a) { return a + ; }
+size of an array|int a[-1];
+size of an array|int f(void) { char a[1 - 2 * !(sizeof(long) == 4)]; return a[0]; }
+size of an array|typedef char t[sizeof(int) - 5 < 0 ? 1 : -1];
+assertion|_Static_assert(0, "no");
+assertion|struct s { int a; }; _Static_assert(sizeof(struct s) == 8, "no"); int x;
+assertion|int f(void) { int a[3]; _Static_assert(sizeof a == 8, "no"); return 0; }
+arguments|int g(int); int f(void) { return g(); }
+arguments|int g(int, ...); int f(void) { return g(); }
+arguments|int g(void); int f(void) { return g(1); }
+arguments|int f(int (*g)(int, int)) { return g(1, 2, 3); }
+not complete|struct s; int f(void) { struct s x; return 0; }
+not complete|struct s; unsigned long f(void) { return sizeof(struct s); }
+not complete|struct s; struct s *f(struct s *p) { return p + 1; }
+not complete|int f(void) { int a[]; return 0; }
+is missing|int f(void) { return 1 }
+is missing|int f(int a) { if (a { return 1; } return 0; }
+is missing|int f(void) { int x = 5 return x; }
+object to assign|int f(int a) { a + 1 = 3; return a; }
+object to assign|int *f(void) { return &5; }
+object to assign|int f(int a) { (a++)++; return a; }
+is not declared|foo bar;
+is not declared|int f(foo x) { return 0; }
+twice|int f(void) { int x; int x; return 0; }
+twice|int f(int x) { switch (x) { default: default: return 0; } }
+not in a switch|int f(int x) { case 1: return x; }
+label|int f(void) { break; }
+do not fit|int f(int *p, int *q) { return p + q; }
+do not fit|int f(int *p) { return p * 2; }
+do not fit|void g(void); int f(void) { return g(); }
+do not fit|int f(int x) { return x(1); }
+do not fit|struct s { int a; }; struct t { int a; }; void f(struct s x, struct t y) { x = y; }
+not constant|int f(void); int g = f();
+not constant|static __thread int t; int *p = &t;
+_Complex|_Complex long double f(_Complex long double z) { return z; }
+not constant|int f(void); int g(void) { static int a = f(); return a; }
+EOF
+[ -z "$bad" ] && echo "PASS rejected" || fail=1
+
 exit $fail

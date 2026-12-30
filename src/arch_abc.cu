@@ -179,7 +179,7 @@ void gpu_run_backend_arch_c(
     if (num_workers < 1) num_workers = 1;
 
     FuncScratch* d_scratches = nullptr;
-    CUDA_CHECK(cudaMalloc(&d_scratches, (size_t)num_workers * sizeof(FuncScratch)));
+    CUDA_CHECK(cudaMalloc(&d_scratches, (size_t)num_workers * FuncScratch::stride(1u)));
 
     CUDA_CHECK(cudaEventRecord(ev0));
     if (total_funcs > 0) {
@@ -294,7 +294,8 @@ __global__ void k_arch_a_tu_per_thread(
     if (tu >= num_tus) return;
 
     FuncJob* my_jobs = d_raw_jobs + (size_t)tu * max_jobs_per_tu;
-    FuncScratch* my_sc = &d_scratches[tu];
+    FuncScratch* my_sc = FuncScratch::at(d_scratches, tu, 1u);
+    my_sc->bind(1u);
     uint32_t n_jobs = 0;
     run_tu_decl_pass_dev(ts, d_tus[tu], d_envs[tu], my_jobs, max_jobs_per_tu, n_jobs, &my_sc->dscr);
     d_tus[tu].func_start = tu * max_jobs_per_tu;
@@ -361,7 +362,8 @@ __global__ void k_arch_b_tu_per_warp(
     __shared__ uint32_t s_next_func;
 
     FuncJob* my_jobs = d_raw_jobs + (size_t)tu * max_jobs_per_tu;
-    FuncScratch* my_sc = &d_scratches[(size_t)tu * 32 + lane];
+    FuncScratch* my_sc = FuncScratch::at(d_scratches, (size_t)tu * 32 + lane, 1u);
+    my_sc->bind(1u);
     if (lane == 0) {
         uint32_t n = 0;
         run_tu_decl_pass_dev(ts, d_tus[tu], d_envs[tu], my_jobs, max_jobs_per_tu, n, &my_sc->dscr);
@@ -487,7 +489,7 @@ static void run_arch_ab_common(
     CUDA_CHECK(cudaMemset(d_bumps, 0,     sizeof(uint32_t) * 4));
 
     size_t n_sc = is_warp_b ? ((size_t)num_tus * 32) : (size_t)num_tus;
-    CUDA_CHECK(cudaMalloc(&d_scratches, n_sc * sizeof(FuncScratch)));
+    CUDA_CHECK(cudaMalloc(&d_scratches, n_sc * FuncScratch::stride(1u)));
     CUDA_CHECK(cudaDeviceSetLimit(cudaLimitStackSize, GPU_STACK_BYTES));
 
     cudaEvent_t ev0, ev1;

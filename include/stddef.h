@@ -19,3 +19,18 @@ typedef struct {
 #define offsetof(type, member) __builtin_offsetof(type, member)
 
 #endif
+
+/* glibc's headers define these to ask for one of the names above; they get them all. */
+#undef __need_size_t
+#undef __need_ptrdiff_t
+#undef __need_wchar_t
+#undef __need_NULL
+#undef __need_max_align_t
+#undef __need_offsetof
+#ifdef __need_wint_t
+#undef __need_wint_t
+#ifndef _WINT_T
+#define _WINT_T
+typedef __WINT_TYPE__ wint_t;
+#endif
+#endif

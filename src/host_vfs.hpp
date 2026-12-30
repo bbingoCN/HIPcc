@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "host_source.hpp"
 #include <string>
 #include <string_view>
 #include <vector>
@@ -148,6 +149,7 @@ struct VfsIncReq {
     bool is_next;
     bool leading;
     std::string rel;
+    bool maybe = false; // the name is only mentioned, by __has_include or a macro: load it if it exists
 };
 
 // ============================================================
@@ -354,6 +356,14 @@ struct DaemonVfsSnapshot {
 struct HostVfsBuilder {
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
+    // Set before build_host(). Its `user_inc_dirs` are the -I ones.
+    std::vector<std::string> quote_dirs, system_dirs, after_dirs; // -iquote, -isystem, -idirafter
+    std::vector<std::pair<std::string, int32_t>> extra_files;     // see find_unloaded()
+    std::vector<std::string> inc_dir_names; // the inc_dirs as spelled
+    int                      num_quote_dirs = 0; // the first of the inc_dirs, which only #include "x" searches
+    std::vector<std::string> display_names; // by file id, see set_display_name()
+    std::vector<std::string> option_errors; // of -D, -U and -include
+    std::string              predefs_sig;   // the predefines without the time
     std::string predefs;
     std::string cached_cwd;
 
@@ -533,11 +543,41 @@ struct HostVfsBuilder {
         }
     }
 
+    // Finds the names in `__has_include(<x>)` and `#define NAME <x.h>`, so that they are loaded.
+    static void find_mentioned_headers(const char* p, const char* le, bool is_define, std::vector<VfsIncReq>& reqs) {
+        auto add = [&](const char* ns, const char* ne, bool quoted, bool next) {
+            if (ne > ns) reqs.push_back({quoted, next, false, std::string(ns, (size_t)(ne - ns)), true});
+        };
+        if (is_define) {
+            while (le > p && (src_is_blank(le[-1]) || le[-1] == '\n')) le--;
+            if (le - p < 5 || (le[-1] != '>' && le[-1] != '"') || le[-3] != '.' || (le[-2] | 32) != 'h') return;
+            const char open = le[-1] == '>' ? '<' : '"';
+            const char* q = le - 2;
+            while (q > p && *q != open) q--;
+            if (q > p && *q == open && (q[-1] == ' ' || q[-1] == '\t')) add(q + 1, le - 1, open == '"', false);
+            return;
+        }
+        while ((p = (const char*)memmem(p, (size_t)(le - p), "__has_include", 13)) != nullptr) {
+            p += 13;
+            const bool next = le - p > 5 && memcmp(p, "_next", 5) == 0;
+            if (next) p += 5;
+            while (p < le && (src_is_blank(*p) || *p == '(')) p++;
+            if (p >= le || (*p != '<' && *p != '"')) continue;
+            const char* e = (const char*)memchr(p + 1, *p == '<' ? '>' : '"', (size_t)(le - p - 1));
+            if (!e) return;
+            add(p + 1, e, *p == '"', next);
+            p = e;
+        }
+    }
+
     // ============================================================
     // Fast Single-Pass AVX2 Scanner: '\r' -> ' ' AND extract #include/#define
+    // Returns true if the file has a construct that needs SourceRewriter.
     // ============================================================
-    static void scan_cr_and_includes_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs) {
+    static bool scan_source_avx2(char* buf, size_t rd, std::vector<VfsIncReq>& reqs, bool trigraphs) {
         reqs.clear();
+        bool rare = trigraphs && ::memmem(buf, rd, "??", 2) != nullptr;
+        if (rd >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) memset(buf, ' ', 3); // byte order mark
         char* const base = buf;
         char* const end = buf + rd;
         // `#`s of the includes that nothing but comments and other includes precede.
@@ -549,7 +589,10 @@ struct HostVfsBuilder {
             const char* b = hp;
             while (b > base && b[-1] != '\n') {
                 char ch = b[-1];
-                if (ch != ' ' && ch != '\t' && ch != '\r') return;
+                if (!src_is_blank(ch)) {
+                    if (ch == '/' && b - 2 >= base && b[-2] == '*') rare = true; // a comment before the #
+                    return;
+                }
                 b--;
             }
             const char* le = (const char*)memchr(hp, '\n', (size_t)(end - hp));
@@ -557,6 +600,14 @@ struct HostVfsBuilder {
 
             const char* p = hp + 1;
             while (p < le && (*p == ' ' || *p == '\t' || *p == '\r')) p++;
+            if (p + 3 >= le) return;
+            if (*p == '/') { rare = true; return; } // a comment before the directive's name
+            if (*p == 'd' && memcmp(p, "def", 3) == 0) { find_mentioned_headers(p, le, true, reqs); return; }
+            if ((*p == 'i' && p[1] == 'f') || (*p == 'e' && p[1] == 'l')) {
+                if (le - p > 7 && memcmp(p, "elif", 4) == 0 && (p[4] == 'd' || p[4] == 'n')) rare = true;
+                find_mentioned_headers(p, le, false, reqs);
+                return;
+            }
             bool is_next = false;
             if (p + 12 <= le && memcmp(p, "include_next", 12) == 0 &&
                 (p + 12 == le || p[12] == ' ' || p[12] == '\t' || p[12] == '\r' || p[12] == '<' || p[12] == '"')) {
@@ -579,17 +630,45 @@ struct HostVfsBuilder {
             reqs.push_back({open_ch == '"', is_next, is_lead, std::string(ns, (size_t)(ne - ns))});
         };
 
+        // Line splices next to a space are handled on the GPU, the others when they split a token.
+        auto handle_backslash = [&](const char* p) {
+            if (rare || p + 1 >= end) return;
+            const char c = p[1];
+            if (c == '\n') {
+                const char before = p > base ? p[-1] : '\n', after = p + 2 < end ? p[2] : '\n';
+                if ((src_is_name(before) || before == '.') && (src_is_name(after) || after == '.')) rare = true;
+                else if (after == '\\' || before == '\\') rare = true;
+                else if ((before == '/' || before == '*' || before == '#') && (after == '/' || after == '*' || after == '#')) rare = true;
+                else {
+                    const char* ls = (const char*)memrchr(base, '\n', (size_t)(p - base));
+                    ls = ls ? ls + 1 : base;
+                    rare = ::memmem(ls, (size_t)(p - ls), "//", 2) != nullptr;
+                }
+            } else if (src_is_blank(c)) {
+                const char* q = p + 1;
+                while (q < end && src_is_blank(*q)) q++;
+                rare = q < end && *q == '\n';
+            } else if (c == 'u' || c == 'U') {
+                rare = p + 5 < end && is_xdigit_ch((unsigned char)p[2]) && is_xdigit_ch((unsigned char)p[3]) &&
+                       is_xdigit_ch((unsigned char)p[4]) && is_xdigit_ch((unsigned char)p[5]);
+            }
+        };
+
         size_t i = 0;
 #if defined(__AVX2__)
-        const __m256i v_cr   = _mm256_set1_epi8('\r');
+        const __m256i v_vt   = _mm256_set1_epi8('\v'); // \v, \f and \r follow each other
+        const __m256i v_two  = _mm256_set1_epi8(2);
         const __m256i v_hash = _mm256_set1_epi8('#');
+        const __m256i v_bs   = _mm256_set1_epi8('\\');
+        const __m256i v_pct  = _mm256_set1_epi8('%');
         for (; i + 32 <= rd; i += 32) {
             __m256i v = _mm256_loadu_si256((const __m256i*)(base + i));
-            uint32_t m_cr = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_cr));
-            while (__builtin_expect(m_cr != 0, 0)) {
-                uint32_t bit = (uint32_t)__builtin_ctz(m_cr);
-                base[i + bit] = ' ';
-                m_cr &= m_cr - 1;
+            const __m256i d = _mm256_sub_epi8(v, v_vt);
+            uint32_t m_ws = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(
+                _mm256_cmpeq_epi8(_mm256_min_epu8(d, v_two), d), _mm256_cmpeq_epi8(v, _mm256_setzero_si256())));
+            while (__builtin_expect(m_ws != 0, 0)) {
+                base[i + (uint32_t)__builtin_ctz(m_ws)] = ' ';
+                m_ws &= m_ws - 1;
             }
             uint32_t m_h = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(v, v_hash));
             while (__builtin_expect(m_h != 0, 0)) {
@@ -597,30 +676,39 @@ struct HostVfsBuilder {
                 handle_hash(base + i + bit);
                 m_h &= m_h - 1;
             }
-        }
-#elif defined(__SSE2__)
-        const __m128i v_cr   = _mm_set1_epi8('\r');
-        const __m128i v_hash = _mm_set1_epi8('#');
-        for (; i + 16 <= rd; i += 16) {
-            __m128i v = _mm_loadu_si128((const __m128i*)(base + i));
-            uint32_t m_cr = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_cr));
-            while (__builtin_expect(m_cr != 0, 0)) {
-                uint32_t bit = (uint32_t)__builtin_ctz(m_cr);
-                base[i + bit] = ' ';
-                m_cr &= m_cr - 1;
-            }
-            uint32_t m_h = (uint32_t)_mm_movemask_epi8(_mm_cmpeq_epi8(v, v_hash));
-            while (__builtin_expect(m_h != 0, 0)) {
-                uint32_t bit = (uint32_t)__builtin_ctz(m_h);
-                handle_hash(base + i + bit);
-                m_h &= m_h - 1;
+            uint32_t m_b = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_cmpeq_epi8(v, v_bs), _mm256_cmpeq_epi8(v, v_pct)));
+            while (__builtin_expect(m_b != 0, 0)) {
+                const char* p = base + i + (uint32_t)__builtin_ctz(m_b);
+                if (*p == '\\') handle_backslash(p);
+                else if (p + 1 < end && p[1] == ':') rare = true;
+                m_b &= m_b - 1;
             }
         }
 #endif
         for (; i < rd; i++) {
-            if (base[i] == '\r') base[i] = ' ';
-            else if (base[i] == '#') handle_hash(base + i);
+            const char c = base[i];
+            if (c == '\r' || c == '\f' || c == '\v' || c == '\0') base[i] = ' ';
+            else if (c == '#') handle_hash(base + i);
+            else if (c == '\\') handle_backslash(base + i);
+            else if (c == '%' && i + 1 < rd && base[i + 1] == ':') rare = true;
         }
+        return rare;
+    }
+
+    LangOpts lang; // set before build_host()
+
+    // Scans a file that has `rd` bytes and room for two more, and rewrites it if it has to be.
+    void prepare_source(RawByteVec& buf, size_t& rd, std::vector<VfsIncReq>& incs) const {
+        if (scan_source_avx2(buf.data(), rd, incs, lang.trigraphs)) {
+            const std::string text = SourceRewriter{buf.data(), rd, lang.trigraphs, {}, 0}.run();
+            rd = text.size();
+            buf.alloc_uninit(rd + 2);
+            memcpy(buf.data(), text.data(), rd);
+            scan_source_avx2(buf.data(), rd, incs, false);
+        }
+        buf.sz = rd + 2;
+        buf.data()[rd] = '\n';
+        buf.data()[rd + 1] = '\0';
     }
 
     static inline size_t find_interesting_in_line(const char* s, size_t pos, size_t len) {
@@ -853,12 +941,9 @@ struct HostVfsBuilder {
             rd += (size_t)n;
         }
         ::close(fd);
-        buf.sz = rd + 2;
-        buf.data()[rd] = '\n';
-        buf.data()[rd + 1] = '\0';
 
         std::vector<VfsIncReq> incs;
-        scan_cr_and_includes_avx2(buf.data(), rd, incs);
+        prepare_source(buf, rd, incs);
 
         uint64_t g_hash = 0;
         std::string g_name;
@@ -1074,7 +1159,7 @@ struct HostVfsBuilder {
                     std::string qcand = norm_path(cur_dir + "/" + rq.rel);
                     auto pit = path_to_id.find(qcand);
                     if (pit != path_to_id.end()) { req_ref[i][r] = pit->second; continue; }
-                    if (missing_paths.count(qcand)) {
+                    if (missing_paths.count(qcand) && num_quote_dirs == 0) {
                         auto ait = angle_inc_cache.find(rq.rel);
                         if (ait != angle_inc_cache.end()) { req_ref[i][r] = ait->second; continue; }
                     }
@@ -1132,14 +1217,15 @@ struct HostVfsBuilder {
                 }
             }
             if (!jb.is_next) {
+                if (jb.is_quoted) for (int k = 0; k < num_quote_dirs; k++) if (probe_inc_dir(k, jb.rel, out)) return;
                 out.used_angle_fallback = true;
                 auto ait = angle_inc_cache.find(jb.rel);
                 if (ait != angle_inc_cache.end()) { out.existing_fid = ait->second; return; }
-                for (int k = 0; k < (int)inc_dirs.size(); k++) {
+                for (int k = num_quote_dirs; k < (int)inc_dirs.size(); k++) {
                     if (probe_inc_dir(k, jb.rel, out)) return;
                 }
             } else {
-                int start_idx = jb.inc_dir_id + 1;
+                int start_idx = std::max(jb.inc_dir_id + 1, jb.is_quoted ? 0 : num_quote_dirs);
                 for (int k = start_idx; k < (int)inc_dirs.size(); k++) {
                     if (probe_inc_dir(k, jb.rel, out)) return;
                 }
@@ -1174,7 +1260,8 @@ struct HostVfsBuilder {
                 int64_t ref = req_ref[i][r];
                 int32_t target = (ref <= -2) ? job_fid[(size_t)(-2 - ref)] : (int32_t)ref;
                 if (target < 0 && rq_vec[r].leading) lead_ok = false; // the sequence ends at a missing file
-                if (target >= 0) {
+                if (target >= 0) set_display_name(target, fid, rq_vec[r]);
+                if (target >= 0 && !rq_vec[r].maybe) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].leading && lead_ok) resolved_pre.push_back(target);
                 }
@@ -1182,6 +1269,46 @@ struct HostVfsBuilder {
             file_direct_incs[fid] = std::move(resolved_all);
             file_leading_incs[fid] = std::move(resolved_pre);
         }
+    }
+
+    // Gives a header the name that gcc shows in __FILE__: the directory it was found in, as spelled on the
+    // command line or in the name of the file that includes it, and the name in the #include. A
+    // header that is found in two ways keeps the first one.
+    void set_display_name(int32_t target, int32_t from, const VfsIncReq& rq) {
+        if (display_names.size() < files.size()) display_names.resize(files.size());
+        std::string& d = display_names[(size_t)target];
+        if (!d.empty()) return;
+        const std::string path(paths_buf.data() + files[target].path_off, files[target].path_len);
+        const std::string& by = display_names[(size_t)from];
+        if (rq.is_quoted && !rq.is_next) {
+            const std::string dir(paths_buf.data() + files[from].dir_off, files[from].dir_len);
+            if (rq.rel[0] == '/') { d = rq.rel; return; }
+            if (norm_path(dir + "/" + rq.rel) == path) { d = by.substr(0, by.rfind('/') + 1) + rq.rel; return; }
+        }
+        const int k = files[target].include_dir_id;
+        if (k >= 0 && (size_t)k < inc_dir_names.size() && norm_path(inc_dirs[(size_t)k] + "/" + rq.rel) == path) d = inc_dir_names[(size_t)k] + "/" + rq.rel;
+        else d = path;
+    }
+
+    // Looks on disk for a header the GPU could not find, because its name is not in a plain #include.
+    // Returns its path if the next build_host() will load it (by `extra_files`), or "".
+    std::string find_unloaded(const std::string& includer_path, int includer_dir_id, const std::string& rel, bool quoted, bool next, int32_t& dir_id) {
+        auto probe = [&](const std::string& p) {
+            struct stat st{};
+            return !path_to_id.count(p) && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
+        };
+        if (quoted && !next) {
+            dir_id = includer_dir_id;
+            const std::string p = norm_path(rel[0] == '/' ? rel : dirname_of(includer_path) + "/" + rel);
+            if (probe(p)) return p;
+        }
+        for (int k = next ? includer_dir_id + 1 : 0; k < (int)inc_dirs.size(); k++) {
+            if (k < num_quote_dirs && !quoted) continue;
+            const std::string p = norm_path(rel[0] == '/' ? rel : inc_dirs[(size_t)k] + "/" + rel);
+            dir_id = k;
+            if (probe(p)) return p;
+        }
+        return "";
     }
 
     // Chooses which headers to compile once and share. A header may depend on everything
@@ -1232,6 +1359,7 @@ struct HostVfsBuilder {
 
         for (uint32_t t = 0; t < nt; t++) {
             uint32_t cur = 0;
+            if (tu_fids[t] < 0) continue;
             for (int32_t h : file_leading_incs[tu_fids[t]]) {
                 // The file still includes the header itself, so its include guard has to skip it.
                 if (files[h].guard_hash == 0) break;
@@ -1402,7 +1530,6 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr)
@@ -1417,12 +1544,23 @@ struct HostVfsBuilder {
         else cached_cwd.clear();
 
         inc_dirs.clear();
-        for (auto& d : user_inc_dirs) inc_dirs.push_back(norm_path(make_abs(d)));
-        inc_dirs.push_back(norm_path(builtin_inc_dir));
-        if (!nostdinc) {
-            inc_dirs.push_back("/usr/include/x86_64-linux-gnu");
-            inc_dirs.push_back("/usr/include");
-        }
+        inc_dir_names.clear();
+        display_names.clear();
+        option_errors.clear();
+        auto add_dir = [&](const std::string& d) {
+            std::string name = d;
+            while (name.size() > 1 && name.back() == '/') name.pop_back();
+            inc_dirs.push_back(norm_path(make_abs(d)));
+            inc_dir_names.push_back(std::move(name));
+        };
+        for (auto& d : quote_dirs) add_dir(d);
+        num_quote_dirs = (int)inc_dirs.size();
+        for (auto& d : user_inc_dirs) add_dir(d);
+        for (auto& d : system_dirs) add_dir(d);
+        const size_t builtin_idx = inc_dirs.size();
+        add_dir(builtin_inc_dir);
+        if (!nostdinc) for (const char* d : {"/usr/local/include", "/usr/include/x86_64-linux-gnu", "/usr/include"}) add_dir(d);
+        for (auto& d : after_dirs) add_dir(d);
         inc_dir_fds.resize(inc_dirs.size(), -1);
         for (size_t k = 0; k < inc_dirs.size(); k++) {
             inc_dir_fds[k] = ::open(inc_dirs[k].c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -1432,91 +1570,15 @@ struct HostVfsBuilder {
         for (auto& d : cli_defines) {
             if (d == "__KERNEL__" || d.rfind("__KERNEL__=", 0) == 0) is_kernel = true;
         }
-
-        std::string pd;
-        pd.reserve(4096);
-        pd += "#define __STDC__ 1\n";
-        pd += is_kernel ? "#define __STDC_HOSTED__ 0\n" : "#define __STDC_HOSTED__ 1\n";
-        pd += (is_c11 || is_kernel) ? "#define __STDC_VERSION__ 201112L\n" : "#define __STDC_VERSION__ 199901L\n";
-        pd +=
-            "#define __GPUCC__ 1\n"
-            "#define __x86_64__ 1\n"
-            "#define __x86_64 1\n"
-            "#define __amd64__ 1\n"
-            "#define __amd64 1\n"
-            "#define __LP64__ 1\n"
-            "#define _LP64 1\n"
-            "#define __linux__ 1\n"
-            "#define __linux 1\n"
-            "#define linux 1\n"
-            "#define __unix__ 1\n"
-            "#define __unix 1\n"
-            "#define unix 1\n"
-            "#define __ELF__ 1\n"
-            "#define __ORDER_LITTLE_ENDIAN__ 1234\n"
-            "#define __ORDER_BIG_ENDIAN__ 4321\n"
-            "#define __BYTE_ORDER__ 1234\n"
-            "#define __FLOAT_WORD_ORDER__ 1234\n"
-            "#define __SIZEOF_POINTER__ 8\n"
-            "#define __SIZEOF_LONG__ 8\n"
-            "#define __SIZEOF_LONG_LONG__ 8\n"
-            "#define __SIZEOF_INT__ 4\n"
-            "#define __SIZEOF_SHORT__ 2\n"
-            "#define __SIZEOF_FLOAT__ 4\n"
-            "#define __SIZEOF_DOUBLE__ 8\n"
-            "#define __SIZEOF_LONG_DOUBLE__ 16\n"
-            "#define __SIZEOF_INT128__ 16\n"
-            "#define __SIZEOF_SIZE_T__ 8\n"
-            "#define __SIZEOF_PTRDIFF_T__ 8\n"
-            "#define __SIZEOF_WCHAR_T__ 4\n"
-            "#define __CHAR_BIT__ 8\n"
-            "#define __SCHAR_MAX__ 127\n"
-            "#define __SHRT_MAX__ 32767\n"
-            "#define __INT_MAX__ 2147483647\n"
-            "#define __LONG_MAX__ 9223372036854775807L\n"
-            "#define __LONG_LONG_MAX__ 9223372036854775807LL\n"
-            "#define __SIZE_TYPE__ unsigned long\n"
-            "#define __PTRDIFF_TYPE__ long\n"
-            "#define __WCHAR_TYPE__ int\n"
-            "#define __WINT_TYPE__ unsigned int\n"
-            "#define __INTMAX_TYPE__ long\n"
-            "#define __UINTMAX_TYPE__ unsigned long\n"
-            "#define __INTPTR_TYPE__ long\n"
-            "#define __UINTPTR_TYPE__ unsigned long\n"
-            "#define __INT8_TYPE__ signed char\n"
-            "#define __INT16_TYPE__ short\n"
-            "#define __INT32_TYPE__ int\n"
-            "#define __INT64_TYPE__ long\n"
-            "#define __UINT8_TYPE__ unsigned char\n"
-            "#define __UINT16_TYPE__ unsigned short\n"
-            "#define __UINT32_TYPE__ unsigned int\n"
-            "#define __UINT64_TYPE__ unsigned long\n"
-            "#define __DATE__ \"Dec 26 2026\"\n"
-            "#define __TIME__ \"00:00:00\"\n"
-            "#define _Pragma(x)\n"
-            "#define static_assert _Static_assert\n";
-        if (compile_flags & CF_UNSIGNED_CHAR) {
-            pd += "#define __CHAR_UNSIGNED__ 1\n";
+        Predefines pre;
+        pre.init(lang, is_kernel);
+        for (auto& def : cli_defines) { // the -D and -U options, in order
+            const std::string err = pre.apply(def);
+            if (!err.empty()) option_errors.push_back(err);
         }
-        if (is_kernel) {
-            pd += "#define __GNUC__ 13\n"
-                  "#define __GNUC_MINOR__ 3\n"
-                  "#define __GNUC_PATCHLEVEL__ 0\n"
-                  "#define __GNUC_STDC_INLINE__ 1\n"
-                  "#define __GCC_ASM_FLAG_OUTPUTS__ 1\n"
-                  "#define __NO_INLINE__ 1\n";
-        }
-        for (auto& def : cli_defines) {
-            auto eq = def.find('=');
-            pd += "#define ";
-            if (eq == std::string::npos) {
-                pd += def; pd += " 1\n";
-            } else {
-                pd.append(def.data(), eq); pd.push_back(' ');
-                pd.append(def.data() + eq + 1, def.size() - eq - 1); pd.push_back('\n');
-            }
-        }
-        predefs = std::move(pd);
+        predefs = pre.source();
+        pre.undef("__TIME__");
+        predefs_sig = pre.source();
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
         files.reserve(tu_paths.size() + 512);
@@ -1528,32 +1590,56 @@ struct HostVfsBuilder {
         std::queue<int32_t> bfs;
         std::vector<std::pair<std::string, int32_t>> tu_batch;
         tu_batch.reserve(tu_paths.size());
-        for (auto& p : tu_paths) tu_batch.emplace_back(make_abs(p), -1);
-        std::vector<int32_t> tu_file_ids = load_files_parallel(tu_batch, true, bfs);
-        for (size_t i = 0; i < tu_file_ids.size(); i++) {
-            if (tu_file_ids[i] < 0) {
-                fprintf(stderr, "gpucc: cannot open input file: %s\n", tu_paths[i].c_str());
-                return {};
+        for (auto& p : tu_paths) {
+            const std::string path = make_abs(p == "-" ? "<stdin>" : p);
+            struct stat st{};
+            // Standard input, /dev/null and pipes: read them here, once, whatever their size says.
+            const bool special = p == "-" || (::stat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode) && !S_ISDIR(st.st_mode));
+            if (special && !path_to_id.count(path)) {
+                const int fd = p == "-" ? ::dup(0) : ::open(path.c_str(), O_RDONLY);
+                std::string text;
+                char part[65536];
+                for (ssize_t k; fd >= 0 && (k = ::read(fd, part, sizeof(part))) > 0;) text.append(part, (size_t)k);
+                if (fd >= 0) ::close(fd);
+                RawFileBuf rf;
+                rf.np = path;
+                rf.ok = fd >= 0;
+                size_t rd = text.size();
+                rf.data.alloc_uninit(rd + 2);
+                memcpy(rf.data.data(), text.data(), rd);
+                prepare_source(rf.data, rd, rf.incs);
+                rf.rd_len = (uint32_t)rd;
+                commit_raw_file(rf, bfs);
             }
+            tu_batch.emplace_back(path, -1);
         }
+        std::vector<int32_t> tu_file_ids = load_files_parallel(tu_batch, true, bfs);
+        display_names.resize(files.size());
+        for (size_t i = 0; i < tu_file_ids.size(); i++)
+            if (tu_file_ids[i] >= 0 && display_names[(size_t)tu_file_ids[i]].empty()) display_names[(size_t)tu_file_ids[i]] = tu_paths[i] == "-" ? "<stdin>" : tu_paths[i];
 
         built_force_fids.clear();
         for (auto& fi : force_includes) {
             int32_t fid = load_file(make_abs(fi), -1, bfs);
-            if (fid < 0) {
-                for (int k = 0; k < (int)inc_dirs.size(); k++) {
-                    fid = load_file(inc_dirs[k] + "/" + fi, k, bfs);
-                    if (fid >= 0) break;
-                }
+            std::string name = fi;
+            for (int k = 0; fid < 0 && k < (int)inc_dirs.size() && fi[0] != '/'; k++) {
+                fid = load_file(inc_dirs[k] + "/" + fi, k, bfs);
+                name = inc_dir_names[(size_t)k] + "/" + fi;
             }
-            if (fid >= 0) built_force_fids.push_back(fid);
+            if (fid < 0) { option_errors.push_back(fi + ": No such file or directory"); continue; }
+            display_names.resize(files.size());
+            if (display_names[(size_t)fid].empty()) display_names[(size_t)fid] = name;
+            built_force_fids.push_back(fid);
         }
+        if (built_force_fids.size() > 8) { // GpuVfs has room for 8, so one file includes them all
+            std::string all;
+            for (int32_t f : built_force_fids) all += "#include \"" + std::string(paths_buf.data() + files[f].path_off, files[f].path_len) + "\"\n";
+            built_force_fids.assign(1, add_virtual_file("/__gpucc_forced.h", all));
+        }
+        if (!extra_files.empty()) load_files_parallel(extra_files, false, bfs);
 
-        std::vector<std::string> preload_list;
-        preload_list.reserve(user_inc_dirs.size() + 1);
-        for (size_t k = 0; k < user_inc_dirs.size(); k++) preload_list.push_back(inc_dirs[k]);
-        preload_list.push_back(inc_dirs[user_inc_dirs.size()]);
-        preload_project_headers(preload_list, 0, bfs);
+        const std::vector<std::string> preload_list(inc_dirs.begin() + num_quote_dirs, inc_dirs.begin() + (long)builtin_idx + 1);
+        preload_project_headers(preload_list, num_quote_dirs, bfs);
 
         while (!bfs.empty()) {
             std::vector<int32_t> level;
@@ -1586,11 +1672,19 @@ struct HostVfsBuilder {
             built_htab[slot].file_id  = (int32_t)i;
         }
 
+        // The GPU finds a file by its slot in the table, so path_hash is free to say where its name is.
+        for (size_t i = 0; i < files.size(); i++) {
+            const bool named = i < display_names.size() && !display_names[i].empty();
+            if (!named) { files[i].path_hash = ((uint64_t)files[i].path_off << 32) | files[i].path_len; continue; }
+            files[i].path_hash = ((uint64_t)paths_buf.size() << 32) | (uint32_t)display_names[i].size();
+            paths_buf += display_names[i];
+        }
+
         built_inc_off.resize(inc_dirs.size());
         built_inc_len.resize(inc_dirs.size());
         for (size_t i = 0; i < inc_dirs.size(); i++) {
             built_inc_off[i] = (uint32_t)paths_buf.size();
-            built_inc_len[i] = (uint32_t)inc_dirs[i].size();
+            built_inc_len[i] = (uint32_t)inc_dirs[i].size() | ((int)i < num_quote_dirs ? 0x80000000u : 0u); // see vfs_resolve_include()
             paths_buf.append(inc_dirs[i]);
             paths_buf.push_back('\0');
         }
@@ -1678,12 +1772,11 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        bool is_c11 = false,
         MultiPchPlan* out_pch_plan = nullptr,
         uint32_t max_pchs = 0)
     {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
-                               force_includes, nostdinc, compile_flags, is_c11,
+                               force_includes, nostdinc, compile_flags,
                                out_pch_plan, max_pchs, nullptr);
         if (fids.empty() && !tu_paths.empty()) exit(1);
         upload_to_gpu(out_vfs, nullptr);
@@ -1795,7 +1888,7 @@ struct HostVfsBuilder {
         auto mix_str = [&](const std::string& s) { mix_u64((uint64_t)s.size()); mix_bytes(s.data(), s.size()); };
 
         mix_str(env_key);
-        mix_str(predefs);
+        mix_str(predefs_sig);
         // Include inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
         mix_u64((uint64_t)inc_dirs.size());
         for (const auto& d : inc_dirs) {

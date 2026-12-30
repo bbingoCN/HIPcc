@@ -267,7 +267,8 @@ static __global__ void k_elf_layout_tus(
     uint32_t num_jobs,
     const char* __restrict__ d_src,
     ElfOutputDesc* __restrict__ d_out,
-    uint32_t* __restrict__ d_tu_elf_sizes)
+    uint32_t* __restrict__ d_tu_elf_sizes,
+    bool only_used = false) // leave out symbols that are neither defined nor referenced (is_referenced bit 2)
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -521,6 +522,7 @@ static __global__ void k_elf_layout_tus(
         uint8_t kind = __ldg(&s.kind);
         uint8_t link = __ldg(&s.linkage);
         if ((kind != SYM_VAR && kind != SYM_FUNC) || link == LINK_LOCAL) continue;
+        if (only_used && !s.is_defined && !(s.is_referenced & 4u)) continue;
         if (link == LINK_STATIC) my_loc++; else my_glb++;
         uint32_t alen = __ldg(&s.asm_name_len);
         uint32_t nlen = (alen > 0u) ? alen : __ldg(&s.name_len);
@@ -639,7 +641,8 @@ static __global__ void k_elf_emit_tus(
     uint8_t* __restrict__ d_elf_buf,
     uint32_t* __restrict__ d_sym_to_elf_all,
     uint32_t max_syms_per_tu,
-    uint32_t emit_text_inline = 1u)
+    uint32_t emit_text_inline = 1u,
+    bool only_used = false)
 {
     uint32_t tu = blockIdx.x;
     if (tu >= num_tus) return;
@@ -767,14 +770,15 @@ static __global__ void k_elf_emit_tus(
 
         // Emit Section Headers
         Elf64_Shdr_Dev* sh = (Elf64_Shdr_Dev*)(out + s_shdr_off);
+        const uint64_t dalign = env.data_align > 16u ? env.data_align : 16u;
         sh[1] = {1,  1, 6, 0, s_text_off,   text_sz,         0, 0, 16, 0};
-        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, 16, 0};
-        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, 16, 0};
-        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, 16, 0};
+        sh[2] = {7,  1, 2, 0, s_rodata_off, env.rodata_size, 0, 0, dalign, 0};
+        sh[3] = {15, 1, 3, 0, s_data_off,   env.data_size,   0, 0, dalign, 0};
+        sh[4] = {21, 8, 3, 0, s_data_off + env.data_size, env.bss_size, 0, 0, dalign, 0};
         for (uint32_t c = 0u; c < nc; c++) {
             const CustomSecRec& cs = env.custom_secs[c];
-            uint32_t shtype  = cs.is_nobits ? 8u : 1u;
-            uint64_t shflags = cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL);
+            uint32_t shtype  = cs.is_nobits ? 8u : (cs.kind >= CSEC_INIT_ARRAY) ? (uint32_t)cs.kind : 1u;
+            uint64_t shflags = (cs.is_exec ? 6ULL : (cs.is_write ? 3ULL : 2ULL)) | (cs.kind == CSEC_TLS ? 0x400ULL : 0ULL);
             uint64_t shalign = cs.align ? (uint64_t)cs.align : 1ULL;
             sh[5u + c] = {s_csec_shname[c], shtype, shflags, 0, s_csec_off[c], cs.size, 0, 0, shalign, 0};
         }
@@ -821,7 +825,8 @@ static __global__ void k_elf_emit_tus(
             const SymRec& s = env.syms[i];
             kind = __ldg(&s.kind);
             uint8_t link = __ldg(&s.linkage);
-            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL) {
+            if ((kind == SYM_VAR || kind == SYM_FUNC) && link != LINK_LOCAL &&
+                !(only_used && !s.is_defined && !(s.is_referenced & 4u))) {
                 keep = true;
                 is_local = (link == LINK_STATIC);
                 uint32_t alen = __ldg(&s.asm_name_len);
@@ -864,7 +869,7 @@ static __global__ void k_elf_emit_tus(
                 uint8_t is_weak = __ldg(&s.is_weak);
                 uint8_t sec     = __ldg(&s.section);
                 uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
-                uint8_t stt  = is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
+                uint8_t stt  = s.is_tls ? 6u : is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
                     if (sec >= 1u && sec <= 4u) shndx = sec;

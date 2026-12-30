@@ -415,6 +415,13 @@ struct HostX64Enc {
         add_reloc(pos(), sym_idx, R_X86_64_GOTPCREL, -4);
         emit32(0);
     }
+    // mov %fs:0, d; add sym@gottpoff(%rip), d
+    inline void tls_addr(uint8_t d, int32_t sym_idx) {
+        emit8(0x64); rex(true, d, 0, 0); emit8(0x8B); modrm(0, d, 4); emit8(0x25); emit32(0);
+        rex(true, d, 0, 0); emit8(0x03); modrm(0, d, 5);
+        add_reloc(pos(), sym_idx, R_X86_64_GOTTPOFF, -4);
+        emit32(0);
+    }
     inline void mov_sym_32s(uint8_t d, int32_t sym_idx) {
         rex(true, 0, 0, d); emit8(0xC7); modrm(3, 0, d);
         add_reloc(pos(), sym_idx, R_X86_64_32S, 0);
@@ -563,7 +570,7 @@ static inline bool is_ident_char(char c) {
     return is_ident_start(c) || (c >= '0' && c <= '9');
 }
 
-enum RegClass : uint8_t { RC_NONE = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST };
+enum RegClass : uint8_t { RC_NONE = 0, RC_GPR, RC_GPR_HI8, RC_SEG, RC_CR, RC_DR, RC_RIP, RC_ST, RC_XMM };
 
 struct RegInfo {
     RegClass cls = RC_NONE;
@@ -580,6 +587,12 @@ static inline RegInfo parse_reg(std::string_view s) {
     if (s == "st") return {RC_ST, 0, 10};
     if (s.size() == 5 && s[0] == 's' && s[1] == 't' && s[2] == '(' && s[4] == ')' && s[3] >= '0' && s[3] <= '7')
         return {RC_ST, (uint8_t)(s[3] - '0'), 10};
+    if (s.size() >= 4 && s.substr(0, 3) == "xmm") {
+        int n = 0;
+        for (char c : s.substr(3)) { if (c < '0' || c > '9') return {}; n = n * 10 + (c - '0'); }
+        if (n > 15) return {};
+        return {RC_XMM, (uint8_t)n, 16};
+    }
     // Segment registers
     if (s == "es") return {RC_SEG, 0, 2};
     if (s == "cs") return {RC_SEG, 1, 2};
@@ -1608,6 +1621,178 @@ static inline bool emit_directive(
     return false;
 }
 
+// [prefix] [REX] 0F opcode modrm [imm8]. `op` is 0x0FNN, 0x0F38NN or 0x0F3ANN.
+static inline bool emit_sse_op(MiniAsOut& out, uint8_t pfx, bool w, uint32_t op, uint8_t reg, const AsmOperand& rm, int imm = -1) {
+    if (pfx) out.emit8(pfx);
+    emit_rex_for_rm(out, w ? 8 : 4, reg, rm);
+    if (op > 0xFFFFu) out.emit8((uint8_t)(op >> 16));
+    out.emit8((uint8_t)(op >> 8));
+    out.emit8((uint8_t)op);
+    if (!emit_modrm_rm(out, reg, rm, imm >= 0 ? 1 : 0)) return false;
+    if (imm >= 0) out.emit8((uint8_t)imm);
+    return true;
+}
+
+// SSE to SSE4.2 instructions with at least one %xmm operand; op[n - 1] is the destination.
+static inline bool emit_sse_insn(std::string_view mn, const AsmOperand* op, size_t n, MiniAsOut& out) {
+    auto xmm = [](const AsmOperand& o) { return o.kind == OP_REG && o.reg.cls == RC_XMM; };
+    auto gpr = [](const AsmOperand& o) { return o.kind == OP_REG && o.reg.cls == RC_GPR; };
+    auto mem = [](const AsmOperand& o) { return o.kind == OP_MEM; };
+    struct Op { const char* mn; uint8_t pfx; uint32_t op; };
+    int imm = -1;
+    if (n >= 2 && op[0].kind == OP_IMM) {
+        if (op[0].imm.kind != VK_ABS) return false;
+        imm = (int)(op[0].imm.val & 0xFF);
+        op++; n--;
+    }
+    if (n == 1 && imm >= 0 && xmm(op[0])) { // shifts by a constant
+        struct Sh { const char* mn; uint32_t op; uint8_t ext; };
+        static const Sh SH[] = {{"psrlw", 0x0F71, 2}, {"psraw", 0x0F71, 4}, {"psllw", 0x0F71, 6}, {"psrld", 0x0F72, 2}, {"psrad", 0x0F72, 4}, {"pslld", 0x0F72, 6},
+                                {"psrlq", 0x0F73, 2}, {"psrldq", 0x0F73, 3}, {"psllq", 0x0F73, 6}, {"pslldq", 0x0F73, 7}};
+        for (const Sh& s : SH) if (mn == s.mn) return emit_sse_op(out, 0x66, false, s.op, s.ext, op[0], imm);
+        return false;
+    }
+    if (n != 2) return false;
+    const AsmOperand& src = op[0];
+    const AsmOperand& dst = op[1];
+    // Moves have a second opcode for stores
+    struct Mov { const char* mn; uint8_t pfx; uint32_t load, store; };
+    static const Mov MV[] = {{"movss", 0xF3, 0x0F10, 0x0F11}, {"movsd", 0xF2, 0x0F10, 0x0F11}, {"movups", 0, 0x0F10, 0x0F11}, {"movupd", 0x66, 0x0F10, 0x0F11},
+                             {"movaps", 0, 0x0F28, 0x0F29}, {"movapd", 0x66, 0x0F28, 0x0F29}, {"movdqa", 0x66, 0x0F6F, 0x0F7F}, {"movdqu", 0xF3, 0x0F6F, 0x0F7F},
+                             {"movlps", 0, 0x0F12, 0x0F13}, {"movlpd", 0x66, 0x0F12, 0x0F13}, {"movhps", 0, 0x0F16, 0x0F17}, {"movhpd", 0x66, 0x0F16, 0x0F17},
+                             {"movntps", 0, 0, 0x0F2B}, {"movntpd", 0x66, 0, 0x0F2B}, {"movntdq", 0x66, 0, 0x0FE7}, {"lddqu", 0xF2, 0x0FF0, 0}, {"movntdqa", 0x66, 0x0F382A, 0}};
+    if (imm < 0) {
+        for (const Mov& m : MV) {
+            if (mn != m.mn) continue;
+            const bool mem_only = m.load == 0x0F12 || m.load == 0x0F16 || m.load == 0x0FF0 || m.load == 0x0F382A;
+            if (xmm(dst) && m.load && (mem(src) || (xmm(src) && !mem_only))) return emit_sse_op(out, m.pfx, false, m.load, dst.reg.num, src);
+            if (xmm(src) && m.store && mem(dst)) return emit_sse_op(out, m.pfx, false, m.store, src.reg.num, dst);
+            return false;
+        }
+        if (mn == "movd" || mn == "movq") {
+            const bool q = mn == "movq";
+            if (xmm(dst) && gpr(src)) return emit_sse_op(out, 0x66, src.reg.size == 8, 0x0F6E, dst.reg.num, src);
+            if (xmm(src) && gpr(dst)) return emit_sse_op(out, 0x66, dst.reg.size == 8, 0x0F7E, src.reg.num, dst);
+            if (q && xmm(dst) && (mem(src) || xmm(src))) return emit_sse_op(out, 0xF3, false, 0x0F7E, dst.reg.num, src);
+            if (q && xmm(src) && mem(dst)) return emit_sse_op(out, 0x66, false, 0x0FD6, src.reg.num, dst);
+            if (xmm(dst) && mem(src)) return emit_sse_op(out, 0x66, false, 0x0F6E, dst.reg.num, src);
+            if (xmm(src) && mem(dst)) return emit_sse_op(out, 0x66, false, 0x0F7E, src.reg.num, dst);
+            return false;
+        }
+        // Conversions from and to general registers
+        for (const char* b : {"cvtsi2ss", "cvtsi2sd"}) {
+            if (mn.substr(0, 8) != b || !xmm(dst)) continue;
+            const char sfx = mn.size() == 9 ? mn[8] : 0;
+            if (mn.size() > 9 || (sfx && sfx != 'l' && sfx != 'q') || (mem(src) && !sfx) || (!mem(src) && !gpr(src))) return false;
+            return emit_sse_op(out, b[7] == 's' ? 0xF3 : 0xF2, gpr(src) ? src.reg.size == 8 : sfx == 'q', 0x0F2A, dst.reg.num, src);
+        }
+        static const Op TOGPR[] = {{"cvttss2si", 0xF3, 0x0F2C}, {"cvttsd2si", 0xF2, 0x0F2C}, {"cvtss2si", 0xF3, 0x0F2D}, {"cvtsd2si", 0xF2, 0x0F2D},
+                                   {"movmskps", 0, 0x0F50}, {"movmskpd", 0x66, 0x0F50}, {"pmovmskb", 0x66, 0x0FD7}, {"crc32", 0, 0}};
+        for (const Op& o : TOGPR) {
+            const size_t l = strlen(o.mn);
+            if (o.op == 0 || mn.substr(0, l) != o.mn || mn.size() > l + 1 || (mn.size() == l + 1 && mn[l] != 'l' && mn[l] != 'q')) continue;
+            if (!gpr(dst) || (!xmm(src) && (!mem(src) || (o.op & 0xF0) != 0x20))) return false;
+            const bool conv = (o.op & 0xF0) == 0x20;
+            return emit_sse_op(out, o.pfx, conv && dst.reg.size == 8, o.op, dst.reg.num, src);
+        }
+    } else {
+        static const Op IMM[] = {{"shufps", 0, 0x0FC6}, {"shufpd", 0x66, 0x0FC6}, {"pshufd", 0x66, 0x0F70}, {"pshuflw", 0xF2, 0x0F70}, {"pshufhw", 0xF3, 0x0F70},
+                                 {"cmpps", 0, 0x0FC2}, {"cmppd", 0x66, 0x0FC2}, {"cmpss", 0xF3, 0x0FC2}, {"cmpsd", 0xF2, 0x0FC2}, {"palignr", 0x66, 0x0F3A0F},
+                                 {"roundps", 0x66, 0x0F3A08}, {"roundpd", 0x66, 0x0F3A09}, {"roundss", 0x66, 0x0F3A0A}, {"roundsd", 0x66, 0x0F3A0B},
+                                 {"pcmpestrm", 0x66, 0x0F3A60}, {"pcmpestri", 0x66, 0x0F3A61}, {"pcmpistrm", 0x66, 0x0F3A62}, {"pcmpistri", 0x66, 0x0F3A63}, {"aeskeygenassist", 0x66, 0x0F3ADF}, {"pclmulqdq", 0x66, 0x0F3A44}};
+        for (const Op& o : IMM) if (mn == o.mn) return xmm(dst) && (xmm(src) || mem(src)) && emit_sse_op(out, o.pfx, false, o.op, dst.reg.num, src, imm);
+        if (mn == "pinsrw") return xmm(dst) && (gpr(src) || mem(src)) && emit_sse_op(out, 0x66, false, 0x0FC4, dst.reg.num, src, imm);
+        if (mn == "pextrw") return gpr(dst) && xmm(src) && emit_sse_op(out, 0x66, false, 0x0FC5, dst.reg.num, src, imm);
+        return false;
+    }
+    if (mn == "movhlps" || mn == "movlhps") return xmm(src) && xmm(dst) && emit_sse_op(out, 0, false, mn == "movhlps" ? 0x0F12 : 0x0F16, dst.reg.num, src);
+    // `op xmm/mem, xmm`
+    static const Op PS[] = { // the four scalar and packed floating forms differ only in the prefix
+        {"sqrt", 0, 0x0F51}, {"rsqrt", 0, 0x0F52}, {"rcp", 0, 0x0F53}, {"add", 0, 0x0F58}, {"mul", 0, 0x0F59}, {"sub", 0, 0x0F5C}, {"min", 0, 0x0F5D}, {"div", 0, 0x0F5E}, {"max", 0, 0x0F5F},
+        {"cmpeq", 0, 0}, {"cmplt", 0, 1}, {"cmple", 0, 2}, {"cmpunord", 0, 3}, {"cmpneq", 0, 4}, {"cmpnlt", 0, 5}, {"cmpnle", 0, 6}, {"cmpord", 0, 7}};
+    if (!xmm(dst) || (!xmm(src) && !mem(src))) return false;
+    if (mn.size() > 2) {
+        const std::string_view sfx = mn.substr(mn.size() - 2), stem = mn.substr(0, mn.size() - 2);
+        const int pfx = sfx == "ps" ? 0 : sfx == "pd" ? 0x66 : sfx == "ss" ? 0xF3 : sfx == "sd" ? 0xF2 : -1;
+        if (pfx >= 0) for (const Op& o : PS) {
+            if (stem != o.mn || ((o.op == 0x0F52 || o.op == 0x0F53) && (pfx == 0x66 || pfx == 0xF2))) continue;
+            return o.op < 8 ? emit_sse_op(out, (uint8_t)pfx, false, 0x0FC2, dst.reg.num, src, (int)o.op) : emit_sse_op(out, (uint8_t)pfx, false, o.op, dst.reg.num, src);
+        }
+    }
+    static const Op XX[] = {
+        {"andps", 0, 0x0F54}, {"andnps", 0, 0x0F55}, {"orps", 0, 0x0F56}, {"xorps", 0, 0x0F57}, {"andpd", 0x66, 0x0F54}, {"andnpd", 0x66, 0x0F55}, {"orpd", 0x66, 0x0F56}, {"xorpd", 0x66, 0x0F57},
+        {"unpcklps", 0, 0x0F14}, {"unpckhps", 0, 0x0F15}, {"unpcklpd", 0x66, 0x0F14}, {"unpckhpd", 0x66, 0x0F15}, {"ucomiss", 0, 0x0F2E}, {"ucomisd", 0x66, 0x0F2E}, {"comiss", 0, 0x0F2F}, {"comisd", 0x66, 0x0F2F},
+        {"cvtps2pd", 0, 0x0F5A}, {"cvtpd2ps", 0x66, 0x0F5A}, {"cvtss2sd", 0xF3, 0x0F5A}, {"cvtsd2ss", 0xF2, 0x0F5A}, {"cvtdq2ps", 0, 0x0F5B}, {"cvtps2dq", 0x66, 0x0F5B}, {"cvttps2dq", 0xF3, 0x0F5B},
+        {"cvttpd2dq", 0x66, 0x0FE6}, {"cvtdq2pd", 0xF3, 0x0FE6}, {"cvtpd2dq", 0xF2, 0x0FE6}, {"haddps", 0xF2, 0x0F7C}, {"haddpd", 0x66, 0x0F7C}, {"movshdup", 0xF3, 0x0F16}, {"movsldup", 0xF3, 0x0F12}, {"movddup", 0xF2, 0x0F12},
+        {"punpcklbw", 0x66, 0x0F60}, {"punpcklwd", 0x66, 0x0F61}, {"punpckldq", 0x66, 0x0F62}, {"packsswb", 0x66, 0x0F63}, {"pcmpgtb", 0x66, 0x0F64}, {"pcmpgtw", 0x66, 0x0F65}, {"pcmpgtd", 0x66, 0x0F66}, {"packuswb", 0x66, 0x0F67},
+        {"punpckhbw", 0x66, 0x0F68}, {"punpckhwd", 0x66, 0x0F69}, {"punpckhdq", 0x66, 0x0F6A}, {"packssdw", 0x66, 0x0F6B}, {"punpcklqdq", 0x66, 0x0F6C}, {"punpckhqdq", 0x66, 0x0F6D}, {"pcmpeqb", 0x66, 0x0F74}, {"pcmpeqw", 0x66, 0x0F75},
+        {"pcmpeqd", 0x66, 0x0F76}, {"psrlw", 0x66, 0x0FD1}, {"psrld", 0x66, 0x0FD2}, {"psrlq", 0x66, 0x0FD3}, {"paddq", 0x66, 0x0FD4}, {"pmullw", 0x66, 0x0FD5}, {"psubusb", 0x66, 0x0FD8}, {"psubusw", 0x66, 0x0FD9}, {"pminub", 0x66, 0x0FDA},
+        {"pand", 0x66, 0x0FDB}, {"paddusb", 0x66, 0x0FDC}, {"paddusw", 0x66, 0x0FDD}, {"pmaxub", 0x66, 0x0FDE}, {"pandn", 0x66, 0x0FDF}, {"pavgb", 0x66, 0x0FE0}, {"psraw", 0x66, 0x0FE1}, {"psrad", 0x66, 0x0FE2}, {"pavgw", 0x66, 0x0FE3},
+        {"pmulhuw", 0x66, 0x0FE4}, {"pmulhw", 0x66, 0x0FE5}, {"psubsb", 0x66, 0x0FE8}, {"psubsw", 0x66, 0x0FE9}, {"pminsw", 0x66, 0x0FEA}, {"por", 0x66, 0x0FEB}, {"paddsb", 0x66, 0x0FEC}, {"paddsw", 0x66, 0x0FED}, {"pmaxsw", 0x66, 0x0FEE},
+        {"pxor", 0x66, 0x0FEF}, {"psllw", 0x66, 0x0FF1}, {"pslld", 0x66, 0x0FF2}, {"psllq", 0x66, 0x0FF3}, {"pmuludq", 0x66, 0x0FF4}, {"pmaddwd", 0x66, 0x0FF5}, {"psadbw", 0x66, 0x0FF6}, {"psubb", 0x66, 0x0FF8}, {"psubw", 0x66, 0x0FF9},
+        {"psubd", 0x66, 0x0FFA}, {"psubq", 0x66, 0x0FFB}, {"paddb", 0x66, 0x0FFC}, {"paddw", 0x66, 0x0FFD}, {"paddd", 0x66, 0x0FFE}, {"pshufb", 0x66, 0x0F3800}, {"pmaddubsw", 0x66, 0x0F3804}, {"pabsb", 0x66, 0x0F381C}, {"pabsw", 0x66, 0x0F381D},
+        {"pabsd", 0x66, 0x0F381E}, {"pmulld", 0x66, 0x0F3840}, {"pcmpeqq", 0x66, 0x0F3829}, {"pcmpgtq", 0x66, 0x0F3837}, {"ptest", 0x66, 0x0F3817}, {"aesenc", 0x66, 0x0F38DC}, {"aesenclast", 0x66, 0x0F38DD}, {"aesdec", 0x66, 0x0F38DE},
+        {"aesdeclast", 0x66, 0x0F38DF}, {"aesimc", 0x66, 0x0F38DB}};
+    for (const Op& o : XX) if (mn == o.mn) return emit_sse_op(out, o.pfx, false, o.op, dst.reg.num, src);
+    return false;
+}
+
+// x87 instructions without operands. Those with an `f` that has an `fn` twin wait first.
+static inline bool emit_x87_plain(std::string_view mn, MiniAsOut& out) {
+    struct Op { const char* mn; uint8_t a, b; };
+    static const Op OPS[] = {{"fchs", 0xD9, 0xE0}, {"fabs", 0xD9, 0xE1}, {"ftst", 0xD9, 0xE4}, {"fxam", 0xD9, 0xE5}, {"fld1", 0xD9, 0xE8}, {"fldl2t", 0xD9, 0xE9}, {"fldl2e", 0xD9, 0xEA}, {"fldpi", 0xD9, 0xEB},
+        {"fldlg2", 0xD9, 0xEC}, {"fldln2", 0xD9, 0xED}, {"fldz", 0xD9, 0xEE}, {"f2xm1", 0xD9, 0xF0}, {"fyl2x", 0xD9, 0xF1}, {"fptan", 0xD9, 0xF2}, {"fpatan", 0xD9, 0xF3}, {"fxtract", 0xD9, 0xF4}, {"fprem1", 0xD9, 0xF5},
+        {"fdecstp", 0xD9, 0xF6}, {"fincstp", 0xD9, 0xF7}, {"fprem", 0xD9, 0xF8}, {"fyl2xp1", 0xD9, 0xF9}, {"fsqrt", 0xD9, 0xFA}, {"fsincos", 0xD9, 0xFB}, {"frndint", 0xD9, 0xFC}, {"fscale", 0xD9, 0xFD}, {"fsin", 0xD9, 0xFE}, {"fcos", 0xD9, 0xFF},
+        {"fnop", 0xD9, 0xD0}, {"fxch", 0xD9, 0xC9}, {"fucompp", 0xDA, 0xE9}, {"fcompp", 0xDE, 0xD9}, {"faddp", 0xDE, 0xC1}, {"fmulp", 0xDE, 0xC9}, {"fsubp", 0xDE, 0xE1}, {"fsubrp", 0xDE, 0xE9}, {"fdivp", 0xDE, 0xF1}, {"fdivrp", 0xDE, 0xF9},
+        {"fucom", 0xDD, 0xE1}, {"fucomp", 0xDD, 0xE9}, {"fcom", 0xD8, 0xD1}, {"fcomp", 0xD8, 0xD9}};
+    for (const Op& o : OPS) if (mn == o.mn) { out.emit8(o.a); out.emit8(o.b); return true; }
+    if (mn == "finit" || mn == "fclex") { out.emit8(0x9B); out.emit8(0xDB); out.emit8(mn == "finit" ? 0xE3 : 0xE2); return true; }
+    return false;
+}
+
+static inline bool emit_x87_insn(std::string_view mn, const AsmOperand* op, size_t n, MiniAsOut& out) {
+    auto st = [](const AsmOperand& o) { return o.kind == OP_REG && o.reg.cls == RC_ST; };
+    if (n == 1 && op[0].kind == OP_MEM) {
+        struct Op { const char* mn; uint8_t op, ext; };
+        static const Op OPS[] = {{"flds", 0xD9, 0}, {"fsts", 0xD9, 2}, {"fstps", 0xD9, 3}, {"fldenv", 0xD9, 4}, {"fldcw", 0xD9, 5}, {"fnstenv", 0xD9, 6}, {"fnstcw", 0xD9, 7}, {"fstcw", 0xD9, 7}, {"fstenv", 0xD9, 6},
+            {"fldl", 0xDD, 0}, {"fstl", 0xDD, 2}, {"fstpl", 0xDD, 3}, {"fnstsw", 0xDD, 7}, {"fstsw", 0xDD, 7}, {"fnsave", 0xDD, 6}, {"fsave", 0xDD, 6}, {"frstor", 0xDD, 4}, {"fldt", 0xDB, 5}, {"fstpt", 0xDB, 7},
+            {"filds", 0xDF, 0}, {"fildl", 0xDB, 0}, {"fildll", 0xDF, 5}, {"fildq", 0xDF, 5}, {"fists", 0xDF, 2}, {"fistl", 0xDB, 2}, {"fistps", 0xDF, 3}, {"fistpl", 0xDB, 3}, {"fistpll", 0xDF, 7}, {"fistpq", 0xDF, 7},
+            {"fisttps", 0xDF, 1}, {"fisttpl", 0xDB, 1}, {"fisttpll", 0xDD, 1}, {"fisttpq", 0xDD, 1}, {"fbld", 0xDF, 4}, {"fbstp", 0xDF, 6},
+            {"fadds", 0xD8, 0}, {"fmuls", 0xD8, 1}, {"fcoms", 0xD8, 2}, {"fcomps", 0xD8, 3}, {"fsubs", 0xD8, 4}, {"fsubrs", 0xD8, 5}, {"fdivs", 0xD8, 6}, {"fdivrs", 0xD8, 7},
+            {"faddl", 0xDC, 0}, {"fmull", 0xDC, 1}, {"fcoml", 0xDC, 2}, {"fcompl", 0xDC, 3}, {"fsubl", 0xDC, 4}, {"fsubrl", 0xDC, 5}, {"fdivl", 0xDC, 6}, {"fdivrl", 0xDC, 7},
+            {"fiaddl", 0xDA, 0}, {"fimull", 0xDA, 1}, {"fisubl", 0xDA, 4}, {"fidivl", 0xDA, 6}};
+        for (const Op& o : OPS) {
+            if (mn != o.mn) continue;
+            emit_rex_for_rm(out, 4, 0, op[0]);
+            out.emit8(o.op);
+            return emit_modrm_rm(out, o.ext, op[0]);
+        }
+        return false;
+    }
+    if (n == 1 && op[0].kind == OP_REG && op[0].reg.cls == RC_GPR && op[0].reg.num == 0 && op[0].reg.size == 2 && (mn == "fnstsw" || mn == "fstsw")) {
+        out.emit8(0xDF); out.emit8(0xE0);
+        return true;
+    }
+    struct Op { const char* mn; uint8_t op, base; };
+    if (n == 1 && st(op[0])) {
+        static const Op OPS[] = {{"fld", 0xD9, 0xC0}, {"fxch", 0xD9, 0xC8}, {"fst", 0xDD, 0xD0}, {"fstp", 0xDD, 0xD8}, {"ffree", 0xDD, 0xC0}, {"fucom", 0xDD, 0xE0}, {"fucomp", 0xDD, 0xE8}, {"fcom", 0xD8, 0xD0}, {"fcomp", 0xD8, 0xD8},
+            {"fadd", 0xD8, 0xC0}, {"fmul", 0xD8, 0xC8}, {"fsub", 0xD8, 0xE0}, {"fsubr", 0xD8, 0xE8}, {"fdiv", 0xD8, 0xF0}, {"fdivr", 0xD8, 0xF8}};
+        for (const Op& o : OPS) if (mn == o.mn) { out.emit8(o.op); out.emit8((uint8_t)(o.base + op[0].reg.num)); return true; }
+        return false;
+    }
+    if (n == 2 && st(op[0]) && st(op[1])) {
+        const uint8_t s = op[0].reg.num, d = op[1].reg.num;
+        static const Op TO0[] = {{"fadd", 0xD8, 0xC0}, {"fmul", 0xD8, 0xC8}, {"fsub", 0xD8, 0xE0}, {"fsubr", 0xD8, 0xE8}, {"fdiv", 0xD8, 0xF0}, {"fdivr", 0xD8, 0xF8},
+            {"fcomi", 0xDB, 0xF0}, {"fcomip", 0xDF, 0xF0}, {"fucomi", 0xDB, 0xE8}, {"fucomip", 0xDF, 0xE8}, {"fcmovb", 0xDA, 0xC0}, {"fcmove", 0xDA, 0xC8}, {"fcmovbe", 0xDA, 0xD0}, {"fcmovu", 0xDA, 0xD8},
+            {"fcmovnb", 0xDB, 0xC0}, {"fcmovne", 0xDB, 0xC8}, {"fcmovnbe", 0xDB, 0xD0}, {"fcmovnu", 0xDB, 0xD8}};
+        if (d == 0) for (const Op& o : TO0) if (mn == o.mn) { out.emit8(o.op); out.emit8((uint8_t)(o.base + s)); return true; }
+        static const Op FROM0[] = {{"fadd", 0xDC, 0xC0}, {"fmul", 0xDC, 0xC8}, {"fsub", 0xDC, 0xE0}, {"fsubr", 0xDC, 0xE8}, {"fdiv", 0xDC, 0xF0}, {"fdivr", 0xDC, 0xF8},
+            {"faddp", 0xDE, 0xC0}, {"fmulp", 0xDE, 0xC8}, {"fsubp", 0xDE, 0xE0}, {"fsubrp", 0xDE, 0xE8}, {"fdivp", 0xDE, 0xF0}, {"fdivrp", 0xDE, 0xF8}};
+        if (s == 0) for (const Op& o : FROM0) if (mn == o.mn) { out.emit8(o.op); out.emit8((uint8_t)(o.base + d)); return true; }
+    }
+    return false;
+}
+
 static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& out) {
     std::string_view mn = st.mn;
     std::string_view ops_sv = st.ops;
@@ -1700,7 +1885,7 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
         if (mn == "outsb")  { out.emit8(0x6E); return true; }
         if (mn == "outsw")  { out.emit8(0x6F); return true; }
         if (mn == "outsl")  { out.emit8(0x6F); return true; }
-        return false;
+        return mn[0] == 'f' && emit_x87_plain(mn, out);
     }
 
     // Split operands
@@ -1714,10 +1899,19 @@ static inline bool emit_insn(const AsmStmt& st, const ExprCtx& ctx, MiniAsOut& o
     for (size_t i = 0; i < op_svs.size(); i++) {
         if (!parse_operand(op_svs[i], ctx, is_br && op_svs.size() == 1, op[i])) return false;
     }
+    // These are their `fn` twins after an fwait, which goes before all prefixes.
+    if (mn == "fstcw" || mn == "fstsw" || mn == "fstenv" || mn == "fsave") out.emit8(0x9B);
     // Emit segment override prefix if any memory operand has one
     for (size_t i = 0; i < op_svs.size(); i++) {
         if (op[i].seg_override) { out.emit8(op[i].seg_override); break; }
     }
+    // The rest knows only general registers.
+    for (size_t i = 0; i < op_svs.size(); i++) {
+        if (op[i].kind == OP_REG && op[i].reg.cls == RC_XMM) return emit_sse_insn(mn, op, op_svs.size(), out);
+    }
+    if (mn.substr(0, 3) == "cvt") return emit_sse_insn(mn, op, op_svs.size(), out); // from memory to a general register
+    if (mn[0] == 'f' && mn.substr(0, 2) != "fx" && emit_x87_insn(mn, op, op_svs.size(), out)) return true;
+    if (mn == "fxch") return emit_x87_insn(mn, op, op_svs.size(), out);
 
     // --------------------------------------------------------
     // 2. Branches & Calls (jmp, jcc, call)

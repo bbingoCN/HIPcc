@@ -41,6 +41,7 @@ enum ElfRelocType : uint8_t {
     R_X86_64_GOTPCREL  = 9,
     R_X86_64_32        = 10,
     R_X86_64_32S       = 11,
+    R_X86_64_GOTTPOFF  = 22,
     R_X86_64_REX_GOTPCRELX = 42
 };
 
@@ -261,6 +262,15 @@ struct X64Asm {
         emit32(0);
     }
 
+    // Address of a thread-local variable (initial-exec model, which the linker relaxes to a
+    // constant offset in an executable): `mov %fs:0, dst; add sym@gottpoff(%rip), dst`
+    __device__ __forceinline__ void tls_addr(uint8_t dst, uint32_t sym_id) {
+        emit8(0x64); rex(true, dst, 0, 0); emit8(0x8B); modrm(0, dst, 4); emit8(0x25); emit32(0);
+        rex(true, dst, 0, 0); emit8(0x03); modrm(0, dst, 5);
+        add_reloc(pos, sym_id, -4, R_X86_64_GOTTPOFF, REL_SYM);
+        emit32(0);
+    }
+
     // ---- Integer ALU (64-bit & 32-bit) ----
     __device__ __forceinline__ void alu_rr64(uint8_t op, uint8_t dst, uint8_t src) {
         rex(true, src, 0, dst); emit8(op); modrm(3, src, dst);
@@ -308,6 +318,7 @@ struct X64Asm {
     __device__ __forceinline__ void xor_ri32(uint8_t d, int32_t imm) { alu_ri32(6, d, imm); }
     __device__ __forceinline__ void cmp_ri32(uint8_t d, int32_t imm) { alu_ri32(7, d, imm); }
 
+    __device__ uint32_t pushed_bytes() const { return 0xFFFFFFFFu; } // only X64IrRec keeps enough to tell
     __device__ __forceinline__ void imul_rr64(uint8_t dst, uint8_t src) {
         rex(true, dst, 0, src); emit8(0x0F); emit8(0xAF); modrm(3, dst, src);
     }
@@ -447,5 +458,8 @@ struct X64Asm {
     }
     __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n) {
         for (uint8_t i = 0; i < n; i++) emit8(b[i]);
+    }
+    __device__ __forceinline__ void code_bytes(uint8_t n, uint64_t v) {
+        for (uint8_t i = 0; i < n; i++) emit8((uint8_t)(v >> (i * 8)));
     }
 };

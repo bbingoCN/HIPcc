@@ -18,7 +18,7 @@ enum TypeKind : uint8_t {
     TY_U64,
     TY_F32,
     TY_F64,
-    TY_F80,     // long double (16-byte LP64 storage, computed via double)
+    TY_F80,     // long double (x87 80-bit value in 16 bytes)
     TY_PTR,
     TY_ARRAY,
     TY_FUNC,
@@ -27,7 +27,10 @@ enum TypeKind : uint8_t {
     TY_ENUM,
     TY_VA_LIST, // __builtin_va_list (24-byte SysV struct[1] array!)
     TY_I128,    // __int128 (16-byte SysV SYSV_INT+SYSV_INT)
-    TY_U128     // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_U128,    // unsigned __int128 / __uint128_t (16-byte SysV SYSV_INT+SYSV_INT)
+    TY_F128,    // _Float128 / __float128 (IEEE quad, computed by libgcc)
+    TY_VECTOR,  // __attribute__((vector_size(n))): array_len elements of type base
+    TY_COMPLEX  // _Complex: can be declared and copied, but there is no arithmetic
 };
 
 // Builtin fixed type IDs (always present at indices 0..17 of every TU's type pool!)
@@ -50,7 +53,18 @@ enum BuiltinTypeId : uint32_t {
     TID_VA_LIST = 15,
     TID_I128    = 16,
     TID_U128    = 17,
-    TID_FIRST_CUSTOM = 18
+    TID_F128    = 18,
+    TID_FIRST_CUSTOM = 19
+};
+
+// How a function type without parameters was written; 0 for `()` and where it doesn't matter
+static constexpr uint8_t FN_NO_PARAMS = 1; // `(void)`
+static constexpr uint8_t FN_OLD_STYLE = 2; // `(a, b) int a, b; {`: calls are not checked against it
+
+// Arrays whose length is only known at run time. `size` and `array_len` of their TypeRec are 0.
+enum : uint8_t {
+    VLA_TOKENS = 1, // the length is the expression in the tokens [members_start, members_count)
+    VLA_SIZED  = 2, // the function keeps the size in bytes in the stack slot members_start
 };
 
 struct TypeRec {
@@ -58,8 +72,9 @@ struct TypeRec {
     uint8_t  is_unsigned;
     uint8_t  is_variadic;    // for TY_FUNC
     uint8_t  is_complete;    // for TY_STRUCT / TY_UNION / TY_ARRAY
-    uint8_t  is_packed;      // __attribute__((packed))
-    uint8_t  is_vla : 4;     // C99 VLA
+    uint8_t  is_packed;      // __attribute__((packed)); one of FN_* for TY_FUNC
+    uint8_t  is_vla : 3;     // VLA_*, for TY_ARRAY
+    uint8_t  is_atomic : 1;  // _Atomic: every access to an object of this type is atomic
     uint8_t  addr_space : 4; // 0=normal, 1=__seg_gs, 2=__seg_fs
     uint16_t align;
     uint32_t size;
@@ -70,13 +85,20 @@ struct TypeRec {
     uint32_t ptr_tid;        // cached pointer-to-this type ID (UINT32_MAX if none) for O(1) tu_make_ptr dedup!
 };
 
+// What `sizeof` gives. GNU C has it for functions and void, too.
+__device__ __forceinline__ uint32_t ty_sizeof(const TypeRec& t) { return (t.kind == TY_FUNC || t.kind == TY_VOID) ? 1u : t.size; }
+
+// A packed bit-field is not part of an aligned unit of its type. FieldRec::offset is then the byte it
+// starts in, and only the bytes that it is in may be accessed: the next ones can belong to another object.
+static constexpr uint8_t BITS_IN_BYTES = 0x40;
+
 struct FieldRec {
     uint64_t name_hash;
     uint32_t name_off;
     uint32_t name_len;
     uint32_t type_id;
     uint32_t offset;         // byte offset in struct/union
-    uint8_t  bit_offset;     // bit offset within storage unit (0..63)
+    uint8_t  bit_offset;     // bit offset within storage unit (0..63), | BITS_IN_BYTES
     uint8_t  bit_width;      // 0 = normal field, >0 = bitfield width in bits
     uint8_t  is_anon;
     uint8_t  pad;
@@ -122,6 +144,13 @@ enum SymSection : uint8_t {
 static constexpr uint32_t MAX_CUSTOM_SECS_TU = 64;
 static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
 
+enum CustomSecKind : uint8_t {
+    CSEC_NORMAL = 0,
+    CSEC_TLS    = 1,  // .tdata, .tbss
+    // The others are section header types.
+    CSEC_INIT_ARRAY = 14, CSEC_FINI_ARRAY = 15, CSEC_PREINIT_ARRAY = 16
+};
+
 struct CustomSecRec {
     uint64_t name_hash;
     uint32_t name_off;   // byte offset in d_src (unquoted)
@@ -129,7 +158,7 @@ struct CustomSecRec {
     uint8_t  is_exec;    // SHF_ALLOC | SHF_EXECINSTR
     uint8_t  is_write;   // SHF_WRITE (0 => read-only SHF_ALLOC)
     uint8_t  is_nobits;  // SHT_NOBITS (.bss*)
-    uint8_t  pad;
+    uint8_t  kind;       // CustomSecKind
     uint32_t align;      // max alignment of items in this section
     uint32_t size;       // computed in k_elf_layout_tus
     uint32_t reloc_cnt;  // computed in k_elf_layout_tus
@@ -159,7 +188,9 @@ struct SymRec {
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     uint8_t  declared_static; // a declaration said `static`; GNU `extern inline` is LINK_STATIC without it
-    uint8_t  pad[3];
+    uint8_t  is_tls;        // __thread / _Thread_local
+    uint8_t  init_arrays;   // bit 0: has an entry in .init_array, bit 1: in .fini_array
+    uint8_t  has_old_body;  // defined again; tu_func_job_slot() replaces the job of the first body
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)
     uint32_t asm_name_off;  // optional __asm__("...") override in d_src (0 if none)
@@ -199,7 +230,7 @@ struct DeclHotCache {
 // TuEnv::overflow or counts past its cap; the host then reruns the batch with a
 // larger table (see tu_full_tables), so nothing is dropped silently.
 enum TuTable : uint32_t {
-    TBL_TYPES, TBL_FIELDS, TBL_PARAMS, TBL_SYMS, TBL_RODATA, TBL_DATA, TBL_DRELOCS, TBL_SYNTH, TBL_JOBS, TBL_IR, TBL_CODE, TBL_RELOCS, TBL_STACK, TBL_COUNT
+    TBL_TYPES, TBL_FIELDS, TBL_PARAMS, TBL_SYMS, TBL_RODATA, TBL_DATA, TBL_DRELOCS, TBL_SYNTH, TBL_JOBS, TBL_IR, TBL_CODE, TBL_RELOCS, TBL_STACK, TBL_FUNC, TBL_DECLS, TBL_COUNT
 };
 
 struct TuEnv {
@@ -231,6 +262,7 @@ struct TuEnv {
     uint32_t      data_cap;
 
     uint32_t      bss_size;
+    uint32_t      data_align;  // of .rodata, .data and .bss if more than 16
 
     RelocRec*     data_relocs;
     uint32_t      num_data_relocs;
@@ -245,6 +277,15 @@ struct TuEnv {
     uint32_t      single_threaded;
     uint32_t      sym_hash_ro;    // 1 during parallel Phase 3B (sym_hash is immutable -> L1D-cached non-volatile reads!)
     uint32_t      compile_flags;
+
+    uint32_t      init_error_len; // the first initializer that can't be compiled, 0 if none
+    uint32_t      init_error_off; // like a name offset, see tu_str_ptr()
+    int32_t       init_error_code; // 0, or the ERR_ code of a declaration that can't be compiled
+
+    // Entries before these existed when the running kernel started, so every core sees them. Later
+    // ones come from functions compiled at the same time; see tu_sync_new().
+    uint32_t      settled_types;
+    uint32_t      settled_syms;
 
     // Arbitrary ELF custom sections (__attribute__((section("..."))))
     CustomSecRec*   custom_secs;
@@ -280,6 +321,7 @@ inline uint32_t tu_full_tables(const TuEnv& e) {
     if (e.num_syms        > e.max_syms)        m |= 1u << TBL_SYMS;
     if (e.num_data_relocs > e.max_data_relocs) m |= 1u << TBL_DRELOCS;
     if (e.synth_used      > e.synth_cap)       m |= 1u << TBL_SYNTH;
+    if (e.num_cdata_items > e.max_cdata_items) m |= 1u << TBL_SYMS;
     return m;
 }
 
@@ -311,6 +353,7 @@ __device__ inline void tu_init_builtin_types(TuEnv& env) {
     set(TID_VA_LIST, TY_VA_LIST, 0, 24, 8); // SysV __va_list_tag[1] = 24 bytes!
     set(TID_I128,    TY_I128,    0, 16, 16);
     set(TID_U128,    TY_U128,    1, 16, 16);
+    set(TID_F128,    TY_F128,    0, 16, 16);
     env.types[TID_VOID].ptr_tid = TID_VOIDPTR;
     env.types[TID_I8].ptr_tid   = TID_CHARPTR;
     env.num_types = TID_FIRST_CUSTOM;
@@ -326,13 +369,24 @@ __device__ __forceinline__ uint32_t tu_alloc_type(TuEnv& env, TypeRec tr) {
     return TID_I32;
 }
 
+// Call after learning the index of an entry that another core may have just added. The index is
+// read fresh, but this core's cache can still hold the entry's line from before it was written.
+__device__ __forceinline__ void tu_sync_new(const TuEnv& env, uint32_t idx, uint32_t settled) {
+    if (!env.single_threaded && idx >= settled) __threadfence();
+}
+
 __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
     if (base == TID_VOID) return TID_VOIDPTR;
     if (base == TID_I8)   return TID_CHARPTR;
     if (base < env.max_types) {
         uint32_t cached = env.single_threaded ? env.types[base].ptr_tid
                                               : *((const volatile uint32_t*)&env.types[base].ptr_tid);
-        if (cached != UINT32_MAX && cached < env.max_types) return cached;
+        if (cached != UINT32_MAX && cached < env.max_types) {
+            // Only a stale entry can differ from what a pointer to `base` looks like.
+            const TypeRec& c = env.types[cached];
+            if (c.kind != TY_PTR || c.base != base) tu_sync_new(env, cached, env.settled_types);
+            return cached;
+        }
     }
     TypeRec t{};
     t.kind = TY_PTR; t.is_unsigned = 1; t.is_complete = 1; t.size = 8; t.align = 8; t.base = base;
@@ -343,7 +397,10 @@ __device__ __forceinline__ uint32_t tu_make_ptr(TuEnv& env, uint32_t base) {
         } else {
             __threadfence();
             uint32_t prev = atomicCAS(&env.types[base].ptr_tid, UINT32_MAX, id);
-            if (prev != UINT32_MAX && prev < env.max_types) return prev;
+            if (prev != UINT32_MAX && prev < env.max_types) {
+                tu_sync_new(env, prev, env.settled_types);
+                return prev;
+            }
         }
     }
     return id;
@@ -369,14 +426,37 @@ __device__ __forceinline__ uint32_t tu_make_array(TuEnv& env, uint32_t elem, uin
     return tu_alloc_type(env, t);
 }
 
+__device__ __forceinline__ uint32_t tu_make_atomic(TuEnv& env, uint32_t tid) {
+    if (env.types[tid].is_atomic) return tid;
+    TypeRec t = env.types[tid];
+    t.is_atomic = 1;
+    if (t.size == 2 || t.size == 4 || t.size == 8) t.align = t.size > t.align ? (uint16_t)t.size : t.align;
+    return tu_alloc_type(env, t);
+}
+
+// `count` elements of type base next to each other: a vector or a complex number.
+__device__ __forceinline__ uint32_t tu_make_group(TuEnv& env, uint8_t kind, uint32_t base, uint32_t count) {
+    const TypeRec& bt = env.types[base];
+    TypeRec t{};
+    t.kind = kind; t.is_complete = 1; t.is_unsigned = bt.is_unsigned;
+    t.base = base; t.array_len = count;
+    t.size = bt.size * count;
+    t.align = (kind == TY_VECTOR) ? (uint16_t)t.size : bt.align;
+    return tu_alloc_type(env, t);
+}
+
 __device__ __forceinline__ bool ty_is_int(const TypeRec& t) {
     return (t.kind >= TY_BOOL && t.kind <= TY_U64) || t.kind == TY_ENUM;
 }
+// The floating types whose values are computed in an XMM register. long double is not one of them.
 __device__ __forceinline__ bool ty_is_float(const TypeRec& t) {
-    return t.kind == TY_F32 || t.kind == TY_F64 || t.kind == TY_F80;
+    return t.kind == TY_F32 || t.kind == TY_F64;
 }
+__device__ __forceinline__ bool ty_is_int128(const TypeRec& t) { return t.kind == TY_I128 || t.kind == TY_U128; }
+// Numbers that don't fit a register: like a struct, their value is an address in RAX.
+__device__ __forceinline__ bool ty_is_wide(const TypeRec& t) { return t.kind == TY_F80 || t.kind == TY_F128 || ty_is_int128(t); }
 __device__ __forceinline__ bool ty_is_arith(const TypeRec& t) {
-    return ty_is_int(t) || ty_is_float(t);
+    return ty_is_int(t) || ty_is_float(t) || ty_is_wide(t);
 }
 __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
     return t.kind == TY_PTR;
@@ -384,8 +464,10 @@ __device__ __forceinline__ bool ty_is_ptr(const TypeRec& t) {
 __device__ __forceinline__ bool ty_is_scalar(const TypeRec& t) {
     return ty_is_arith(t) || t.kind == TY_PTR;
 }
+__device__ __forceinline__ bool ty_is_record(const TypeRec& t) { return t.kind == TY_STRUCT || t.kind == TY_UNION; }
+// Types whose value is represented by its address in RAX.
 __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
-    return t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_I128 || t.kind == TY_U128;
+    return ty_is_record(t) || ty_is_wide(t) || t.kind == TY_VECTOR || t.kind == TY_COMPLEX;
 }
 
 // C99 Integer Promotion
@@ -399,12 +481,15 @@ __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t ti
 // C99 Usual Arithmetic Conversions
 __device__ __forceinline__ uint32_t ty_usual_arith(const TuEnv& env, uint32_t t1, uint32_t t2) {
     uint8_t k1 = env.types[t1].kind, k2 = env.types[t2].kind;
+    if (k1 == TY_F128 || k2 == TY_F128) return TID_F128;
     if (k1 == TY_F80 || k2 == TY_F80) return TID_F80;
     if (k1 == TY_F64 || k2 == TY_F64) return TID_F64;
     if (k1 == TY_F32 || k2 == TY_F32) return TID_F32;
     t1 = ty_int_promote(env, t1);
     t2 = ty_int_promote(env, t2);
     k1 = env.types[t1].kind; k2 = env.types[t2].kind;
+    if (k1 == TY_U128 || k2 == TY_U128) return TID_U128;
+    if (k1 == TY_I128 || k2 == TY_I128) return TID_I128;
     if (k1 == TY_U64 || k2 == TY_U64) return TID_U64;
     if (k1 == TY_I64 || k2 == TY_I64) return TID_I64;
     if (k1 == TY_U32 || k2 == TY_U32) return TID_U32;
@@ -427,51 +512,76 @@ enum SysvEightbyte : uint8_t {
     SYSV_NO_CLASS = 0,
     SYSV_INT      = 1,
     SYSV_SSE      = 2,
-    SYSV_MEM      = 3
+    SYSV_MEM      = 3,
+    SYSV_X87      = 4, // only of a return value: st(0)
+    SYSV_X87UP    = 5,
+    SYSV_SSEUP    = 6  // upper half of the XMM register that holds the eightbyte before
 };
 
 struct SysvClass {
     uint8_t lo; // bytes [0..7]
     uint8_t hi; // bytes [8..15]
     uint8_t n_eightbytes; // 0 if MEM, 1 if <=8B, 2 if 9..16B
+
+    __device__ __forceinline__ int gp_regs() const { return n_eightbytes == 0 ? 0 : (lo == SYSV_INT) + (n_eightbytes == 2 && hi == SYSV_INT); }
+    __device__ __forceinline__ int fp_regs() const { return n_eightbytes == 0 ? 0 : (lo == SYSV_SSE) + (n_eightbytes == 2 && hi == SYSV_SSE); }
 };
+
+__device__ __forceinline__ uint8_t sysv_merge(uint8_t a, uint8_t b) { // psABI 3.2.3, rule 4
+    if (a == b || b == SYSV_NO_CLASS) return a;
+    if (a == SYSV_NO_CLASS) return b;
+    if (a == SYSV_MEM || b == SYSV_MEM) return SYSV_MEM;
+    if (a == SYSV_INT || b == SYSV_INT) return SYSV_INT;
+    if (a == SYSV_X87 || a == SYSV_X87UP || b == SYSV_X87 || b == SYSV_X87UP) return SYSV_MEM;
+    return SYSV_SSE;
+}
 
 __device__ inline void sysv_merge_field(const TuEnv& env, uint32_t tid, uint32_t base_off, uint8_t cls[2], int depth = 0) {
     if (depth > 8 || tid >= env.max_types) return;
     const TypeRec& t = env.types[tid];
-    if (t.kind == TY_STRUCT || t.kind == TY_UNION) {
+    auto put = [&](uint32_t off, uint8_t c) { if (off < 16u) cls[off / 8u] = sysv_merge(cls[off / 8u], c); };
+    if (ty_is_record(t)) {
         for (uint32_t i = 0; i < t.members_count && t.members_start + i < env.max_fields; i++) {
             const FieldRec& f = env.fields[t.members_start + i];
-            sysv_merge_field(env, f.type_id, base_off + f.offset, cls, depth + 1);
+            if (f.bit_width > 0) { // integer, and never misaligned
+                const uint32_t bit = (base_off + f.offset) * 8u + (f.bit_offset & ~BITS_IN_BYTES);
+                put(bit / 8u, SYSV_INT);
+                put((bit + f.bit_width - 1u) / 8u, SYSV_INT);
+            } else if (!field_is_padding(f)) { // `int : 0` doesn't count, `int : 3` does
+                sysv_merge_field(env, f.type_id, base_off + f.offset, cls, depth + 1);
+            }
         }
         return;
     }
-    if (t.kind == TY_ARRAY) {
+    if (t.kind == TY_ARRAY || t.kind == TY_COMPLEX) {
         const TypeRec& et = env.types[t.base];
-        for (uint32_t i = 0; i < t.array_len && i < 16; i++) {
+        const uint32_t n = (t.kind == TY_COMPLEX) ? 2u : t.array_len;
+        for (uint32_t i = 0; i < n && i < 16; i++) {
             sysv_merge_field(env, t.base, base_off + i * et.size, cls, depth + 1);
         }
         return;
     }
-    uint8_t c = (t.kind == TY_F32 || t.kind == TY_F64) ? SYSV_SSE : SYSV_INT;
-    if (t.kind == TY_F80) c = SYSV_MEM;
-    uint32_t eb = base_off / 8;
-    if (eb < 2) {
-        if (cls[eb] == SYSV_NO_CLASS) cls[eb] = c;
-        else if (cls[eb] != c) {
-            if (cls[eb] == SYSV_MEM || c == SYSV_MEM) cls[eb] = SYSV_MEM;
-            else cls[eb] = SYSV_INT;
-        }
-    }
+    // A member that a packed struct puts at an address its type does not allow.
+    const uint32_t natural = t.kind == TY_VA_LIST ? 8u : t.size;
+    if (natural > 1u && (base_off & (natural - 1u)) != 0u) { cls[0] = SYSV_MEM; return; }
+    if (t.kind == TY_F80)         { put(base_off, SYSV_X87); put(base_off + 8u, SYSV_X87UP); }
+    else if (ty_is_int128(t))     { put(base_off, SYSV_INT); put(base_off + 8u, SYSV_INT); }
+    else if (t.kind == TY_VECTOR || t.kind == TY_F128) { put(base_off, SYSV_SSE); if (t.size > 8u) put(base_off + 8u, SYSV_SSEUP); }
+    else                            put(base_off, ty_is_float(t) ? SYSV_SSE : SYSV_INT);
 }
 
-__device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid) {
+// How a value that lives in memory is passed, or returned.
+__device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid, bool is_return = false) {
     const TypeRec& t = env.types[tid];
     if (t.size == 0) return {SYSV_NO_CLASS, SYSV_NO_CLASS, 0};
-    if (t.size > 16) return {SYSV_MEM, SYSV_MEM, 0};
+    const SysvClass mem = {SYSV_MEM, SYSV_MEM, 0};
+    if (t.size > 16) return mem;
     uint8_t cls[2] = {SYSV_NO_CLASS, SYSV_NO_CLASS};
     sysv_merge_field(env, tid, 0, cls);
-    if (cls[0] == SYSV_MEM || cls[1] == SYSV_MEM) return {SYSV_MEM, SYSV_MEM, 0};
+    if (cls[0] == SYSV_MEM || cls[1] == SYSV_MEM) return mem;
+    if (cls[1] == SYSV_X87UP && cls[0] != SYSV_X87) return mem;
+    if (cls[1] == SYSV_SSEUP && cls[0] != SYSV_SSE) cls[1] = SYSV_SSE;
+    if (cls[0] == SYSV_X87 && !is_return) return mem;
     if (cls[0] == SYSV_NO_CLASS) cls[0] = SYSV_INT;
     uint8_t n = (t.size > 8) ? 2 : 1;
     if (n == 2 && cls[1] == SYSV_NO_CLASS) cls[1] = SYSV_INT;
@@ -586,8 +696,13 @@ __device__ inline int32_t tu_find_sym(
     // Fast L1-cached lookup first: symbols inserted in Decl pass are immutable and never deleted!
     // Only fall back to volatile (L1-bypass) if not found (rare implicit extern added concurrently during ParseIR).
     int32_t ro_hit = tu_find_sym_ro(env, src, htab, h, name, len);
-    if (ro_hit >= 0) return ro_hit;
+    if (ro_hit >= 0) {
+        tu_sync_new(env, (uint32_t)ro_hit, env.settled_syms); // its type may be as new as it is
+        return ro_hit;
+    }
     int32_t idx = *((const volatile int32_t*)&htab[(uint32_t)(h & (TU_SYM_HASH_CAP - 1))]);
+    // New symbols are only ever added at the front.
+    if (idx >= 0) tu_sync_new(env, (uint32_t)idx, env.settled_syms);
     int steps = 0;
     while (idx >= 0 && (uint32_t)idx < env.max_syms && steps++ < 4096) {
         const SymRec& s = env.syms[idx];
@@ -601,7 +716,7 @@ __device__ inline int32_t tu_find_sym(
 }
 
 // Zero-GDDR6-load typedef lookup on SMEM hot-cache hit!
-__device__ __forceinline__ bool tu_lookup_typedef_tid(
+__device__ __forceinline__ bool tu_lookup_declared_typedef(
     const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
 {
     if (env.single_threaded) {
@@ -632,6 +747,22 @@ __device__ __forceinline__ bool tu_lookup_typedef_tid(
         out_tid = env.syms[sid].type_id;
         return true;
     }
+    return false;
+}
+
+// Like tu_lookup_declared_typedef(), but also knows the type names that need no declaration. glibc
+// declares some of them itself for compilers without them, so a typedef comes first.
+__device__ __forceinline__ bool tu_lookup_typedef_tid(
+    const TuEnv& env, const char* src, uint64_t h, const char* name, uint32_t len, uint32_t& out_tid)
+{
+    if (tu_lookup_declared_typedef(env, src, h, name, len, out_tid)) return true;
+    constexpr auto hash = [](const char* s) constexpr {
+        uint64_t v = 14695981039346656037ULL;
+        while (*s) { v ^= (unsigned char)*s++; v *= 1099511628211ULL; }
+        return v;
+    };
+    if (h == hash("_Float128") || h == hash("__float128")) { out_tid = TID_F128; return true; }
+    if (h == hash("__float80")) { out_tid = TID_F80; return true; }
     return false;
 }
 
@@ -749,15 +880,23 @@ __device__ inline uint32_t tu_alloc_aligned(uint32_t* size_ptr, uint32_t cap, ui
     }
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align);
 __device__ inline uint32_t tu_alloc_rodata(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.rodata_size, env.rodata_cap, bytes, align, env.single_threaded != 0, &env.overflow, TBL_RODATA);
 }
 
+__device__ __forceinline__ void tu_note_align(TuEnv& env, uint32_t align) {
+    if (align <= 16u || env.data_align >= align) return;
+    if (env.single_threaded) env.data_align = align; else atomicMax(&env.data_align, align);
+}
 __device__ inline uint32_t tu_alloc_data(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.data_size, env.data_cap, bytes, align, env.single_threaded != 0, &env.overflow, TBL_DATA);
 }
 
 __device__ inline uint32_t tu_alloc_bss(TuEnv& env, uint32_t bytes, uint32_t align) {
+    tu_note_align(env, align);
     return tu_alloc_aligned(&env.bss_size, 0x7FFFFFFFu, bytes, align, env.single_threaded != 0, &env.overflow, TBL_DATA);
 }
 
@@ -797,7 +936,11 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
                        (name_len >= 10 && dev_streq_cstr(nm, 10, ".init.data")) ||
                        (name_len >= 11 && dev_streq_cstr(nm, 11, ".init.setup")) ||
                        (name_len >= 8 && dev_streq_cstr(nm, 8, ".discard"));
-    bool force_nobits = is_nobits && (name_len >= 4 && dev_streq_cstr(nm, 4, ".bss"));
+    auto starts_with = [&](const char* p) { const uint32_t n = dev_strlen(p); return name_len >= n && dev_streq(nm, n, p, n); };
+    const uint8_t kind = (starts_with(".tdata") || starts_with(".tbss")) ? CSEC_TLS : starts_with(".init_array") ? CSEC_INIT_ARRAY :
+                         starts_with(".fini_array") ? CSEC_FINI_ARRAY : starts_with(".preinit_array") ? CSEC_PREINIT_ARRAY : CSEC_NORMAL;
+    if (kind != CSEC_NORMAL) force_write = true;
+    bool force_nobits = is_nobits && (starts_with(".bss") || starts_with(".tbss"));
     bool want_write = !is_exec && (force_write || !is_const);
 
     uint32_t cur_n = env.single_threaded ? env.num_custom_secs : *((volatile uint32_t*)&env.num_custom_secs);
@@ -821,7 +964,7 @@ __device__ inline uint8_t tu_get_or_add_custom_sec(
     cs.is_exec   = is_exec ? 1 : 0;
     cs.is_write  = want_write ? 1 : 0;
     cs.is_nobits = force_nobits ? 1 : 0;
-    cs.pad       = 0;
+    cs.kind      = kind;
     cs.align     = align ? align : 1;
     cs.size      = 0;
     cs.reloc_cnt = 0;
@@ -838,6 +981,7 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
     if (a.kind != b.kind) return false;
     if (a.kind == TY_PTR) return ty_are_compatible(env, a.base, b.base, depth + 1);
+    if (a.kind == TY_VECTOR || a.kind == TY_COMPLEX) return a.size == b.size && ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_ARRAY) {
         if (a.is_complete && b.is_complete && a.array_len != b.array_len) return false;
         return ty_are_compatible(env, a.base, b.base, depth + 1);

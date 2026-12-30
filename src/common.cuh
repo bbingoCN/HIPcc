@@ -19,6 +19,32 @@
 // that needs more is rerun with a larger stack: every thread slot of the GPU gets one,
 // so a large default would cost gigabytes of VRAM.
 static constexpr int32_t  ERR_NESTING      = -97;    // FuncJob::error_code of code nested too deeply
+static constexpr int32_t  ERR_UNION_CAST   = -96;    // ... of a cast to a union with no member of that type
+static constexpr int32_t  ERR_NO_LABEL     = -92;    // ... of a goto without a label
+static constexpr int32_t  ERR_INIT         = -93;    // ... of an initializer that does not fit the type
+static constexpr int32_t  ERR_TABLES       = -94;    // ... of a function that outgrew the tables of FuncScratch
+static constexpr int32_t  ERR_NO_MEMBER    = -95;    // ... of `.` or `->` with a name the type does not have
+static constexpr int32_t  ERR_UNDECLARED   = -80;    // ... of a name that is not declared
+static constexpr int32_t  ERR_OPERANDS     = -79;    // ... of an operator or conversion that its operand types don't allow
+static constexpr int32_t  ERR_COMPLEX      = -78;    // ... of _Complex arithmetic
+static constexpr int32_t  ERR_NESTED_FUNC  = -77;    // ... of a function inside a function
+static constexpr int32_t  ERR_BUILTIN      = -76;    // ... of a compiler builtin that is not implemented
+static constexpr int32_t  ERR_ASM_OPERAND  = -75;    // ... of an inline asm operand that is not supported
+static constexpr int32_t  ERR_VECTOR       = -74;    // ... of a vector operation that is not supported
+static constexpr int32_t  ERR_CLEANUP      = -73;    // ... of a cleanup function that is not declared
+static constexpr int32_t  ERR_DECL_ATTR    = -71;    // ... of a declaration with an attribute that is not supported there
+static constexpr int32_t  ERR_ALLOCA       = -60;    // ... of an alloca inside the argument list of a call
+static constexpr int32_t  ERR_VLA          = -59;    // ... of an array of variable length that is static or extern
+static constexpr int32_t  ERR_EXPRESSION   = -72;    // ... of a token that can't start an expression
+static constexpr int32_t  ERR_INCOMPLETE   = -70;    // ... of a type whose size is needed but not known
+static constexpr int32_t  ERR_ARG_COUNT    = -69;    // ... of a call with too few or too many arguments
+static constexpr int32_t  ERR_LVALUE       = -68;    // ... of an assignment to, or the address of, something that is no object
+static constexpr int32_t  ERR_ASSERT       = -67;    // ... of a _Static_assert that is false
+static constexpr int32_t  ERR_ARRAY_SIZE   = -66;    // ... of an array with a negative or too large size
+static constexpr int32_t  ERR_SYNTAX       = -65;    // ... of a missing `;`, `)` or `]`
+static constexpr int32_t  ERR_TYPE_NAME    = -64;    // ... of a type name that is not declared
+static constexpr int32_t  ERR_REDECLARED   = -63;    // ... of a name that a block declares twice, or a second `default`
+static constexpr int32_t  ERR_STRAY_CASE   = -62;    // ... of a `case` or `default` outside a switch
 static constexpr uint32_t GPU_STACK_BYTES  = 49152u;
 static constexpr uint32_t GPU_STACK_MARGIN = 12288u; // enough for any chain of calls between two checks
 
@@ -133,8 +159,9 @@ __host__ __device__ __forceinline__ bool is_xdigit_ch(unsigned char c) {
     return (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f') || (c >= 'A' && c <= 'F');
 }
 
+// 2 is the preprocessor's PP_SEP.
 __host__ __device__ __forceinline__ bool is_space_ch(unsigned char c) {
-    return c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
+    return c == ' ' || c == 2 || c == '\t' || c == '\r' || c == '\n' || c == '\f' || c == '\v';
 }
 
 __host__ __device__ __forceinline__ int decode_escape_char(const char* s, uint32_t& i, uint32_t end) {

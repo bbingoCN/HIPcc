@@ -1,5 +1,6 @@
 #pragma once
 #include "common.cuh"
+#include "num_parse.cuh"
 #include <cub/cub.cuh>
 
 // ============================================================
@@ -14,10 +15,12 @@ static constexpr uint32_t LEX_SMEM_TOKS = 1536; // 1536 * 6B = 9.2KB -> 10 block
 static constexpr uint32_t LEX_PAD_W     = (LEX_CHUNK / 4) + 1; // 9 words/chunk -> gcd(9,32)=1 => 0% SMEM bank conflicts!
 static constexpr uint32_t LEX_PAD_B     = LEX_PAD_W * 4;       // 36 bytes/chunk
 
+// Bytes of UTF-8 sequences are part of names, as in gcc.
 // Zero-constant-cache pure register ALU char classifiers (eliminates 32-way constant-cache serialization!)
-__device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u); }
-__device__ __forceinline__ bool lex_is_id_s(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | (c == '_') | (c == '$'); }
-__device__ __forceinline__ bool lex_is_id_c(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | ((uint32_t)(c - '0') <= 9u) | (c == '_') | (c == '$'); }
+// 1 and 2 are the preprocessor's PP_PAINT and PP_SEP.
+__device__ __forceinline__ bool lex_is_space(unsigned char c)  { return (c == ' ') | ((uint32_t)(c - 9u) <= 4u) | ((uint32_t)(c - 1u) <= 1u); }
+__device__ __forceinline__ bool lex_is_id_s(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | (c == '_') | (c == '$') | (c >= 0x80u); }
+__device__ __forceinline__ bool lex_is_id_c(unsigned char c)   { return ((uint32_t)((c | 32u) - 'a') <= 25u) | ((uint32_t)(c - '0') <= 9u) | (c == '_') | (c == '$') | (c >= 0x80u); }
 __device__ __forceinline__ bool lex_is_digit(unsigned char c)  { return (uint32_t)(c - '0') <= 9u; }
 __device__ __forceinline__ bool lex_is_xdigit(unsigned char c) { return ((uint32_t)(c - '0') <= 9u) | ((uint32_t)((c | 32u) - 'a') <= 5u); }
 
@@ -249,94 +252,65 @@ __device__ __forceinline__ TokKind classify_keyword_hash(uint64_t h, uint32_t le
 // ============================================================
 // Literal Parsers (device helpers used by parallel classifier)
 // ============================================================
-// Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
-__device__ __noinline__ void parse_float_token(
-    const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
-{
-    uint16_t fl = 0;
-    uint32_t end = len;
-    if (end > 0 && (s[end-1] == 'f' || s[end-1] == 'F')) { fl |= TF_FLOAT32; end--; }
-    else if (end > 0 && (s[end-1] == 'l' || s[end-1] == 'L')) { fl |= TF_LDOUBLE; end--; }
-
-    double dv = 0.0;
-    if (is_hex) {
-        uint32_t i = 2;
-        double mant = 0.0;
-        while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-            char c = s[i++];
-            int d = (c >= '0' && c <= '9') ? (c - '0') :
-                    (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-            mant = mant * 16.0 + d;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            double frac = 1.0 / 16.0;
-            while (i < end && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                int d = (c >= '0' && c <= '9') ? (c - '0') :
-                        (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                mant += d * frac;
-                frac /= 16.0;
-            }
-        }
-        int exp2 = 0;
-        if (i < end && (s[i] == 'p' || s[i] == 'P')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            while (i < end && is_digit_ch((unsigned char)s[i])) exp2 = exp2 * 10 + (s[i++] - '0');
-            exp2 *= sign;
-        }
-        dv = ldexp(mant, exp2);
-    } else {
-        uint32_t i = 0;
-        double mant = 0.0;
-        int exp10 = 0;
-        int sig_digits = 0;
-        while (i < end && is_digit_ch((unsigned char)s[i])) {
-            if (sig_digits < 19) {
-                mant = mant * 10.0 + (s[i] - '0');
-                if (mant > 0.0) sig_digits++;
-            } else {
-                exp10++;
-            }
-            i++;
-        }
-        if (i < end && s[i] == '.') {
-            i++;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (sig_digits < 19) {
-                    mant = mant * 10.0 + (s[i] - '0');
-                    if (mant > 0.0) sig_digits++;
-                    exp10--;
-                }
-                i++;
-            }
-        }
-        if (i < end && (s[i] == 'e' || s[i] == 'E')) {
-            i++;
-            int sign = 1;
-            if (i < end && (s[i] == '+' || s[i] == '-')) { if (s[i] == '-') sign = -1; i++; }
-            int e = 0;
-            while (i < end && is_digit_ch((unsigned char)s[i])) {
-                if (e < 10000) e = e * 10 + (s[i] - '0');
-                i++;
-            }
-            exp10 += sign * e;
-        }
-        if (exp10 != 0 && mant != 0.0) {
-            dv = mant * pow(10.0, (double)exp10);
-        } else {
-            dv = mant;
-        }
+// What is wrong with the text, for the host: where (an offset in the text) and a PpErr.
+struct LexErrors {
+    uint2*    list;
+    uint32_t* count;
+    uint32_t  cap;
+    __device__ __forceinline__ void add(uint32_t off, int32_t code) const {
+        const uint32_t k = atomicAdd(count, 1u);
+        if (k < cap) list[k] = make_uint2(off, (uint32_t)code);
     }
-    uint64_t bits = 0;
-    memcpy(&bits, &dv, sizeof(double));
-    out_val = bits;
-    out_flags = fl;
+};
+
+// Reads the suffix of a constant. Returns its letters in lower case, or 0xFF for more than 4.
+__device__ __forceinline__ uint32_t lex_suffix(const char* s, uint32_t i, uint32_t len) {
+    if (len - i > 4u) return 0xFFu;
+    uint32_t v = 0;
+    for (; i < len; i++) v = (v << 8) | (uint32_t)((unsigned char)s[i] | (s[i] >= 'A' && s[i] <= 'Z' ? 32u : 0u));
+    return v;
 }
 
-__device__ __forceinline__ void parse_number_token(
+// Cold float literal parser (keeps k_lex_emit_chunks register-lean!)
+// The value is rounded once, to the type of the constant, and stored as the double that equals it. A
+// long double is stored rounded to double; fp_parse() with FP_FMT_LDOUBLE gives all its bits.
+__device__ __noinline__ int32_t parse_float_token(
+    const char* s, uint32_t len, bool is_hex, uint64_t& out_val, uint16_t& out_flags)
+{
+    uint32_t i = is_hex ? 2u : 0u, digits = 0;
+    bool point = false;
+    for (; i < len; i++) {
+        if (s[i] == '.' && !point) { point = true; continue; }
+        if (!(is_hex ? is_xdigit_ch((unsigned char)s[i]) : is_digit_ch((unsigned char)s[i]))) break;
+        digits++;
+    }
+    if (digits == 0) return PPE_NO_DIGITS;
+    const bool has_exp = i < len && (s[i] | 32) == (is_hex ? 'p' : 'e');
+    if (has_exp) {
+        i++;
+        if (i < len && (s[i] == '+' || s[i] == '-')) i++;
+        const uint32_t ds = i;
+        while (i < len && is_digit_ch((unsigned char)s[i])) i++;
+        if (i == ds) return PPE_NO_DIGITS;
+    } else if (is_hex) return PPE_NO_DIGITS;
+
+    FpFormat fmt = FP_FMT_DOUBLE;
+    out_flags = 0;
+    switch (lex_suffix(s, i, len)) {
+        case 0: case 'd': case 0x663634u: case 0x66333278u: break;                       // f64, f32x
+        case 'f': case 0x663332u: fmt = FP_FMT_FLOAT; out_flags = TF_FLOAT32; break;     // f32
+        case 'l': case 'w': case 0x66363478u: out_flags = TF_LDOUBLE; break;             // f64x
+        case 'q': case 0x66313238u: return PPE_NO_FLOAT128;                              // f128
+        case 'i': case 'j': case 0x6966u: case 0x6A66u: case 0x6669u: case 0x666Au: case 0x696Cu: case 0x6A6Cu: case 0x6C69u: case 0x6C6Au:
+            return PPE_IMAGINARY;
+        default: return PPE_FLOAT_SUFFIX;
+    }
+    out_val = fp_to_double_bits(fp_parse(s, i, is_hex, fmt));
+    return PPE_NONE;
+}
+
+// Returns a PpErr.
+__device__ __forceinline__ int32_t parse_number_token(
     const char* s, uint32_t len, uint8_t& out_kind, uint64_t& out_val, uint16_t& out_flags)
 {
     bool is_float = false;
@@ -347,53 +321,59 @@ __device__ __forceinline__ void parse_number_token(
         if (!is_hex && (c == 'e' || c == 'E')) { is_float = true; break; }
         if (is_hex && (c == 'p' || c == 'P')) { is_float = true; break; }
     }
-    if (!is_float) {
-        out_kind = TK_INT;
-        uint16_t fl = is_hex ? TF_HEX : 0;
-        uint64_t v = 0;
-        uint32_t i = 0;
-        if (is_hex) {
-            i = 2;
-            while (i < len && is_xdigit_ch((unsigned char)s[i])) {
-                char c = s[i++];
-                uint64_t d = (c >= '0' && c <= '9') ? (c - '0') :
-                             (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
-                v = (v << 4) | d;
-            }
-        } else if (len >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B')) {
-            i = 2;
-            while (i < len && (s[i] == '0' || s[i] == '1')) {
-                v = (v << 1) | (s[i++] - '0');
-            }
-        } else if (s[0] == '0' && len > 1) {
-            i = 1;
-            while (i < len && s[i] >= '0' && s[i] <= '7') {
-                v = (v << 3) | (s[i++] - '0');
-            }
-        } else {
-            while (i < len && is_digit_ch((unsigned char)s[i])) {
-                v = v * 10ULL + (uint64_t)(s[i++] - '0');
-            }
-        }
-        int lcnt = 0;
-        while (i < len) {
-            char c = s[i++];
-            if (c == 'u' || c == 'U') fl |= TF_UNSIGNED;
-            else if (c == 'l' || c == 'L') lcnt++;
-        }
-        if (lcnt >= 2) fl |= TF_LLONG;
-        else if (lcnt == 1) fl |= TF_LONG;
-        // The type is the first that fits: int, long, long long. Only hex, octal and binary
-        // literals also try the unsigned ones (C99 6.4.4.1). The flags hold the result.
-        const bool is_dec = s[0] != '0' || len == 1;
-        if (lcnt == 0 && (v > 0xFFFFFFFFULL || (v > 0x7FFFFFFFULL && is_dec && !(fl & TF_UNSIGNED)))) fl |= TF_LONG;
-        if (v > 0x7FFFFFFFFFFFFFFFULL || (v > 0x7FFFFFFFULL && !is_dec && !(fl & (TF_LONG | TF_LLONG)))) fl |= TF_UNSIGNED;
-        out_val = v;
-        out_flags = fl;
-    } else {
+    if (is_float) {
         out_kind = TK_FLOAT;
-        parse_float_token(s, len, is_hex, out_val, out_flags);
+        return parse_float_token(s, len, is_hex, out_val, out_flags);
     }
+    out_kind = TK_INT;
+    uint16_t fl = is_hex ? TF_HEX : 0;
+    uint64_t v = 0;
+    uint32_t i = 0;
+    const bool is_bin = len >= 2 && s[0] == '0' && (s[1] == 'b' || s[1] == 'B');
+    if (is_hex) {
+        i = 2;
+        while (i < len && is_xdigit_ch((unsigned char)s[i])) {
+            char c = s[i++];
+            uint64_t d = (c >= '0' && c <= '9') ? (c - '0') :
+                         (c >= 'a' && c <= 'f') ? (c - 'a' + 10) : (c - 'A' + 10);
+            v = (v << 4) | d;
+        }
+    } else if (is_bin) {
+        i = 2;
+        while (i < len && (s[i] == '0' || s[i] == '1')) {
+            v = (v << 1) | (s[i++] - '0');
+        }
+    } else if (s[0] == '0' && len > 1) {
+        i = 1;
+        while (i < len && s[i] >= '0' && s[i] <= '7') {
+            v = (v << 3) | (s[i++] - '0');
+        }
+        if (i < len && (s[i] == '8' || s[i] == '9')) return PPE_OCTAL;
+    } else {
+        while (i < len && is_digit_ch((unsigned char)s[i])) {
+            v = v * 10ULL + (uint64_t)(s[i++] - '0');
+        }
+    }
+    if ((is_hex || is_bin) && i == 2) return PPE_INT_SUFFIX;
+    if (i < len) {
+        uint32_t k = i;
+        if (s[k] == 'u' || s[k] == 'U') { fl |= TF_UNSIGNED; k++; }
+        if (k < len && (s[k] == 'l' || s[k] == 'L')) {
+            const bool two = k + 1u < len && s[k + 1u] == s[k];
+            fl |= two ? TF_LLONG : TF_LONG;
+            k += two ? 2u : 1u;
+        }
+        if (k < len && !(fl & TF_UNSIGNED) && (s[k] == 'u' || s[k] == 'U')) { fl |= TF_UNSIGNED; k++; }
+        if (k < len) return (s[k] | 32) == 'i' || (s[k] | 32) == 'j' ? PPE_IMAGINARY : PPE_INT_SUFFIX;
+    }
+    // The type is the first that fits: int, long, long long. Only hex, octal and binary
+    // literals also try the unsigned ones (C99 6.4.4.1). The flags hold the result.
+    const bool is_dec = s[0] != '0' || len == 1;
+    if (!(fl & (TF_LONG | TF_LLONG)) && (v > 0xFFFFFFFFULL || (v > 0x7FFFFFFFULL && is_dec && !(fl & TF_UNSIGNED)))) fl |= TF_LONG;
+    if (v > 0x7FFFFFFFFFFFFFFFULL || (v > 0x7FFFFFFFULL && !is_dec && !(fl & (TF_LONG | TF_LLONG)))) fl |= TF_UNSIGNED;
+    out_val = v;
+    out_flags = fl;
+    return PPE_NONE;
 }
 
 // ============================================================
@@ -422,59 +402,6 @@ __device__ __forceinline__ uint32_t find_chunk_safe_start(
         pos++;
     }
     return n;
-}
-
-// 1-thread-per-token inline classifier (called inside the coalesced write-out loop while `src` is hot in L1!)
-__device__ __forceinline__ void lex_classify_and_store_one(
-    const char* __restrict__ src, uint32_t gidx,
-    uint8_t k, uint16_t fl, uint32_t off, uint32_t len,
-    uint8_t* __restrict__ d_kind,
-    uint32_t* __restrict__ d_off,
-    uint32_t* __restrict__ d_len,
-    uint64_t* __restrict__ d_val,
-    uint16_t* __restrict__ d_flags)
-{
-    d_off[gidx] = off;
-    d_len[gidx] = len;
-    if (k == TK_IDENT) {
-        const char* s = src + off;
-        unsigned char c0 = (unsigned char)__ldg(&s[0]);
-        uint64_t h = 14695981039346656037ULL;
-        h ^= c0; h *= 1099511628211ULL;
-        for (uint32_t q = 1; q < len; q++) {
-            h ^= (unsigned char)__ldg(&s[q]); h *= 1099511628211ULL;
-        }
-        if (h == 0ULL) h = 1ULL;
-        TokKind kw = classify_keyword_hash_fast(c0, h, len);
-        d_kind[gidx]  = (uint8_t)kw;
-        d_flags[gidx] = fl;
-        if (kw == TK_IDENT) d_val[gidx] = h;
-    } else if (k == TK_INT) {
-        uint8_t nk = TK_INT;
-        uint64_t nv = 0;
-        uint16_t nf = 0;
-        parse_number_token(src + off, len, nk, nv, nf);
-        d_kind[gidx]  = nk;
-        d_flags[gidx] = nf;
-        d_val[gidx]   = nv;
-    } else if (k == TK_CHAR) {
-        const char* s = src + off;
-        uint32_t ci = (fl & TF_WIDE) ? 2u : 1u;
-        uint32_t cend = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (ci < cend) {
-            int cv;
-            if (s[ci] == '\\') { ci++; cv = decode_escape_char(s, ci, cend); }
-            else { cv = (unsigned char)s[ci++]; }
-            ch = (ch << 8) | (uint64_t)(cv & 0xFF);
-        }
-        d_kind[gidx]  = TK_CHAR;
-        d_flags[gidx] = fl;
-        d_val[gidx]   = ch;
-    } else {
-        d_kind[gidx]  = k;
-        d_flags[gidx] = fl;
-    }
 }
 
 template <bool EMIT, bool SMEM_OUT = false>
@@ -534,34 +461,22 @@ __device__ __forceinline__ uint32_t tokenize_range(
                 continue;
             }
         }
-        // Preprocessor line marker '#' (skip line EXCEPT preserved `#pragma pack(...)`!)
-        if (c == '#') {
-            unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
-            if (prev == '\n' || prev == '\0') {
-                uint32_t j = i + 1;
-                while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-                bool is_pragma = (j + 6 <= n &&
-                    src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
-                    src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
-                    (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
-                if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != '\0') i++;
-                    continue;
-                }
-            }
-        }
-
         uint32_t tstart = i;
         uint8_t kind = TK_EOF;
         uint16_t flags = 0;
 
-        // Wide string/char literal L"..." / L'...'
-        if (c == 'L' && i + 1 < n) {
+        // L"...", u"..." and U"..." keep their prefix as the first character of the token. A u8"..."
+        // token starts at the quote: it is an ordinary string.
+        if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
             unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
             if (c1 == '"' || c1 == '\'') {
                 flags = TF_WIDE;
                 i++;
                 c = c1;
+            } else if (c == 'u' && c1 == '8' && i + 2 < n && (__ldg(&src[i + 2]) == '"' || __ldg(&src[i + 2]) == '\'')) {
+                i += 2;
+                tstart = i;
+                c = (unsigned char)__ldg(&src[i]);
             }
         }
 
@@ -621,7 +536,10 @@ __device__ __forceinline__ uint32_t tokenize_range(
                 case ';': kind = TK_SEMI; break;
                 case ',': kind = TK_COMMA; break;
                 case '?': kind = TK_QUEST; break;
-                case ':': kind = TK_COLON; break;
+                case ':':
+                    if (i < n && __ldg(&src[i]) == '>') { kind = TK_RBRACK; i++; } // the digraph :>
+                    else kind = TK_COLON;
+                    break;
                 case '~': kind = TK_TILDE; break;
                 default: {
                     unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
@@ -651,6 +569,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
                             break;
                         case '%':
                             if (c2 == '=') { kind = TK_MOD_ASSIGN; i++; }
+                            else if (c2 == '>') { kind = TK_RBRACE; i++; } // the digraph %>
                             else kind = TK_PERCENT;
                             break;
                         case '&':
@@ -680,6 +599,8 @@ __device__ __forceinline__ uint32_t tokenize_range(
                                 if (i + 1 < n && __ldg(&src[i + 1]) == '=') { kind = TK_SHL_ASSIGN; i += 2; }
                                 else { kind = TK_SHL; i++; }
                             } else if (c2 == '=') { kind = TK_LE; i++; }
+                            else if (c2 == ':') { kind = TK_LBRACK; i++; } // the digraphs <: and <%
+                            else if (c2 == '%') { kind = TK_LBRACE; i++; }
                             else kind = TK_LT;
                             break;
                         case '>':
@@ -694,7 +615,7 @@ __device__ __forceinline__ uint32_t tokenize_range(
                             else kind = TK_HASH;
                             break;
                         default:
-                            continue; // ignore stray byte
+                            continue; // k_lex_count_chunks reports it
                     }
                     break;
                 }
@@ -737,7 +658,8 @@ __global__ void k_lex_count_chunks(
     const char* __restrict__ src, uint32_t n,
     const uint32_t* __restrict__ chunk_starts,
     uint32_t* __restrict__ chunk_counts,
-    uint32_t num_chunks)
+    uint32_t num_chunks,
+    LexErrors errors)
 {
     uint32_t cid = blockIdx.x * blockDim.x + threadIdx.x;
     if (cid >= num_chunks) return;
@@ -751,17 +673,10 @@ __global__ void k_lex_count_chunks(
         unsigned char c = (unsigned char)__ldg(&src[i]);
         if (lex_is_space(c)) { i++; continue; }
         if (lex_is_id_s(c)) {
-            if (c == 'L' && i + 1 < n) {
+            if ((c == 'L' || c == 'u' || c == 'U') && i + 1 < n) {
                 unsigned char c1 = (unsigned char)__ldg(&src[i + 1]);
-                if (c1 == '"' || c1 == '\'') {
-                    i += 2;
-                    while (i < n) {
-                        unsigned char cc = (unsigned char)__ldg(&src[i]);
-                        if (cc == c1 || cc == '\n' || cc == '\0') { if (cc == c1) i++; break; }
-                        i += (cc == '\\' && i + 1 < n) ? 2u : 1u;
-                    }
-                    count++; continue;
-                }
+                if (c == 'u' && c1 == '8' && i + 2 < n) { c1 = (unsigned char)__ldg(&src[i + 2]); if (c1 == '"' || c1 == '\'') { i += 2; continue; } }
+                else if (c1 == '"' || c1 == '\'') { i++; continue; } // counted as a string
             }
             i++;
             while (i < n && lex_is_id_c((unsigned char)__ldg(&src[i]))) i++;
@@ -770,7 +685,9 @@ __global__ void k_lex_count_chunks(
         // 1-char punctuators: ( ) , ; : ? [ ] { } ~
         if (c == '(' || c == ')' || c == ',' || c == ';' || c == '{' || c == '}' ||
             c == '[' || c == ']' || c == ':' || c == '?' || c == '~' || c == '\0') {
-            i++; count++; continue;
+            i++; count++;
+            if (c == ':' && i < n && __ldg(&src[i]) == '>') i++;
+            continue;
         }
         if (lex_is_digit(c) || (c == '.' && i + 1 < n && lex_is_digit((unsigned char)__ldg(&src[i + 1])))) {
             unsigned char c1 = (i + 1 < n) ? (unsigned char)__ldg(&src[i + 1]) : 0;
@@ -790,10 +707,10 @@ __global__ void k_lex_count_chunks(
             count++; continue;
         }
         if (c == '"' || c == '\'') {
-            i++;
+            const uint32_t at = i++;
             while (i < n) {
                 unsigned char cc = (unsigned char)__ldg(&src[i]);
-                if (cc == c || cc == '\n' || cc == '\0') { if (cc == c) i++; break; }
+                if (cc == c || cc == '\n' || cc == '\0') { if (cc == c) i++; else errors.add(at, c == '"' ? PPE_OPEN_STR : PPE_OPEN_CHR); break; }
                 i += (cc == '\\' && i + 1 < n) ? 2u : 1u;
             }
             count++; continue;
@@ -816,35 +733,30 @@ __global__ void k_lex_count_chunks(
                 continue;
             }
         }
-        if (c == '#') {
-            unsigned char prev = (i > 0) ? (unsigned char)__ldg(&src[i - 1]) : (unsigned char)'\0';
-            if (prev == '\n' || prev == '\0') {
-                uint32_t j = i + 1;
-                while (j < n && (src[j] == ' ' || src[j] == '\t')) j++;
-                bool is_pragma = (j + 6 <= n &&
-                    src[j] == 'p' && src[j+1] == 'r' && src[j+2] == 'a' &&
-                    src[j+3] == 'g' && src[j+4] == 'm' && src[j+5] == 'a' &&
-                    (j + 6 == n || !lex_is_id_c((unsigned char)src[j + 6])));
-                if (!is_pragma) {
-                    while (i < n && src[i] != '\n' && src[i] != '\0') i++;
-                    continue;
-                }
-            }
-        }
         // Remaining multi-char operators (. - + * / % & | ^ ! = < > #)
         i++;
         unsigned char c2 = (i < n) ? (unsigned char)__ldg(&src[i]) : 0;
         if (c == '.') { if (c2 == '.' && i + 1 < n && __ldg(&src[i + 1]) == '.') i += 2; count++; }
         else if (c == '-') { if (c2 == '>' || c2 == '-' || c2 == '=') i++; count++; }
         else if (c == '+') { if (c2 == '+' || c2 == '=') i++; count++; }
-        else if (c == '*' || c == '/' || c == '%' || c == '^' || c == '!' || c == '=') { if (c2 == '=') i++; count++; }
+        else if (c == '*' || c == '/' || c == '%' || c == '^' || c == '!' || c == '=') { if (c2 == '=' || (c == '%' && c2 == '>')) i++; count++; }
         else if (c == '&' || c == '|') { if (c2 == c || c2 == '=') i++; count++; }
         else if (c == '<' || c == '>') {
             if (c2 == c) { i += (i + 1 < n && __ldg(&src[i + 1]) == '=') ? 2u : 1u; }
-            else if (c2 == '=') i++;
+            else if (c2 == '=' || (c == '<' && (c2 == ':' || c2 == '%'))) i++;
             count++;
-        } else if (c == '#') { if (c2 == '#') i++; count++; }
-        // else stray byte ignored (no count++)
+        } else if (c == '#') {
+            // Only #pragma pack is left for the parser, on a line of its own.
+            uint32_t b = i - 1u;
+            while (b > 0 && lex_is_space((unsigned char)__ldg(&src[b - 1u])) && __ldg(&src[b - 1u]) != '\n') b--;
+            uint32_t w = i;
+            while (w < n && (src[w] == ' ' || src[w] == '\t')) w++;
+            const bool pragma = w + 6u < n && src[w] == 'p' && src[w + 1u] == 'r' && src[w + 2u] == 'a' && src[w + 3u] == 'g';
+            if (!pragma || (b > 0 && __ldg(&src[b - 1u]) != '\n' && __ldg(&src[b - 1u]) != '\0')) errors.add(i - 1u, PPE_STRAY);
+            if (c2 == '#') i++;
+            count++;
+        }
+        else errors.add(i - 1u, PPE_STRAY); // no token
     }
     chunk_counts[cid] = count;
 }
@@ -919,7 +831,9 @@ __global__ void k_lex_classify_tokens(
     const uint32_t* __restrict__ d_len,
     uint64_t* __restrict__ d_val,
     uint16_t* __restrict__ d_flags,
-    uint32_t total_tokens)
+    uint32_t total_tokens,
+    LexErrors errors,
+    bool unsigned_char)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
@@ -953,21 +867,17 @@ __global__ void k_lex_classify_tokens(
         uint8_t nk = TK_INT;
         uint64_t nv = 0;
         uint16_t nf = 0;
-        parse_number_token(s, len, nk, nv, nf);
+        if (const int32_t e = parse_number_token(s, len, nk, nv, nf)) errors.add(off, e);
         if (nk != TK_INT) d_kind[tid] = nk;
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        uint32_t i = (d_flags[tid] & TF_WIDE) ? 2u : 1u;
-        uint32_t end = (len > 0) ? (len - 1u) : 0u;
-        uint64_t ch = 0;
-        while (i < end) {
-            int c;
-            if (s[i] == '\\') { i++; c = decode_escape_char(s, i, end); }
-            else { c = (unsigned char)s[i++]; }
-            ch = (ch << 8) | (uint64_t)(c & 0xFF);
-        }
-        d_val[tid] = ch;
+        const char prefix = (d_flags[tid] & TF_WIDE) ? s[0] : (char)0;
+        uint32_t i = prefix ? 2u : 1u;
+        int64_t v = 0;
+        // One that is not closed has been reported.
+        if (!pp_char_value(s, i, len, prefix, unsigned_char, v) && s[len - 1u] == '\'' && i + 1u == len) errors.add(off, PPE_EMPTY_CHR);
+        d_val[tid] = (uint64_t)v;
     }
 }
 
@@ -989,7 +899,7 @@ struct LexDevBuf {
 };
 
 struct GpuLexCache {
-    LexDevBuf chunk_trans, chunk_prefix, chunk_starts, chunk_counts, chunk_offsets, cub_tmp;
+    LexDevBuf chunk_trans, chunk_prefix, chunk_starts, chunk_counts, chunk_offsets, cub_tmp, errors, error_cnt;
     cudaEvent_t e0 = nullptr, e1 = nullptr, e2 = nullptr;
     void init_events() {
         if (!e0) {
@@ -1006,7 +916,7 @@ struct GpuLexCache {
     }
     void release_all() {
         chunk_trans.release(); chunk_prefix.release(); chunk_starts.release();
-        chunk_counts.release(); chunk_offsets.release(); cub_tmp.release();
+        chunk_counts.release(); chunk_offsets.release(); cub_tmp.release(); errors.release(); error_cnt.release();
         if (e0) { cudaEventDestroy(e0); e0 = nullptr; }
         if (e1) { cudaEventDestroy(e1); e1 = nullptr; }
         if (e2) { cudaEventDestroy(e2); e2 = nullptr; }
@@ -1019,10 +929,15 @@ inline void lex_release_cache() { g_lex_cache.release_all(); }
 inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
-    double& out_dfa_ms, double& out_tok_ms)
+    double& out_dfa_ms, double& out_tok_ms,
+    bool unsigned_char, std::vector<uint2>& out_errors)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
+    // More errors than fit belong to files that are looked at again, without the ones that failed.
+    const uint32_t err_cap = 4096u;
+    LexErrors errors{L.errors.ensure<uint2>(err_cap), L.error_cnt.ensure<uint32_t>(1), err_cap};
+    CUDA_CHECK(cudaMemset(errors.count, 0, sizeof(uint32_t)));
 
     uint32_t n = ts.src_size;
     uint32_t num_chunks = (n + LEX_CHUNK - 1) / LEX_CHUNK;
@@ -1057,7 +972,7 @@ inline void run_gpu_data_parallel_lexer(
     if (tr_lex) { cudaEventCreate(&el_c); cudaEventCreate(&el_s); cudaEventCreate(&el_e); }
 
     // Stage 2b: Parallel Chunk Count -> Prefix Sum -> SMEM-Coalesced Emit -> Early-Exit 48-Warp Classifier
-    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks);
+    k_lex_count_chunks<<<grid, 256>>>(ts.d_src, n, d_chunk_starts, d_chunk_counts, num_chunks, errors);
     if (tr_lex) cudaEventRecord(el_c);
     CUDA_CHECK(cudaMemset(d_chunk_counts + num_chunks, 0, sizeof(uint32_t)));
     CUDA_CHECK(cub::DeviceScan::ExclusiveSum(d_temp, temp_bytes_sum, d_chunk_counts, d_chunk_offsets, num_chunks + 1));
@@ -1093,12 +1008,16 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) cudaEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, errors, unsigned_char);
     } else if (tr_lex) {
         cudaEventRecord(el_e);
     }
     CUDA_CHECK(cudaEventRecord(L.e2));
     CUDA_CHECK(cudaEventSynchronize(L.e2));
+    uint32_t num_errors = 0;
+    CUDA_CHECK(cudaMemcpy(&num_errors, errors.count, sizeof(uint32_t), cudaMemcpyDeviceToHost));
+    out_errors.resize(std::min(num_errors, err_cap));
+    if (num_errors) CUDA_CHECK(cudaMemcpy(out_errors.data(), errors.list, sizeof(uint2) * out_errors.size(), cudaMemcpyDeviceToHost));
 
     float ms1 = 0, ms2 = 0;
     CUDA_CHECK(cudaEventElapsedTime(&ms1, L.e0, L.e1));
