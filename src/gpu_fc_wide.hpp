@@ -695,14 +695,15 @@
             else emit_arg_regs(as.cls, true, RBP, as.rbp_off, gp, fp);
         }
         // A variadic function wants the number of XMM registers used in AL.
-        if (ft.is_variadic || nparams == 0) a.mov_ri32(RAX, (uint32_t)fp);
+        const bool al = ft.is_variadic || nparams == 0;
+        if (al) a.mov_ri32(RAX, (uint32_t)fp);
         if (direct_sym >= 0) {
-            a.call_sym((uint32_t)direct_sym, (uint8_t)(1 + gp));
+            a.call_sym((uint32_t)direct_sym, (uint8_t)(1 + gp), al);
             if (optimizing() && (env->syms[direct_sym].marks & SM_NORETURN)) a.noreturn();
             end_aligned_call(stack_bytes);
         } else {
             a.mov_rm64(R10, RBP, fn_ptr_slot);
-            a.call_r64(R10, (uint8_t)(1 + gp));
+            a.call_r64(R10, (uint8_t)(1 + gp), al);
             end_aligned_call(stack_bytes);
         }
         if (!any_arg_expr_alloc && frame_used > f_before_args) frame_used = f_before_args;

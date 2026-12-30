@@ -89,6 +89,16 @@ __host__ __device__ __forceinline__ uint8_t callee_saved(uint32_t k) { return k 
 static constexpr uint32_t NUM_CALLEE_SAVED = 5u;
 __host__ __device__ __forceinline__ bool is_callee_saved(uint8_t r) { return r == RBX || (r >= R12 && r <= R15); }
 
+// Of the calls, in aux. IRC_PLAIN: nothing around the call aligns the stack any more; from bit 8 on is the number of
+// 8-byte arguments on the stack.
+static constexpr uint32_t IRC_AL = 1u, IRC_PLAIN = 2u, IRC_ARGS_SHIFT = 8u;
+
+// Of a division: it can't trap.
+static constexpr uint8_t IRF_SAFE = 0x80;
+// Of IR_SUB_RI64 and IR_ADD_RI64 with RSP around a call: aligns the stack, by 0 or 8. In a copy of the function in another
+// one, that can change.
+static constexpr uint8_t IRF_PAD = 0x80;
+
 // Of IR_LEA: anything may happen to the object from here on (a volatile one).
 static constexpr uint8_t IRF_ESCAPES = 0x40;
 
@@ -333,8 +343,9 @@ struct X64IrRec {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
     }
     // `gp_args`: 1 + the number of argument registers from RDI on that are in use, or 0 if any register can be
-    __device__ __forceinline__ uint32_t call_sym(uint32_t sym_id, uint8_t gp_args = 0) { return emit_ir(IR_CALL_SYM, 0, gp_args, sym_id); }
-    __device__ __forceinline__ uint32_t call_r64(uint8_t r, uint8_t gp_args = 0) { return emit_ir(IR_CALL_R64, r, gp_args); }
+    // `al`: a variadic function finds the number of XMM registers in AL (IRC_AL in aux of the op)
+    __device__ __forceinline__ uint32_t call_sym(uint32_t sym_id, uint8_t gp_args = 0, bool al = true) { return emit_ir(IR_CALL_SYM, 0, gp_args, sym_id, al ? IRC_AL : 0u); }
+    __device__ __forceinline__ uint32_t call_r64(uint8_t r, uint8_t gp_args = 0, bool al = true) { return emit_ir(IR_CALL_R64, r, gp_args, 0, al ? IRC_AL : 0u); }
     __device__ __forceinline__ void rep_movsb() { emit_ir(IR_REP_MOVSB); }
     __device__ __forceinline__ void rep_stosb() { emit_ir(IR_REP_STOSB); }
 
@@ -413,6 +424,12 @@ __device__ __forceinline__ bool ir_returns_twice(uint64_t name_hash) {
     return name_hash == A || name_hash == B || name_hash == C || name_hash == D || name_hash == E || name_hash == F;
 }
 
+// To find a function that the optimizer breaks: with HIP_CC_OPT_LIMIT=n, only names whose hash modulo a million is below n
+// take part. That is the same for all files, so a whole kernel can be narrowed down by halving n.
+__device__ __forceinline__ bool ir_left_out(const TuEnv& env, const FuncJob& fj, uint32_t limit) {
+    return fj.sym_id < env.num_syms && (uint32_t)(env.syms[fj.sym_id].name_hash % 1000000u) >= limit;
+}
+
 struct OptTraceRec {
     uint32_t max_kclk;
     uint32_t tu_id;
@@ -449,7 +466,7 @@ __device__ inline void opt_regalloc_warp(
     const char* __restrict__ d_src,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
-    uint32_t opt_limit, // see HIP_CC_OPT_LIMIT
+    uint32_t opt_limit, // see ir_left_out()
     OptTraceRec* __restrict__ d_opt_tr = nullptr)
 {
     if (d_jobs[jid].func_flags & 512u) return; // FJ_ICF_DUP: canonical representative optimizes shared IR!
@@ -488,7 +505,7 @@ __device__ inline void opt_regalloc_warp(
     }
     for (int off = 16; off > 0; off >>= 1) my_taken |= __shfl_xor_sync(0xFFFFFFFFu, my_taken, off);
     const uint32_t taken = my_taken;
-    const bool left_out = d_jobs[jid].sym_id < nsyms && (uint32_t)(env.syms[d_jobs[jid].sym_id].name_hash % 1000000u) >= opt_limit;
+    const bool left_out = ir_left_out(env, d_jobs[jid], opt_limit);
     bool has_setjmp = (__any_sync(0xFFFFFFFFu, my_sj) != 0);
     __syncwarp();
 
@@ -515,10 +532,14 @@ __device__ inline void opt_regalloc_warp(
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
     uint64_t t_s1 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
 
+    // Steps 1 and 3 count on it that nothing reads RAX, RCX and RDX after certain ops. FlowPass, which does all this and
+    // more in functions that are optimized, lets values stay there.
+    const bool optimized = (env.compile_flags & CF_OPTIMIZE) != 0u;
+
     // Step 1 (32-lane L1-tiled chunk-parallel): Peephole Push/Pop & Assignment Fusion + Compare-Branch Fusion!
     uint32_t tile_stride = (n < 256u) ? n : (32u * 256u);
     uint32_t lane_chunk  = (n < 256u) ? n : 256u;
-    for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
+    for (uint32_t tbase = 0; tbase < n && !optimized; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {
@@ -953,7 +974,7 @@ __device__ inline void opt_regalloc_warp(
         return (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) &&
                o.r1 == RAX && is_prom_reg(o.r2);
     };
-    for (uint32_t tbase = 0; tbase < n; tbase += tile_stride) {
+    for (uint32_t tbase = 0; tbase < n && !optimized; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {

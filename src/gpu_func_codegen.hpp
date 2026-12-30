@@ -6500,7 +6500,8 @@ struct FuncCompilerT {
                         if (cleanup_sid >= 0) env->syms[cleanup_sid].is_referenced |= 1u;
                         else set_err(ERR_CLEANUP);
                     }
-                    if (al > 16u) {
+                    // The stack of a kernel is only aligned to 8 bytes where assembly calls a function.
+                    if (al > 16u || (al == 16u && is_kernel_model() && (ty_is_agg(vt) || vt.kind == TY_ARRAY))) {
                         gen_overaligned_local(name_tok, decl_tid, al, has_init, cleanup_sid, depth);
                         if (!cur.match(TK_COMMA)) break;
                         continue;

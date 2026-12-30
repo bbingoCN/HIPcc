@@ -11,8 +11,8 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
 | Declarations | `gpu_decl_pass.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
-| Optimizer | `gpu_ir_flow.hpp` | Only for kernels, or with `HIP_CC_OPTIMIZE=1`. Copies small functions into their callers, follows constants and removes unused code and data |
-| Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers |
+| Optimizer | `gpu_ir_flow.hpp` | Only for kernels, or with `HIP_CC_OPTIMIZE=1`. Copies small functions into their callers, follows constants and copies, rewrites code with what it knows, and removes unused code and data |
+| Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers. The optimizer then cleans up once more, now that it is known what is in a register |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
 | Options | `host_options.hpp` | Which of GCC's `-f` and `-m` options have nothing to do here, give a warning or are refused |
 | Assembler | `host_x86_as.hpp`, `host_x86_insn.hpp`, `host_x86_table.inc`, `host_asm_emit.hpp` | Inline assembly, assembly outside functions, and `.s` and `.S` files. Runs on the host; `.S` files are preprocessed on the GPU |
@@ -31,6 +31,7 @@ The daemon merges commands for one file each that wait at the same moment, see `
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
 - **`__COUNTER__` is filled in late.** The text of a header is shared between files, but the numbers differ. The cached text has a mark for each number, see `PP_CTR_MARK`.
 - **The stack is small.** Recursive code checks `gpu_stack_low()`.
+- **Optimizer bugs hide.** After a change to `gpu_ir_flow.hpp` or `gpu_ir.hpp`, run `scripts/fuzz_optimize.py`, which compares random programs with clang. If a large program breaks, `HIP_CC_OPT_LIMIT=n` optimizes only a part of its functions: halve `n` until the broken one is found.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 
 `HIP_CC_TRACE=1` prints how long each stage takes.

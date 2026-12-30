@@ -23,8 +23,20 @@ int printf(const char *, ...);
 #define NOINLINE __attribute__((noinline))
 #define INLINE static inline __attribute__((always_inline))
 struct pair { u32 a; u16 b; u64 c; };
+struct one { u64 v; }; struct big { u64 a, b, c; u32 d[5]; u8 e; }; struct bits { u32 a : 3, b : 11; s32 c : 7; u64 d : 40; };
+union mixed { u64 w; u32 h[2]; u8 b[8]; };
 u64 sum = 1; u32 g0 = 7; u64 g1 = 9; volatile u32 gv = 3;
 NOINLINE static void mix(u64 v) { sum = (sum ^ v) * 0x100000001b3ull; sum ^= sum >> 29; }
+NOINLINE static struct big make_big(u64 x, u32 y) { struct big r = {x, x + y, ~x, {y, 1, y ^ 7}, (u8)y}; r.d[4] = y * 3; return r; }
+NOINLINE static u64 use_big(struct big s, u64 x) { s.a += x; return s.a ^ s.b ^ s.c ^ s.d[0] ^ s.d[4] ^ s.e; }
+INLINE struct one make_one(u64 x) { return (struct one){x}; }
+INLINE u64 use_one(struct one s) { return s.v; }
+NOINLINE static struct one *same_one(struct one *p) { return p; }
+NOINLINE static u64 both(u64 x, struct one *p, struct big *q) { return x + p->v * 3 + q->c; }
+NOINLINE static struct big *same_big(struct big *p) { return p; }
+INLINE struct pair make_pair(u64 x) { struct pair p = {(u32)x, (u16)(x >> 7), x * 5}; return p; }
+NOINLINE static u64 many(u32 a, u64 b, s8 c, u16 d, s64 e, u32 f, u64 g, s32 h, u8 i) { return a + b * 3 + c * 5 + d * 7 + e * 11 + f * 13 + g * 17 + h * 19 + i * 23; }
+NOINLINE static u64 list(int n, ...) { __builtin_va_list l; __builtin_va_start(l, n); u64 r = 0; while (n--) r = r * 31 + __builtin_va_arg(l, u64); __builtin_va_end(l); return r; }
 """
 KEPT = ["rbx", "r12", "r13", "r14", "r15"]
 
@@ -71,7 +83,10 @@ class Prog:
         if not self.funcs or self.r.random() < .75:
             return self.expr(s)
         f, n = self.r.choice(self.funcs)
-        return f"{f}({', '.join(self.expr(s, 2) for _ in range(n))})"
+        call = f"{f}({', '.join(self.expr(s, 2) for _ in range(n))})"
+        for _ in range(self.r.randrange(4)):  # with values that wait for it on the stack
+            call = f"((u64){self.expr(s, 2)} {self.one('+', '^', '-', '*')} {call})"
+        return call
 
     def decl(self, s):
         v = self.fresh()
@@ -153,8 +168,11 @@ class Prog:
         return "{ " + "\n".join(out) + " }"
 
     def stmt(self, s, depth):
-        k = self.r.randrange(20)
+        k = self.r.randrange(28)
         r = self.r
+        if k >= 20 and s.vars:
+            return self.wide(s, k - 20)
+        k %= 20
         if k < 3 or not s.vars:
             return self.decl(s)
         if k < 7 and s.own:
@@ -189,6 +207,28 @@ class Prog:
             return f"{{ jmp_buf {b}; if (setjmp({b}) == 0) {{ mix(3); back({b}); }} mix(4); }}"
         a = self.fresh("arr")
         return f"{{ u32 {a}[8]; for (int i = 0; i < 8; i++) {a}[i] = i * (u32){self.expr(s)}; mix({a}[{self.expr(s)} & 7]); }}"
+
+    # What needs several instructions or registers for one value
+    def wide(self, s, k):
+        p, q = self.fresh("w"), self.fresh("w")
+        e = lambda: self.expr(s, 1)
+        back = f" {self.r.choice(s.own)} ^= (u32)" if s.own else " g1 ^= "
+        if k == 0:
+            return f"{{ struct big {p} = make_big({e()}, {e()}), {q}; {q} = {p}; {q}.{self.one('a', 'b', 'c', 'd[2]')} += {e()}; {p} = {q};{back}use_big({p}, {e()}); mix({q}.c); }}"
+        if k == 1:
+            return f"{{ struct one {p} = make_one({e()}), {q} = {p}; {q}.v += {e()};{back}use_one({q}); mix(use_one({p})); struct one *{p}p = same_one(&{p}); struct big {p}b = make_big({e()}, 3), *{q}b = same_big(&{p}b); mix(use_one(*{p}p)); {self.one('', f'{p}b = *{q}b;', f'struct big {p}c = *{q}b; mix({p}c.d[1]);')} mix(both({e()}, {p}p, {q}b)); }}"
+        if k == 2:
+            return f"{{ struct pair {p}[3] = {{make_pair({e()}), make_pair({e()})}}; {p}[2] = {p}[{e()} & 1];{back}{p}[2].c; mix({p}[2].a + {p}[0].b); }}"
+        if k == 3:
+            return f"{{ unsigned __int128 {p} = (unsigned __int128)(u64){e()} * (u64){e()}, {q} = {p} {self.one('+', '-', '*', '^', '|')} (u64){e()}; {q} {self.one('>>=', '<<=')} {e()} & 127;{back}({q} >> 64); mix((u64){q}); }}"
+        if k == 4:
+            return f"{{ double {p} = (u32){e()}; float {q} = (u16){e()}; {p} = {p} * 0.5 + {q}; if ({p} {self.one('<', '>=', '==')} {q} * 3) {{ {q} += 1; }}{back}(u64){p}; mix((u32){q}); }}"
+        if k == 5:
+            return f"{{ struct bits {p} = {{0}}; {p}.a = {e()}; {p}.b = {e()}; {p}.c = {e()}; {p}.d = {e()}; {p}.{self.one('a', 'b', 'd')}++;{back}({p}.a + {p}.b); mix({p}.c + (u64){p}.d); union mixed {q}; {q}.w = {e()}; {q}.h[{e()} & 1] ^= 5; {q}.b[{e()} & 7] = 9; mix({q}.w); }}"
+        if k == 6:
+            return f"{{ mix({e()} + many({', '.join(e() for _ in range(9))})); mix({e()} ^ ({e()} - list(2, (u64){e()}, (u64){e()})));{back}many({', '.join(e() for _ in range(9))}); mix(list(3, (u64){e()}, (u64){e()}, (u64){e()})); }}"
+        n = self.r.randrange(1, 9)
+        return f"{{ u64 {p}[({e()} & 7) + {n}]; for (u32 i = 0; i < sizeof {p} / 8; i++) {p}[i] = i * 3; __builtin_memset({p}, 1, 8); __builtin_memcpy(&{p}[{n - 1}], &g1, 4);{back}{p}[{self.r.randrange(n)}]; mix(__builtin_popcountll({e()}) + __builtin_ctz((u32){e()} | 256) + __builtin_bswap32({e()}) + __builtin_clzll((u64){e()} | 1)); }}"
 
     def wrap_asm(self, s):
         return "{ " + self.asm(s) + " }"

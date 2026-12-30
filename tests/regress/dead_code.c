@@ -87,6 +87,13 @@ static always_inline int asm_jump(int v) { __asm__ goto("testl %0, %0; jnz %l1" 
 static always_inline int asm_jumps(int v) { return asm_jump(v) * 10 + asm_jump(!v); }
 static int copies(int v) { return asm_jumps(v) * 100 + asm_jumps(!v); }
 
+// a constant that is only known from the flags of the op before
+static inline unsigned long masked(unsigned long x) { return x & ENABLED; }
+static inline _Bool has_feature(unsigned long x) { return !!(masked(x) & 2); }
+static int without_feature(int x) { if (has_feature(x)) return gone(x); return x; }
+static inline _Bool masked_is_set(unsigned long x) { return x & ENABLED; }
+static int without_flag(int x) { if (masked_is_set(x)) return gone(x); return x; }
+
 int main(void) {
     if (calls_many(opaque(3)) != 3 + 20 + 21 + 3 + 50 + 20) return 8;
     if (copies(opaque(0)) != 1221 || copies(opaque(1)) != 2112) return 7;
@@ -97,6 +104,7 @@ int main(void) {
     if (after_noreturn(5) != 5 || after_unreachable(6) != 6) return 5;
     calls_nothing();
     discarded();
+    if (without_feature(opaque(6)) != 6 || without_flag(opaque(7)) != 7) return 9;
     if (scoped(0) != 10 || scoped(1) != 22) return 6;
     return 0;
 }

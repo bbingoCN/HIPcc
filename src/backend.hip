@@ -5826,6 +5826,8 @@ static uint32_t run_backend_once(
     // Kernel D1: Zero-Divergence 1-Warp-Per-Function Parser -> Compact GPU IR Arena
     // ========================================================
     uint32_t job_alloc = total_funcs ? total_funcs : 1;
+    const char* limit = getenv("HIP_CC_OPT_LIMIT"); // see ir_left_out()
+    const uint32_t opt_limit = limit ? (uint32_t)strtoul(limit, nullptr, 10) : UINT32_MAX;
     uint64_t exact_ir_need = 0;
     uint64_t exact_rel_need = 0;
     if (total_funcs > 0) {
@@ -6187,7 +6189,7 @@ static uint32_t run_backend_once(
             if (tr) HIP_CHECK(hipMemset(d_flow_trace, 0, sizeof(FlowTrace)));
             HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
             k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
-                                          enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, d_flow_trace);
+                                          enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, opt_limit, d_flow_trace);
             if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
             if (tr) {
                 FlowTrace t{};
@@ -6195,8 +6197,6 @@ static uint32_t run_backend_once(
                 fprintf(stderr, "  [TRACE-FLOW] slowest: %u Kclk (follow %u, unused %u, waited %u), %u ops, %u steps, %u labels, %u slots; all: %u Mclk, %u calls\n",
                         t.kclk, t.run_kclk, t.unused_kclk, t.wait_kclk, t.ops, t.steps, t.labels, t.slots, t.total_mclk, num_edges);
             }
-            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
-            k_ir_finish<<<blocks, 64>>>(d_jobs, total_funcs, d_ir_arena, d_meta, d_next, d_flow);
             if (enable_icf) k_ir_sync_copies<<<icf_blocks, 256>>>(d_jobs, d_meta, d_canon, total_funcs);
         }
         if (tr) HIP_CHECK(hipEventRecord(pe_flow));
@@ -6290,11 +6290,14 @@ static uint32_t run_backend_once(
     if (tr) HIP_CHECK(hipMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
     HIP_CHECK(hipEventRecord(P.ev0));
     if (total_funcs > 0) {
-        // To find the function that this breaks: with HIP_CC_OPT_LIMIT=n, only names whose hash modulo a million is below n
-        // take part. That is the same for all files, so a whole kernel can be narrowed down by halving n.
-        const char* limit = getenv("HIP_CC_OPT_LIMIT");
         k_opt_regalloc<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, limit ? (uint32_t)strtoul(limit, nullptr, 10) : UINT32_MAX, d_otr);
+            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, opt_limit, d_otr);
+        if (compile_flags & CF_OPTIMIZE) {
+            HIP_CHECK(hipMemsetAsync(d_bumps + 6, 0, sizeof(uint32_t)));
+            const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u)); // as for k_ir_optimize
+            k_ir_finish<<<blocks, 64>>>(d_jobs, d_envs, total_funcs, opt_limit, d_ir_arena, d_meta, d_bumps + 6, P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES));
+            if (enable_icf) k_ir_sync_copies<<<(total_funcs + 255u) / 256u, 256>>>(d_jobs, d_meta, d_icf_canon, total_funcs);
+        }
     }
     HIP_CHECK(hipEventRecord(P.ev1));
     HIP_CHECK(hipEventSynchronize(P.ev1));

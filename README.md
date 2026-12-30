@@ -46,7 +46,7 @@ make -j4
 
 With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
 
-Code for a kernel (`-mcmodel=kernel`) is optimized: small functions are copied into their callers, and code and data that nothing uses are removed. `HIP_CC_OPTIMIZE=1` does the same for other programs, and `HIP_CC_OPTIMIZE=0` turns it off. Compiling takes longer with it.
+Code for a kernel (`-mcmodel=kernel`) is optimized: small functions are copied into their callers, needless copies between registers and memory are left out, and code and data that nothing uses are removed. `HIP_CC_OPTIMIZE=1` does the same for other programs, and `HIP_CC_OPTIMIZE=0` turns it off. Compiling takes longer with it.
 
 ## What it compiles
 
@@ -56,7 +56,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j300 vmlinux` with 2,935 C files takes 1 min 27 s, and 1 min 43 s with `-j100`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j300 vmlinux` with 2,935 C files takes 1 min 24 s, and 1 min 38 s with `-j100`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
 
 HIPcc is experimental.
 
@@ -65,6 +65,8 @@ HIPcc is experimental.
 ```bash
 make test
 ./scripts/fetch_benchmarks.sh && make test-real   # compares five real projects with GCC
+./scripts/regress.sh                             # small programs that were once compiled wrongly
+./scripts/fuzz_optimize.py 1 500                 # random programs, with and without the optimizer (needs clang)
 ./scripts/bench_projects.sh                      # the first five in the table above
 ./scripts/bench_program.py                       # any program, from its own compile commands
 ```
