@@ -24,6 +24,7 @@ struct StaticEval {
     TuEnv&                   env;
     const LocalTypedefTable* ltabs;
     bool                     failed;
+    bool                     in_function = false; // variables count too, as long as their value is known (LocalVar::known_kind)
 
     __device__ StaticVal fail() { failed = true; return integer(0, TID_I32); }
     __device__ StaticVal integer(int64_t v, uint32_t tid) const { return {tid, false, false, 0, 0, v, 0.0}; }
@@ -207,6 +208,13 @@ struct StaticEval {
                 if (li >= 0) {
                     const LocalVar& lv = ltabs->locals[li];
                     if (lv.kind == 3) { cur.pos++; return integer(lv.enum_val, type_of_ct(ConstEval::ce_enum_ct(lv.enum_val, lv.type_id))); }
+                    if (in_function && lv.kind == 0 && (lv.known_kind == 1 || lv.known_kind == 2)) {
+                        const uint8_t to = type(lv.type_id).kind;
+                        if (lv.known_kind == 1 ? !(ty_is_int(type(lv.type_id)) || to == TY_PTR) : to != TY_PTR) return fail();
+                        cur.pos++;
+                        if (lv.known_kind == 1) return integer(lv.enum_val, lv.type_id);
+                        return {lv.type_id, false, true, REL_SYM, (uint32_t)lv.known_sym_id, lv.enum_val, 0.0};
+                    }
                     if (lv.kind != 1) return fail();
                     sid = lv.rbp_off;
                 }

@@ -574,6 +574,7 @@ static bool write_text_file(const std::string& path, const std::string& text) {
 struct OutputGuard {
     static inline const std::vector<std::string>* paths = nullptr;
     static inline std::atomic<bool> stop{false};
+    static inline std::vector<char> finished; // merged commands that have been answered: their objects stay
     bool done = false;
 
     static void remove() { // also called from signal handlers
@@ -584,7 +585,9 @@ struct OutputGuard {
         for (int round = 0; round < 2; round++) {
             const struct timespec wait = {0, 3000000};
             nanosleep(&wait, nullptr);
-            for (const std::string& f : *p) {
+            for (size_t i = 0; i < p->size(); i++) {
+                if (i < finished.size() && finished[i]) continue;
+                const std::string& f = (*p)[i];
                 struct stat st{};
                 if (::stat(f.c_str(), &st) == 0 && S_ISREG(st.st_mode)) ::unlink(f.c_str());
             }
@@ -593,6 +596,7 @@ struct OutputGuard {
     }
     OutputGuard(const std::vector<std::string>& outputs, bool one_shot) {
         stop = false;
+        finished.assign(outputs.size(), 0);
         paths = &outputs;
         static std::once_flag once;
         if (one_shot) std::call_once(once, [] {
@@ -1217,8 +1221,11 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
         sink.dir_fd = (opt.inputs.size() == 1 && !opt.out_file.empty()) || units ? -1 : out_dir_fd;
-        auto report_units = [&opt, ids = [&] { std::vector<uint32_t> v; if (units) for (uint32_t m : members) v.push_back(wave_order[m]); return v; }()](bool ok) {
-            for (uint32_t id : ids) opt.unit_done(id, ok);
+        auto report_units = [&opt, ids = [&] { std::vector<std::pair<uint32_t, uint32_t>> v; if (units) for (uint32_t m : members) v.push_back({m, wave_order[m]}); return v; }()](bool ok) {
+            for (const auto& [output, id] : ids) {
+                if (ok) OutputGuard::finished[output] = 1;
+                opt.unit_done(id, ok);
+            }
         };
         sink.archive_path = opt.emit_archive;
         sink.paths.resize(w_count);

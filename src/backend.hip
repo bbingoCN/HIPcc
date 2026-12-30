@@ -1193,6 +1193,70 @@ __device__ __forceinline__ bool fast_may_be_const_range(
     return fast_atom_may_be_const(f_kind, f_off, f_len, f_val, f_src, wave_src, env, s, e, false);
 }
 
+// Finds the functions whose parameters have to be constants, because an asm takes them with a constraint such as "i".
+// They have to be inlined where the value is known. first: those with the asm. Then, once for each level of calls,
+// those that pass a parameter on to one: static_key_false(key) { return arch_static_branch(key, false); }
+__global__ void k_classify_const_params(
+    TokenStreamSoA ts, TokenStreamSoA pch_ts, FuncJob* __restrict__ d_flat_raw, const uint32_t* __restrict__ d_bfs_queue,
+    const uint32_t* __restrict__ d_job_alive, uint32_t bfs_alive, TuEnv* __restrict__ d_envs, bool first, uint32_t* __restrict__ d_found)
+{
+    const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= bfs_alive) return;
+    const uint32_t jid = d_bfs_queue[idx];
+    FuncJob& fj = d_flat_raw[jid];
+    if (!(d_job_alive[jid] & 4u) || !(fj.func_flags & 128u) || !(fj.func_flags & 1u) || fj.tok_len > 512u) return;
+    TuEnv& env = d_envs[fj.tu_id];
+    if (fj.sym_id >= env.max_syms || fj.type_id >= env.max_types) return;
+    SymRec& self = env.syms[fj.sym_id];
+    if ((self.marks & SM_CONST_PARAM) || (first ? self.is_inline_asm != 1 : self.is_inline_asm != 0 && self.is_inline_asm != 1 && self.is_inline_asm != 4)) return;
+    const bool in_pch = (fj.func_flags & 256u) && pch_ts.d_src;
+    const TokenStreamSoA& t = in_pch ? pch_ts : ts;
+    const uint32_t s = fj.body_start, e = fj.body_end;
+    const uint32_t ms = env.types[fj.type_id].members_start, np = env.types[fj.type_id].members_count;
+    // Is there a parameter in the parentheses that open at p? p moves to the closing one.
+    auto takes_param = [&](uint32_t& p) {
+        bool found = false;
+        int depth = 0;
+        for (; p <= e; p++) {
+            const uint8_t k = __ldg(t.d_kind + p);
+            if (k == TK_LPAREN) depth++;
+            else if (k == TK_RPAREN) { if (--depth == 0) break; }
+            else if (k == TK_IDENT && !found) {
+                const uint64_t h = __ldg(t.d_val + p);
+                for (uint32_t i = 0; i < np && ms + i < env.max_params; i++) found = found || (env.params[ms + i].name_len && env.params[ms + i].name_hash == h);
+            }
+        }
+        return found;
+    };
+    bool needs = false;
+    for (uint32_t p = s; p < e && !needs; p++) {
+        const uint8_t k = __ldg(t.d_kind + p);
+        if (first) { // a constraint for constants only, in front of its operand
+            if (k != TK_STR || __ldg(t.d_kind + p + 1u) != TK_LPAREN) continue;
+            const char* c = t.d_src + __ldg(t.d_off + p);
+            bool constant = false, other = false;
+            for (uint32_t i = 0; i < __ldg(t.d_len + p); i++) {
+                const char x = c[i];
+                if (x == 'i' || x == 'n' || x == 's' || x == 'e' || x == 'Z' || (x >= 'I' && x <= 'P')) constant = true;
+                else if ((x >= 'a' && x <= 'z') || (x >= 'A' && x <= 'Z') || (x >= '0' && x <= '9')) other = true;
+            }
+            if (constant && !other) { p++; needs = takes_param(p); }
+        } else if (k == TK_IDENT && __ldg(t.d_kind + p + 1u) == TK_LPAREN) {
+            const int32_t callee = tu_find_sym_ro(env, t.d_src, env.sym_hash, __ldg(t.d_val + p), t.d_src + __ldg(t.d_off + p), __ldg(t.d_len + p));
+            if (callee < 0 || (uint32_t)callee == fj.sym_id || env.syms[callee].kind != SYM_FUNC || !(*(volatile uint8_t*)&env.syms[callee].marks & SM_CONST_PARAM)) continue;
+            uint32_t q = p + 1u; // calls in the arguments are looked at too
+            needs = takes_param(q);
+        }
+    }
+    if (!needs) return;
+    self.is_inline_asm = 1;
+    self.body_start = s | (in_pch ? 0x80000000u : 0u);
+    self.body_end   = e;
+    self.marks |= SM_CONST_PARAM;
+    fj.func_flags |= 2u; // no copy of its own
+    atomicAdd(d_found, 1u);
+}
+
 // Stage A1 (ZERO STACK): detects `is_inline_asm == 1` (TK_ASM) and trivial `is_inline_asm == 2`
 // ONLY on functions that are ACTUALLY directly called somewhere in their TU (`d_job_alive[jid] & 4u`)!
 __global__ void k_classify_trivial(
@@ -5664,6 +5728,14 @@ static uint32_t run_backend_once(
                 k_classify_inline4<<<bg, 128>>>(
                     ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
             }
+            uint32_t levels = 0u, passed_on = 0u;
+            for (uint32_t found = 1u; found && levels < 7u; levels++) { // gen_call() inlines up to 8 levels
+                HIP_CHECK(hipMemsetAsync(d_bumps + 7, 0, sizeof(uint32_t)));
+                k_classify_const_params<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, levels == 0u, d_bumps + 7);
+                HIP_CHECK(hipMemcpy(&found, d_bumps + 7, sizeof(uint32_t), hipMemcpyDeviceToHost));
+                if (levels) passed_on += found;
+            }
+            if (tr) fprintf(stderr, "[TRACE] %u functions pass a parameter on to an asm that needs a constant, %u levels\n", passed_on, levels);
         } else if (tr) {
             HIP_CHECK(hipEventRecord(se_c1));
             HIP_CHECK(hipEventRecord(se_c2));

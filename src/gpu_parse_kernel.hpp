@@ -317,6 +317,9 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
                 }
             }
             if (claimed_cid != UINT32_MAX) {
+                // Pairs with the one in run_skel(). This core may have read next to the types and variables that the
+                // skeleton has just added, and would go on seeing in its cache what was there before.
+                __threadfence();
                 run_par_chunk(claimed_cid);
                 continue;
             }

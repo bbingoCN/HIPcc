@@ -2314,6 +2314,7 @@ private:
         Section& s = sections[section];
         Result r = resolve(f.val);
         if (!r.ok) return fail_at(text, "this expression can't be computed or left to the linker", ln);
+        if (r.sym >= 0 && symbols[r.sym].reg) return fail_at(text, "a register has no value that is known here", ln);
         if (f.raw) {
             if (r.sub || r.sym < 0) return fail_at(text, "`.reloc' needs a symbol", ln);
             symbols[r.sym].needed = true;

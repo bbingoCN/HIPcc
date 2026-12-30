@@ -326,6 +326,8 @@ struct ParFuncDesc {
     uint32_t snap_scope_depth;
     uint32_t snap_num_const_locals;
     int32_t  snap_branch_depth;
+    uint64_t snap_addr_taken[4];
+    uint32_t snap_taken_s, snap_taken_e;
 
     LocalVar          snap_locals[FC_MAX_LOCALS];
     int16_t           snap_local_hash[256];
@@ -389,6 +391,7 @@ struct FuncCompilerT {
     uint32_t     num_local_labels;    // `__label__` names of the open blocks
     uint32_t     num_const_locals;    // tracked known_kind==1 locals in sc->const_local_list
     uint64_t     addr_taken[4];       // see note_addresses_taken()
+    uint32_t     taken_s, taken_e;    // the tokens that it looked at
     uint64_t     const_local_bloom;   // 64-bit bloom filter of known_kind==1 local name_hashes!
     uint32_t     tu_id;
     uint32_t     const_local_gen;     // bumped when a new known_kind==1 local is added
@@ -431,31 +434,59 @@ struct FuncCompilerT {
     }
 
     // Remembers the names that [s, e) takes the address of. The value of such a variable is never
-    // taken as known, since a write through the pointer can't be seen. Names that only share a bit
-    // with one are left out too, which costs nothing but a missed shortcut.
+    // taken as known, since a write through the pointer can't be seen.
     __device__ __noinline__ void note_addresses_taken(uint32_t s, uint32_t e) {
+        taken_s = s;
+        taken_e = e;
         for (uint32_t p = s; p + 1u < e; p++) {
-            const uint8_t pk = __ldg(cur.kinds + p);
-            if (pk != TK_AMP) continue;
-            const uint8_t prev = (p > s) ? __ldg(cur.kinds + p - 1u) : (uint8_t)TK_EOF;
-            if (prev == TK_IDENT || prev == TK_INT || prev == TK_CHAR || prev == TK_RBRACK) continue; // a & b
-            uint32_t q = p + 1u;
-            while (q < e && __ldg(cur.kinds + q) == TK_LPAREN) q++;
-            if (q < e && __ldg(cur.kinds + q) == TK_IDENT) {
-                const uint64_t h = __ldg(cur.vals + q);
-                addr_taken[(h >> 6) & 3u] |= 1ULL << (h & 63u);
-            }
+            const uint32_t q = address_operand(p, s, e);
+            if (!q) continue;
+            const uint64_t h = __ldg(cur.vals + q);
+            addr_taken[(h >> 6) & 3u] |= 1ULL << (h & 63u);
         }
+    }
+    // The token of the name that the & at p takes the address of, or 0.
+    __device__ __forceinline__ uint32_t address_operand(uint32_t p, uint32_t s, uint32_t e) const {
+        if (__ldg(cur.kinds + p) != TK_AMP) return 0u;
+        const uint8_t prev = (p > s) ? __ldg(cur.kinds + p - 1u) : (uint8_t)TK_EOF;
+        if (prev == TK_IDENT || prev == TK_INT || prev == TK_CHAR || prev == TK_RBRACK) return 0u; // a & b
+        uint32_t q = p + 1u;
+        while (q < e && __ldg(cur.kinds + q) == TK_LPAREN) q++;
+        if (q >= e || __ldg(cur.kinds + q) != TK_IDENT) return 0u;
+        // &p->member and &p[1] are places that p points to. (An array has no known value anyway.)
+        uint32_t after = q + 1u;
+        for (uint32_t open = q - p - 1u; open > 0u && after < e && __ldg(cur.kinds + after) == TK_RPAREN; open--) after++;
+        if (after < e && (__ldg(cur.kinds + after) == TK_ARROW || __ldg(cur.kinds + after) == TK_LBRACK)) return 0u;
+        return q;
     }
     // Whether an assignment that runs exactly once, here, makes the value of locals[li] known.
     __device__ __forceinline__ bool can_be_known(uint32_t li) const {
         const LocalVar& lv = sc->locals[li];
         return branch_depth == 0 && lv.known_kind <= 1 && !address_is_taken(lv.name_hash);
     }
+    __device__ __noinline__ bool find_address_taken(uint64_t name_hash) const {
+        for (uint32_t p = taken_s; p + 1u < taken_e; p++)
+            if (const uint32_t q = address_operand(p, taken_s, taken_e); q && __ldg(cur.vals + q) == name_hash) return true;
+        return false;
+    }
     __device__ __forceinline__ bool address_is_taken(uint64_t name_hash) const {
-        return ((addr_taken[(name_hash >> 6) & 3u] >> (name_hash & 63u)) & 1ULL) != 0ULL;
+        const bool hit = ((addr_taken[(name_hash >> 6) & 3u] >> (name_hash & 63u)) & 1ULL) != 0ULL;
+        // Names share the bits. In a kernel an asm can need the value of this one, so a hit is looked up. Elsewhere it
+        // costs nothing but a missed shortcut, and the lookup would make every function slower to compile.
+        if constexpr (KERNEL_MODEL) return hit && find_address_taken(name_hash);
+        return hit;
     }
 
+    // Is `name =` behind this token no assignment to a variable that exists already? It is either a declaration, of a
+    // new variable that can have the same name (as in every WARN_ON of Linux), or `*name =`, which changes what it points to.
+    __device__ static __forceinline__ bool declares_after(uint8_t k) {
+        switch (k) {
+            case TK_IDENT: case TK_STAR: case TK_AUTO_TYPE: case TK_CONST: case TK_VOLATILE: case TK_REGISTER: case TK_RESTRICT:
+            case TK_INT_KW: case TK_CHAR_KW: case TK_SHORT: case TK_LONG: case TK_SIGNED: case TK_UNSIGNED: case TK_BOOL: case TK_FLOAT_KW: case TK_DOUBLE:
+                return true;
+            default: return false;
+        }
+    }
     __device__ __noinline__ void invalidate_mutated_locals(uint32_t s, uint32_t e) {
         if (!has_any_const_local || num_locals == 0 || s >= e) return;
         uint64_t pt0 = prof ? clock64() : 0ULL;
@@ -524,8 +555,9 @@ struct FuncCompilerT {
             if (__ldg(cur.kinds + p) == TK_IDENT) {
                 uint8_t pk = (p > s) ? __ldg(cur.kinds + p - 1) : 0;
                 uint8_t nk = (p + 1 < lim) ? __ldg(cur.kinds + p + 1) : 0;
+                if (pk == TK_ARROW || pk == TK_DOT) continue;
                 bool mut = (pk == TK_AMP || pk == TK_INC || pk == TK_DEC) ||
-                           (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN));
+                           (nk == TK_INC || nk == TK_DEC || (nk >= TK_ASSIGN && nk <= TK_OR_ASSIGN && !declares_after(pk)));
                 if (mut) {
                     uint64_t vh = __ldg(cur.vals + p);
                     if (((cl_bloom >> (vh & 63u)) & 1ULL) == 0ULL) continue;
@@ -2344,6 +2376,29 @@ struct FuncCompilerT {
     }
 
     // Helper: detect if [es, ee) is a direct global symbol reference (+ optional struct fields / array index / const offset!)
+    // The same for every other form of an address constant, such as `&(&x)->member`.
+    __device__ __noinline__ bool try_static_address(uint32_t s, uint32_t e, uint32_t& out_sid, int64_t& out_add) {
+        if (e - s > 128u) return false;
+        bool address = false;
+        for (uint32_t k = s; k < e; k++) {
+            const uint8_t t = __ldg(cur.kinds + k);
+            if (t == TK_LBRACE || t == TK_STR || t == TK_ASSIGN || t == TK_INC || t == TK_DEC) return false;
+            address |= t == TK_AMP || t == TK_ARROW;
+        }
+        if (!address) return false;
+        TokCursor c{cur.ts, s, e, cur.dscr};
+        const LocalTypedefTable lt = get_ltabs();
+        StaticEval ev{c, *env, &lt, false, true};
+        const StaticVal v = ev.value(ev.ternary(0));
+        if (ev.failed || c.pos != e || !v.has_sym || v.tkind != REL_SYM) return false;
+        out_sid = v.target;
+        out_add = v.i;
+        return true;
+    }
+    __device__ __forceinline__ bool find_symbol_address(uint32_t s, uint32_t e, uint32_t& out_sid, int64_t& out_add) {
+        return try_extract_global_sym_expr(s, e, false, out_sid, out_add) || try_static_address(s, e, out_sid, out_add);
+    }
+
     __device__ __noinline__ bool try_extract_global_sym_expr(
         uint32_t es, uint32_t ee, bool allow_deref, uint32_t& out_sid, int64_t& out_add)
     {
@@ -2565,7 +2620,7 @@ struct FuncCompilerT {
                             emit_store(pr.type_id, RBP, pslot[i]);
                             pknown[i] = 1;
                             pcval[i] = cv;
-                        } else if (!ty_is_agg(pt) && try_extract_global_sym_expr(arg_s[i], arg_e[i], false, gsid, gadd)) {
+                        } else if (!ty_is_agg(pt) && find_symbol_address(arg_s[i], arg_e[i], gsid, gadd)) {
                             emit_sym_addr(RAX, gsid);
                             if (gadd != 0) a.add_ri64(RAX, (int32_t)gadd);
                             emit_store(pr.type_id, RBP, pslot[i]);
@@ -2593,6 +2648,7 @@ struct FuncCompilerT {
                 }
                 uint64_t caller_taken[4];
                 for (int w = 0; w < 4; w++) { caller_taken[w] = addr_taken[w]; addr_taken[w] = 0ULL; }
+                const uint32_t caller_taken_s = taken_s, caller_taken_e = taken_e;
                 note_addresses_taken(cur.pos, cur.end); // before the parameters are added
                 // The callee does not see the names of the caller.
                 const LocalNames caller_names = names;
@@ -2666,6 +2722,7 @@ struct FuncCompilerT {
                 pop_scope(false, !inl_is_agg);
                 cur = saved_caller;
                 for (int w = 0; w < 4; w++) addr_taken[w] = caller_taken[w];
+                taken_s = caller_taken_s; taken_e = caller_taken_e;
                 if (prof && inline_depth == 0) prof->clk_inline += (clock64() - pt_inl0);
                 out_val = {hft.base, false, 0, 0};
                 return true;
@@ -6486,7 +6543,7 @@ struct FuncCompilerT {
                             if (oc.match(TK_COMMA)) os_type = parse_const_expr(oc, *env, 0);
                             l_kk = 1;
                             l_kval = (os_type & 2) ? 0LL : -1LL;
-                        } else if (try_extract_global_sym_expr(is, ie, false, gsid, gadd)) {
+                        } else if (find_symbol_address(is, ie, gsid, gadd)) {
                             l_kk = 2; l_ksym = (int32_t)gsid; l_kval = gadd;
                         }
                         }
@@ -7016,6 +7073,7 @@ struct FuncCompilerT {
                 used_regs |= (1u << ops[i].reg);
             }
         }
+        int not_constant = -1; // the first operand that has to be a constant and isn't one
         // Pass 3b: classify immediates & direct memory symbols
         for (int i = 0; i < n_ops; i++) {
             AsmOp& op = ops[i];
@@ -7027,7 +7085,7 @@ struct FuncCompilerT {
                     if (!op.allow_reg && !op.allow_mem) { set_err(ERR_ASM_OPERAND); continue; }
                 }
                 uint32_t gsid = 0; int64_t gadd = 0;
-                if (try_extract_global_sym_expr(op.expr_s, op.expr_e, false, gsid, gadd)) {
+                if (find_symbol_address(op.expr_s, op.expr_e, gsid, gadd)) {
                     op.kind = 4; op.sym_id = gsid; op.imm_val = gadd; continue;
                 }
                 // String-literal immediate `"i"(__FILE__)` (e.g. Linux CONFIG_DEBUG_BUGVERBOSE `__bug_table`)!
@@ -7052,6 +7110,7 @@ struct FuncCompilerT {
                     if (ec.pos == op.expr_e && !ev.failed) {
                         op.kind = 3; op.imm_val = cv; continue;
                     }
+                    if (not_constant < 0) not_constant = i;
                 }
             }
             if (op.allow_mem && !op.allow_reg) {
@@ -7290,6 +7349,18 @@ struct FuncCompilerT {
         for (;;) {
         uint32_t ti = 0;
         bool in_dialect = false;
+        // Only an error if this code is not removed later: functions that are always inlined are compiled on their own
+        // too, where their parameters are not known.
+        if (not_constant >= 0) {
+            const AsmOp& op = ops[not_constant];
+            put_cstr(".error \"`");
+            const uint32_t from = cur.offs[op.expr_s], to = cur.offs[op.expr_e - 1u] + cur.lens[op.expr_e - 1u];
+            for (uint32_t k = from; k < to && k < from + 60u; k++) {
+                const char ch = cur.src[k];
+                putc_i(ch == '"' || ch == '\\' || ch == '\n' || is_space_ch((unsigned char)ch) ? ' ' : ch);
+            }
+            put_cstr("' is an operand of this asm that has to be a constant, and it is not known here\"\n");
+        }
         while (ti < tpl_len) {
             char c = tpl[ti++];
             if (c == '{') {
@@ -8806,6 +8877,9 @@ struct FuncCompilerT {
         pd.snap_num_const_locals = num_const_locals;
         pd.has_const_local       = has_any_const_local ? 1u : 0u;
         pd.snap_branch_depth     = branch_depth;
+        for (int w = 0; w < 4; w++) pd.snap_addr_taken[w] = addr_taken[w];
+        pd.snap_taken_s          = taken_s;
+        pd.snap_taken_e          = taken_e;
         for (uint32_t i = 0; i < num_locals; i++) pd.snap_locals[i] = sc->locals[i];
         for (uint32_t b = 0; b < 256u; b++) pd.snap_local_hash[b] = local_hash_ptr[b];
         for (uint32_t i = 0; i < num_ltypedefs; i++) pd.snap_ltypedefs[i] = sc->ltypedefs[i];
@@ -8840,6 +8914,8 @@ struct FuncCompilerT {
         fn_local_base         = 0;
         num_call_args         = 0;
         fn_tok_s = pd.body_s; fn_tok_e = pd.body_e; // `goto *` has to know the labels of all chunks
+        for (int w = 0; w < 4; w++) addr_taken[w] = pd.snap_addr_taken[w];
+        taken_s = pd.snap_taken_s; taken_e = pd.snap_taken_e;
         cgoto = {};
         branch_depth          = pd.snap_branch_depth;
         stmt_terminated       = false;

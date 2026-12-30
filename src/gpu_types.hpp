@@ -182,8 +182,9 @@ struct CustomDataItem {
 static constexpr uint8_t SYM_NEVER_CALLED = 2;
 // SymRec::marks. SM_IDLE: the function only returns, so calls to it can go. SM_USED: __attribute__((used)).
 // SM_PLAIN_POINTER: a variable declared as `*name`, so the pointer itself is not volatile.
+// SM_CONST_PARAM: an asm needs the value of a parameter as a constant, here or in a function that it is passed on to.
 // SM_HAS_JOB: body_start is the index of the FuncJob, once all functions are IR.
-enum : uint8_t { SM_INIT_ARRAY = 1, SM_FINI_ARRAY = 2, SM_NORETURN = 4, SM_IDLE = 8, SM_USED = 16, SM_HAS_JOB = 32, SM_PLAIN_POINTER = 64 };
+enum : uint8_t { SM_INIT_ARRAY = 1, SM_FINI_ARRAY = 2, SM_NORETURN = 4, SM_IDLE = 8, SM_USED = 16, SM_HAS_JOB = 32, SM_PLAIN_POINTER = 64, SM_CONST_PARAM = 128 };
 
 struct SymRec {
     uint64_t name_hash;

@@ -115,7 +115,7 @@ if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exi
 
 # With a daemon, commands for one file each that arrive together run as one batch. Each still has its own macros, include
 # directories, __FILE__, dependency file, messages and exit code. There are enough files for a shared header.
-d=$PWD/build/smoke/merged; mkdir -p $d/own1 $d/own2 $d/out
+d=$PWD/build/smoke/merged; rm -rf $d; mkdir -p $d/own1 $d/own2 $d/out
 { echo '#ifndef BIG_H'; echo '#define BIG_H'; for i in $(seq 3000); do echo "extern int declared_$i(int first, long rest); /* long enough to be worth sharing */"; done; echo '#endif'; } > $d/big.h
 for i in 1 2; do echo "#define OWN $i" > $d/own$i/own.h; done
 main='int main(void){return '; protos=
@@ -127,16 +127,20 @@ echo "$protos ${main}0==160?0:1;}" > $d/main.c
 printf '#include "big.h"\nint broken(void) { return undeclared; }\n' > $d/broken.c
 printf '#include "big.h"\n#warning look here\nint warned(void) { return 0; }\n' > $d/warned.c
 client="$(dirname "${HIP_CC:-./build/hip-cc}")/hip-cc-client"; client=$(realpath "$client"); bad=
-export HIP_CC_DAEMON_SOCK=$d/sock; "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
+printf '#include "big.h"\nvoid bad_asm(void) { __asm__("no_such_instruction"); }\n' > $d/bad_asm.c
+# Small batches, so that some files are done when another one turns out to be broken
+export HIP_CC_DAEMON_SOCK=$d/sock; HIP_CC_UNITS=8 "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
 for i in $(seq 100); do [ -S $d/sock ] && break; sleep 0.05; done
 (cd $d && for i in $(seq 40); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/f$i.d -c f$i.c -o out/f$i.o > out/f$i.log 2>&1 & done
- for i in broken warned; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
+ for i in broken warned bad_asm; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
 (cd $d && timeout 20 "$client" main.c out/f*.o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/f*.log $d/link.log | head -3)"; }
 for i in $(seq 40); do
     want="$d/own$((i % 2 + 1))/own.h big.h f$i.c out/f$i.o:"; got=$(tr -d '\\\n' < $d/out/f$i.d | xargs -n1 | LC_ALL=C sort | xargs)
     [ "$got" = "$want" ] || { bad=1; echo "FAIL merged: dependencies: $got, want $want"; break; }
 done
 [ "$(cat $d/out/broken.rc)" = 1 ] && grep -q 'broken.c:2.*not declared' $d/out/broken.log || { bad=1; echo "FAIL merged: the broken file: $(cat $d/out/broken.log)"; }
+[ "$(cat $d/out/bad_asm.rc)" = 1 ] && grep -q 'no_such_instruction' $d/out/bad_asm.log && [ ! -e $d/out/bad_asm.o ] || { bad=1; echo "FAIL merged: the bad asm: $(cat $d/out/bad_asm.log)"; }
+[ "$(ls $d/out/f*.o | wc -l)" = 40 ] || { bad=1; echo "FAIL merged: $(ls $d/out/f*.o | wc -l) of 40 objects are there"; }
 [ "$(cat $d/out/warned.rc)" = 0 ] && grep -q 'warned.c:2.*look here' $d/out/warned.log || { bad=1; echo "FAIL merged: the warning: $(cat $d/out/warned.log)"; }
 [ -z "$(cat $d/out/f*.log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/f*.log | head -3)"; }
 "$client" --daemon-stop > /dev/null 2>&1; unset HIP_CC_DAEMON_SOCK
@@ -149,6 +153,12 @@ most=0; for i in $(seq 30); do n=$(pgrep -fc -- "--daemon-sock $sock"); [ "$n" -
 bad=; for p in "${pids[@]}"; do wait "$p" || bad=1; done
 HIP_CC_DAEMON_SOCK=$sock "$one" --daemon-stop > /dev/null 2>&1; pkill -f -- "--daemon-sock $sock"
 if [ -z "$bad" ] && [ "$most" -eq 1 ]; then echo "PASS one_daemon"; else echo "FAIL one_daemon: $most daemons${bad:+, and a command failed}"; fail=1; fi
+
+# Programs that rely on what is only done for kernels, such as values that stay known in blocks and loops.
+bad=; for f in tests/kernel/*.c; do n=$(basename "$f" .c)
+    "${HIP_CC:-./build/hip-cc}" -mcmodel=kernel -c "$f" -o build/smoke/k_$n.o > build/smoke/k_$n.log 2>&1 && $ld -no-pie build/smoke/k_$n.o -o build/smoke/k_$n 2>> build/smoke/k_$n.log && timeout 5 build/smoke/k_$n
+    rc=$?; [ $rc -eq 0 ] || { bad=1; echo "FAIL kernel_code: $n: exit $rc $(head -2 build/smoke/k_$n.log)"; }; done
+[ -z "$bad" ] && echo "PASS kernel_code" || fail=1
 
 # Options that change what the program does are done or refused, never ignored. A missing protection is a
 # warning, or an error with -Werror, which is how build systems find out what a compiler supports.
