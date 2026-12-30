@@ -1,5 +1,5 @@
-#ifndef _GPUCC_EMMINTRIN_H
-#define _GPUCC_EMMINTRIN_H
+#ifndef _HIP_CC_EMMINTRIN_H
+#define _HIP_CC_EMMINTRIN_H
 
 /* SSE2 in plain C; see xmmintrin.h. */
 

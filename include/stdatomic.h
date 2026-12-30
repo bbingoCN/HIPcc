@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDATOMIC_H
-#define _GPUCC_STDATOMIC_H
+#ifndef _HIP_CC_STDATOMIC_H
+#define _HIP_CC_STDATOMIC_H
 
 #include <stddef.h>
 #include <stdint.h>

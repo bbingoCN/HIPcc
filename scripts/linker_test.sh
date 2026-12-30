@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 # Links small programs with the GPU linker and with gcc from the same objects, runs
 # both, and compares output and exit code. gcc is only the reference here.
-# Usage: linker_test.sh [gpuld binary] [name pattern]
+# Usage: linker_test.sh [hip-ld binary] [name pattern]
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; T="$ROOT/tests/linker"
-SELF="$(realpath "$0")"; LD_GPU="$(realpath "${1:-$ROOT/build/gpuld}")"; ONLY="${2:-.}"
+SELF="$(realpath "$0")"; LD_GPU="$(realpath "${1:-$ROOT/build/hip-ld}")"; ONLY="${2:-.}"
 W="$ROOT/build/linker/test"; mkdir -p "$W"; cd "$W" || exit 1
 export LD_GPU LD_LIBRARY_PATH="$W" PATH
 

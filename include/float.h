@@ -1,5 +1,5 @@
-#ifndef _GPUCC_FLOAT_H
-#define _GPUCC_FLOAT_H
+#ifndef _HIP_CC_FLOAT_H
+#define _HIP_CC_FLOAT_H
 
 /* glibc's <fenv.h> has the function; no program can change this at compile time. */
 #define FLT_ROUNDS      1

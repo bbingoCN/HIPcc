@@ -1,5 +1,5 @@
-#ifndef _GPUCC_MM_MALLOC_H
-#define _GPUCC_MM_MALLOC_H
+#ifndef _HIP_CC_MM_MALLOC_H
+#define _HIP_CC_MM_MALLOC_H
 
 #include <stdlib.h>
 

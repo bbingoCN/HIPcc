@@ -3,7 +3,7 @@
 # warm HIPcc daemon. Prints the fastest of several runs. Needs benchmarks/ from fetch_benchmarks.sh.
 # usage: bench_projects.sh [runs]
 cd "$(dirname "$0")/.." || exit 1
-n=${1:-5}; C=$PWD/build/gpucc-client; d=$(mktemp -d); trap 'rm -rf "$d"; "$C" --daemon-stop > /dev/null 2>&1' EXIT
+n=${1:-5}; C=$PWD/build/hip-cc-client; d=$(mktemp -d); trap 'rm -rf "$d"; "$C" --daemon-stop > /dev/null 2>&1' EXIT
 eval "$(sed -n '/^setup() {/,/^}/p' scripts/real_world.sh)"; B=$PWD/benchmarks ROOT=$PWD
 best() { local b=; for _ in $(seq "$n"); do local s=$(date +%s%N); "$@" > "$d/log" 2>&1 || { echo "failed: $(tail -1 "$d/log")" >&2; echo 0; return; }; local t=$((($(date +%s%N) - s) / 1000)); [ -z "$b" ] || [ $t -lt $b ] && b=$t; done; echo $((b / 1000)); }
 gcc_all() { (cd "$d" && printf '%s\n' "${files[@]}" | xargs -P"$(nproc)" -n1 cc -O2 -w "${flags[@]}" -c); }

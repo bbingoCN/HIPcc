@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDDEF_H
-#define _GPUCC_STDDEF_H
+#ifndef _HIP_CC_STDDEF_H
+#define _HIP_CC_STDDEF_H
 
 typedef unsigned long size_t;
 typedef long ptrdiff_t;

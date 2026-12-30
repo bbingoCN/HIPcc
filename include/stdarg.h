@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDARG_H
-#define _GPUCC_STDARG_H
+#ifndef _HIP_CC_STDARG_H
+#define _HIP_CC_STDARG_H
 
 #ifndef __GNUC_VA_LIST
 #define __GNUC_VA_LIST

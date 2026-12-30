@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Shrinks a C program that gpucc miscompiles, trying about 100 variants per GPU batch.
+"""Shrinks a C program that hip-cc miscompiles, trying about 100 variants per GPU batch.
 
 usage: reduce.py <file.c> [seconds] [gcc -I/-D options...]   (writes <file>.min.c)
-A variant counts if gcc gives the same output with and without sanitizers, and gpucc's differs.
+A variant counts if gcc gives the same output with and without sanitizers, and hip-cc's differs.
 """
 import os, re, shutil, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 src, limit, flags = sys.argv[1], float(sys.argv[2]) if len(sys.argv) > 2 else 60, sys.argv[3:]
 d = tempfile.mkdtemp(prefix="reduce_", dir=root + "/build")
 ex = ThreadPoolExecutor(int(os.environ.get("JOBS", os.cpu_count())))
@@ -47,9 +47,9 @@ def interesting(variants):
         open(f"{d}/v{i}.c", "w").write(v)
         if os.path.exists(f"{d}/v{i}.o"):
             os.remove(f"{d}/v{i}.o")
-    # gpucc first: it is by far the cheaper filter.
+    # hip-cc first: it is by far the cheaper filter.
     names = [f"v{i}.c" for i in range(len(variants))]
-    if sh([gpucc, "--outdir", d, "--batch-size", "128", *names], 6)[0] != 0:
+    if sh([compiler, "--outdir", d, "--batch-size", "128", *names], 6)[0] != 0:
         if len(variants) == 1:
             return []
         h = len(variants) // 2

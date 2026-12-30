@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "common.hpp"
 #include <vector>
 #include <string>
 #include <functional>
@@ -27,7 +27,7 @@ inline bool write_gnu_ar_archive(
     int flags = O_WRONLY | O_CREAT | (append ? O_APPEND : O_TRUNC);
     int fd = ::open(path.c_str(), flags, 0644);
     if (fd < 0) {
-        fprintf(stderr, "gpucc: failed to open archive %s\n", path.c_str());
+        fprintf(stderr, "hip-cc: failed to open archive %s\n", path.c_str());
         return false;
     }
     const size_t n = names.size();
@@ -111,13 +111,13 @@ struct CompiledObjResult {
     std::string error;               // set when a file could not be compiled; no objects are written
     uint32_t    error_tu = 0;        // index of that file in the batch
     std::vector<uint8_t> elf_buf;
-    uint8_t* pinned_buf = nullptr;   // optional caller-owned cudaMallocHost buffer!
+    uint8_t* pinned_buf = nullptr;   // optional caller-owned hipHostMalloc buffer!
     size_t   pinned_cap = 0;
     uint32_t total_bytes = 0;
     std::vector<uint32_t> tu_off;
     std::vector<uint32_t> tu_size;
     std::vector<uint32_t> tu_text_size;
-    // Optional callbacks: start_bg_pin invoked AFTER ArchDPool cudaMallocs (zero driver-lock contention!),
+    // Optional callbacks: start_bg_pin invoked AFTER BackendPool hipMallocs (zero driver-lock contention!),
     // ensure_pinned_ready invoked right before D2H to join & populate pinned_buf/pinned_cap!
     std::function<void()> start_bg_pin;
     std::function<void(uint8_t*& pinned_buf, size_t& pinned_cap)> ensure_pinned_ready;
@@ -150,11 +150,11 @@ struct GpuPchContext {
     std::vector<char> h_pch_src;      // Host copy of pch_ts.d_src for rare FullGAS fallback
 };
 
-void gpu_arch_d_release_pool();
+void gpu_release_backend_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
-// frontend.cu
+// frontend.hip
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -173,27 +173,7 @@ void gpu_pp_refresh_pch_states(
     const std::vector<int32_t>& synth_pch_fids,
     double& out_ms);
 
-// arch_c.cu (Data-Parallel Frontend + Length-Sorted Function-Parallel Direct x86-64 Codegen)
-void gpu_run_backend_arch_c(
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out);
-
-// arch_ab.cu (Arch A: 1-TU-per-thread naive SIMT; Arch B: 1-TU-per-warp cooperative)
-void gpu_run_backend_arch_a(
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out);
-
-void gpu_run_backend_arch_b(
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out);
-
-// arch_d.cu (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
+// backend.hip (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
 void gpu_build_multi_pch(
     const GpuVfs& vfs,
     const std::vector<int32_t>& synth_pch_fids,
@@ -203,7 +183,7 @@ void gpu_build_multi_pch(
 
 void gpu_release_multi_pch(GpuPchContext& pch);
 
-void gpu_run_backend_arch_d(
+void gpu_run_backend(
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,

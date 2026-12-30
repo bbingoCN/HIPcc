@@ -4,12 +4,12 @@
 # otherwise take the other cases down with it.
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
-ld="${GPULD:-./build/gpuld}"
+ld="${HIP_LD:-./build/hip-ld}"
 declare -A want=([ret]=42 [calls]=55 [macros]=100 [hello]=0 [sections]=46 [braced_strings]=0 [big_tables]=0 [nested_logic]=0 [main_noreturn]=0 [bitfield_init]=0 [int_literals]=0 [big_struct]=0 [nested_structs]=0 [macro_self]=0 [bitfield_types]=0 [postfix_ops]=0 [cond_types]=0 [shadowed_names]=0 [known_values]=0 [big_function]=0 [vla]=0 [split_goto]=0 [gnu_inline]=0 [call_abi]=0 [wide_numbers]=0 [cleanup_scopes]=0 [thread_local]=0 [constructors]=0 [vector_types]=0 [asm_operands]=0 [builtin_calls]=0 [computed_goto]=0 [unusual_valid]=0 [aligned_locals]=0 [sse_builtins]=0)
 mkdir -p build/smoke; fail=0
 for t in ret calls macros hello sections braced_strings big_tables nested_logic main_noreturn bitfield_init int_literals big_struct nested_structs macro_self bitfield_types postfix_ops cond_types shadowed_names known_values big_function call_abi wide_numbers cleanup_scopes thread_local constructors vector_types asm_operands builtin_calls computed_goto unusual_valid aligned_locals sse_builtins vla gnu_inline split_goto; do
     rm -f "build/smoke/$t"
-    timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" "tests/smoke/$t.c" -lm -o "build/smoke/$t" > "build/smoke/$t.log" 2>&1; rc=$?
+    timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" "tests/smoke/$t.c" -lm -o "build/smoke/$t" > "build/smoke/$t.log" 2>&1; rc=$?
     if [ $rc -ne 0 ] || [ ! -x "build/smoke/$t" ]; then echo "FAIL $t: compiler rc=$rc"; tail -4 "build/smoke/$t.log"; fail=1; continue; fi
     timeout 5 "build/smoke/$t" > "build/smoke/$t.out" 2>&1; got=$?
     if [ $got -eq "${want[$t]}" ]; then echo "PASS $t"; else echo "FAIL $t: exit $got, want ${want[$t]}"; fail=1; fi
@@ -31,7 +31,7 @@ done
 { for i in $(seq 17000); do echo "#define M_$i $i"; done; echo '#define ADD(x) +x'; echo 'int macros(void){return 0 ADD(M_1) ADD(M_17000);}'; } > $d/macros.c
 { echo 'int chunk(void){int n=0;'; for i in $(seq 10000); do printf '#if 1\nn++;\n#else\nn=0;\n#endif\n'; done; echo 'return n;}'; echo 'int after_chunks(void){return 7;}'; } > $d/chunks.c
 echo "$protos int macros(void);int chunk(void);int after_chunks(void);$main return macros()==17001&&chunk()==10000&&after_chunks()==7?s:1;}" > $d/main.c
-timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
 if [ $rc -ne 0 ]; then echo "FAIL batch: compiler rc=$rc"; tail -2 $d/log; fail=1
 elif nm $d/out/*.o | grep -qE ' [BDC] (member|node_list|next)$'; then echo "FAIL batch: struct members became variables"; fail=1
 elif ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL batch: $(grep -m1 -E 'multiple|undefined' $d/link)"; fail=1
@@ -39,7 +39,7 @@ else $d/exe; got=$?; [ $got -eq 210 ] && echo "PASS batch" || { echo "FAIL batch
 
 # The same program has to give the same object every time; a race between two cores shows up as a few that differ.
 n=$(for i in $(seq 24); do
-    "${GPUCC:-./build/gpucc}" -c tests/smoke/shared_types.c -o build/smoke/shared_types.o > build/smoke/shared_types.log 2>&1
+    "${HIP_CC:-./build/hip-cc}" -c tests/smoke/shared_types.c -o build/smoke/shared_types.o > build/smoke/shared_types.log 2>&1
     $ld build/smoke/shared_types.o -o build/smoke/shared_types && build/smoke/shared_types; echo "$? $(md5sum < build/smoke/shared_types.o)"
 done | sort | uniq -c)
 if [ "$(wc -l <<< "$n")" -eq 1 ] && [[ $n == *" 24 0 "* ]]; then echo "PASS shared_types"; else echo "FAIL shared_types: want 24 equal objects that exit 0, got:"; echo "$n"; fail=1; fi
@@ -60,27 +60,27 @@ for i in $(seq 20); do
     protos+="int f$i(void);"; main+="f$i()+"
 done
 echo "$protos $main 0;}" > $d/main.c
-timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
 if [ $rc -ne 0 ] || ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL layout: compiler rc=$rc"; tail -2 $d/log; fail=1
 else $d/exe; got=$?; [ $got -eq 0 ] && echo "PASS layout" || { echo "FAIL layout: exit $got, want 0"; fail=1; }; fi
 # Only what a file uses may be undefined in its object; a linker looks for every such symbol.
 d=build/smoke/undefined; mkdir -p $d
 printf 'extern int unused_var, used_var; int unused_fn(void), used_fn(void);\nint f(void) { return used_var + used_fn(); }\n' > $d/a.c
-timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
 got=$(nm -u $d/a.o | awk '{print $2}' | sort | xargs)
 if [ "$got" = "used_fn used_var" ]; then echo "PASS undefined"; else echo "FAIL undefined: got '$got', want 'used_fn used_var'"; fail=1; fi
 
 # A file of tables without a function refers to names of other files.
 d=build/smoke/tables; mkdir -p $d
 printf 'int f(void); int g(void);\nstruct s { long k; int (*f)(void); } t = { 5, f };\nint (*u[])(void) = { f, g };\n' > $d/a.c
-timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" -c $d/a.c -o $d/a.o > $d/log 2>&1
 got=$(nm -u $d/a.o | awk '{print $2}' | sort | xargs)
 if [ "$got" = "f g" ]; then echo "PASS tables"; else echo "FAIL tables: undefined are '$got', want 'f g'"; fail=1; fi
 
 # More declarations than the initial table holds: none may push out a function.
 d=build/smoke/many_decls; mkdir -p $d
 { for i in $(seq 30000); do echo "extern int decl_$i(int);"; done; echo 'static int one(void) { return 1; }'; echo 'int main(void) { return one() - 1; }'; } > $d/a.c
-if timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" $d/a.c -o $d/exe > $d/log 2>&1 && $d/exe; then echo "PASS many_decls"; else echo "FAIL many_decls: $(tail -1 $d/log)"; fail=1; fi
+if timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" $d/a.c -o $d/exe > $d/log 2>&1 && $d/exe; then echo "PASS many_decls"; else echo "FAIL many_decls: $(tail -1 $d/log)"; fail=1; fi
 
 # Batch case: a function in a shared header that declares a union of its own.
 d=build/smoke/header_types; mkdir -p $d/out
@@ -90,12 +90,12 @@ d=build/smoke/header_types; mkdir -p $d/out
 main='int main(void) { union g x = { .ops = { 1, 2, 3, 4 } }; return '; protos='#include "h.h"'$'\n'
 for i in $(seq 20); do printf '#include "h.h"\nlong f%d(union g *x) { return op(x, %d); }\n' $i $((i % 4)) > $d/f$i.c; protos+="long f$i(union g *);"; main+="f$i(&x) + "; done
 echo "$protos $main 0; }" > $d/main.c
-timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" --outdir $d/out $d/*.c > $d/log 2>&1; rc=$?
 if [ $rc -ne 0 ] || ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL header_types: compiler rc=$rc"; tail -2 $d/log; fail=1
 else $d/exe; got=$?; [ $got -eq 50 ] && echo "PASS header_types" || { echo "FAIL header_types: exit $got, want 50"; fail=1; }; fi
 
 # Compilers that run at the same time, as with `make -j`, take turns on the GPU.
-export G="${GPUCC:-./build/gpucc}"
+export G="${HIP_CC:-./build/hip-cc}"
 got=$(seq 16 | xargs -P8 -I{} bash -c 'timeout 60 $G -c tests/smoke/calls.c -o build/smoke/parallel{}.o > /dev/null 2>&1; echo $?' | sort | uniq -c | xargs)
 if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exit codes (count, code) $got"; fail=1; fi
 
@@ -103,7 +103,7 @@ if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exi
 d=build/smoke/rejected; mkdir -p $d; bad=
 while IFS='|' read -r msg code; do
     printf '%s\n' "$code" > $d/a.c
-    timeout "${SMOKE_TIMEOUT:-12}" "${GPUCC:-./build/gpucc}" -c $d/a.c -o $d/a.o > $d/log 2>&1; rc=$?
+    timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" -c $d/a.c -o $d/a.o > $d/log 2>&1; rc=$?
     [ $rc -eq 1 ] && grep -q "$msg" $d/log || { bad=1; echo "FAIL rejected: rc=$rc, $(tail -1 $d/log), for: $code"; }
 done <<'EOF'
 _Complex|double f(double x) { _Complex double z = x; z = z * z; return __real__ z; }

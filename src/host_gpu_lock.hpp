@@ -13,9 +13,9 @@
 class GpuLock {
     int fd = -1;
 public:
-    // GPUCC_NO_LOCK=1 goes without. The kernel frees the lock when a process ends, however it ends.
+    // HIP_CC_NO_LOCK=1 goes without. The kernel frees the lock when a process ends, however it ends.
     GpuLock() {
-        if (getenv("GPUCC_NO_LOCK")) return;
+        if (getenv("HIP_CC_NO_LOCK")) return;
         const char* dir = getenv("XDG_RUNTIME_DIR");
         const std::string path = (dir && *dir) ? std::string(dir) + "/hipcc-gpu.lock" : "/tmp/hipcc-gpu-" + std::to_string(getuid()) + ".lock";
         fd = open(path.c_str(), O_RDWR | O_CREAT | O_CLOEXEC | O_NOFOLLOW, 0600);

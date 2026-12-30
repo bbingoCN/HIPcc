@@ -7,7 +7,4 @@ results/
 *.so
 __pycache__/
 *.pyc
-demo/gcc-linux/
-demo/gpucc-linux/
-demo/work/
 gpucore.*

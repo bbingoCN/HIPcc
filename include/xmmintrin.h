@@ -1,5 +1,5 @@
-#ifndef _GPUCC_XMMINTRIN_H
-#define _GPUCC_XMMINTRIN_H
+#ifndef _HIP_CC_XMMINTRIN_H
+#define _HIP_CC_XMMINTRIN_H
 
 /* SSE in plain C: an intrinsic is a function that works on the elements of its vectors, unless
    an operator on vectors does the same. */

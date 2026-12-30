@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "common.hpp"
 #include <stdint.h>
 #include <string>
 #include <string_view>
@@ -286,7 +286,7 @@ struct Predefines {
             // The line of the outermost call, as for __LINE__.
             "__builtin_LINE() __LINE__\n__builtin_FILE() __FILE__\n"
             "__STDC__ 1\n__STDC_UTF_16__ 1\n__STDC_UTF_32__ 1\n__STDC_IEC_559__ 1\n__STDC_ISO_10646__ 201706L\n"
-            "__GPUCC__ 1\n__VERSION__ \"13.3.0\"\n__GNUC__ 13\n__GNUC_MINOR__ 3\n__GNUC_PATCHLEVEL__ 0\n"
+            "__HIP_CC__ 1\n__VERSION__ \"13.3.0\"\n__GNUC__ 13\n__GNUC_MINOR__ 3\n__GNUC_PATCHLEVEL__ 0\n"
             "__x86_64__ 1\n__x86_64 1\n__amd64__ 1\n__amd64 1\n__k8 1\n__k8__ 1\n__LP64__ 1\n_LP64 1\n"
             "__linux__ 1\n__linux 1\n__gnu_linux__ 1\n__unix__ 1\n__unix 1\n__ELF__ 1\n"
             "__MMX__ 1\n__SSE__ 1\n__SSE2__ 1\n__SSE_MATH__ 1\n__SSE2_MATH__ 1\n__FXSR__ 1\n"

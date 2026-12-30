@@ -1,5 +1,5 @@
-#ifndef _GPUCC_ISO646_H
-#define _GPUCC_ISO646_H
+#ifndef _HIP_CC_ISO646_H
+#define _HIP_CC_ISO646_H
 
 #define and    &&
 #define and_eq &=

@@ -1,8 +1,8 @@
 #pragma once
-#include "common.cuh"
-#include "gpu_x86_enc.cuh"
-#include "gpu_types.cuh"
-#include "gpu_ir.cuh"
+#include "common.hpp"
+#include "gpu_x86_enc.hpp"
+#include "gpu_types.hpp"
+#include "gpu_ir.hpp"
 #include "host_elf_merge.hpp"
 #include <cstdint>
 #include <cstring>
@@ -314,7 +314,7 @@ struct MiniElfBuilder {
 };
 
 // ============================================================
-// Host x86-64 Machine Code Encoder (exact mirror of X64Asm in gpu_x86_enc.cuh!)
+// Host x86-64 Machine Code Encoder (exact mirror of X64Asm in gpu_x86_enc.hpp!)
 // ============================================================
 struct HostX64Enc {
     std::vector<uint8_t>& buf;

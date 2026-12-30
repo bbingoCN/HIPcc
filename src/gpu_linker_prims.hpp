@@ -1,7 +1,7 @@
 #pragma once
 // Parallel scans and sorts for the linker. They live in a file of their own because
 // the library behind them takes most of the build time and they hardly ever change.
-#include <cuda_runtime.h>
+#include "gpu.hpp"
 #include <stddef.h>
 #include <stdint.h>
 
@@ -26,8 +26,8 @@ struct PlaceThen {
 __host__ __device__ inline uint64_t place_end(const Place& f) { return align_up(f.p, f.a) + f.b; }
 
 // As in CUB: with temp == nullptr these only set temp_bytes. The scans are exclusive.
-cudaError_t lk_scan(void* temp, size_t& temp_bytes, uint32_t* from, uint32_t* to, size_t n);
-cudaError_t lk_scan(void* temp, size_t& temp_bytes, V8* from, V8* to, size_t n);
-cudaError_t lk_scan(void* temp, size_t& temp_bytes, Place* from, Place* to, size_t n);
+hipError_t lk_scan(void* temp, size_t& temp_bytes, uint32_t* from, uint32_t* to, size_t n);
+hipError_t lk_scan(void* temp, size_t& temp_bytes, V8* from, V8* to, size_t n);
+hipError_t lk_scan(void* temp, size_t& temp_bytes, Place* from, Place* to, size_t n);
 // Stable sort by key.
-cudaError_t lk_sort(void* temp, size_t& temp_bytes, uint32_t* keys, uint32_t* keys_out, uint32_t* vals, uint32_t* vals_out, size_t n);
+hipError_t lk_sort(void* temp, size_t& temp_bytes, uint32_t* keys, uint32_t* keys_out, uint32_t* vals, uint32_t* vals_out, size_t n);

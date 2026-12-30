@@ -1,0 +1,25 @@
+#pragma once
+// HIP, and what the sources add to it.
+#include <hip/hip_runtime.h>
+#include <stdint.h>
+
+#if defined(__HIP_DEVICE_COMPILE__) && defined(__AMDGCN_WAVEFRONT_SIZE__) && __AMDGCN_WAVEFRONT_SIZE__ != 32
+#error "HIPcc needs 32-lane wavefronts (RDNA); GPUs that only have 64 lanes are not supported"
+#endif
+
+// The kernels work with 32 lanes and 32-bit masks, while HIP only takes 64-bit masks. These overloads
+// are more specialized than HIP's templates.
+template <typename T> __device__ __forceinline__ T __shfl_sync(uint32_t m, T v, int lane)          { return __shfl_sync((uint64_t)m, v, lane); }
+template <typename T> __device__ __forceinline__ T __shfl_up_sync(uint32_t m, T v, unsigned int d)   { return __shfl_up_sync((uint64_t)m, v, d); }
+template <typename T> __device__ __forceinline__ T __shfl_down_sync(uint32_t m, T v, unsigned int d) { return __shfl_down_sync((uint64_t)m, v, d); }
+template <typename T> __device__ __forceinline__ T __shfl_xor_sync(uint32_t m, T v, int x)           { return __shfl_xor_sync((uint64_t)m, v, x); }
+template <typename T> __device__ __forceinline__ uint32_t __match_any_sync(uint32_t m, T v)          { return (uint32_t)__match_any_sync((uint64_t)m, v); }
+__device__ __forceinline__ uint32_t __ballot_sync(uint32_t m, int p)                                 { return (uint32_t)__ballot_sync((uint64_t)m, p); }
+__device__ __forceinline__ int __any_sync(uint32_t m, int p)                                         { return __any_sync((uint64_t)m, p); }
+__device__ __forceinline__ int __all_sync(uint32_t m, int p)                                         { return __all_sync((uint64_t)m, p); }
+
+// Pause in spin loops. s_sleep waits 64 shader clocks per unit (~1/40 us), so
+// this only approximates the requested nanoseconds.
+__device__ __forceinline__ void __nanosleep(uint32_t ns) {
+    for (uint32_t t = 0; t < ns; t += 1024u) __builtin_amdgcn_s_sleep(40);
+}

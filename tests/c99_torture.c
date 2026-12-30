@@ -105,7 +105,7 @@ static int test_switch(int x) {
 
 // 5. Global initialized data with relocations
 static int g_arr[] = { [2] = 30, [0] = 10, [1] = 20, [3] = 40 };
-static const char *g_str = "hello_gpucc";
+static const char *g_str = "hello_hip_cc";
 static int *g_ptr = &g_arr[2];
 static binop_fn g_ops[2] = { op_add, op_mul };
 
@@ -182,7 +182,7 @@ int main(void) {
     CHECK(apply_op(op_add, 7, 8) == 15 && apply_op(op_mul, 7, 8) == 56, "fn ptr");
     CHECK(g_ops[0](3, 4) == 7 && g_ops[1](3, 4) == 12, "global fn ptr table");
     CHECK(g_arr[0] == 10 && g_arr[2] == 30 && *g_ptr == 30, "global designated init + ptr reloc");
-    CHECK(strcmp(g_str, "hello_gpucc") == 0, "global string reloc + glibc strcmp");
+    CHECK(strcmp(g_str, "hello_hip_cc") == 0, "global string reloc + glibc strcmp");
 
     // Variadics + glibc vsnprintf interop
     CHECK(sum_va(8, 1, 2, 3, 4, 5, 6, 7, 8) == 36, "va_arg ints across reg+stack");

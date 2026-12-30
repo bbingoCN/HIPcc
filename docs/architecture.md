@@ -1,78 +1,29 @@
-# Architecture
+# How HIPcc works
 
-`gpucc` splits compilation into a **shared GPU-resident frontend** (`src/frontend.cu`) and a **GPU backend** (default: Architecture D in `src/arch_d.cu`).
+HIPcc compiles all files of a call as one batch. The host finds the files and writes the results. Everything between runs on the GPU.
 
----
-
-## 1. Host VFS (`src/host_vfs.hpp`)
-
-Before launching kernels, the host discovers all reachable headers via multi-threaded POSIX `open/fstat/read` and SIMD `memchr('#')` BFS, detects `#ifndef` include guards, deduplicates files, and uploads the entire source closure into a single GPU-resident Virtual File System (VFS) slab in one bulk `cudaMemcpy`.
-
-For large multi-file builds (`--batch-size N`), the VFS stays resident in VRAM across waves.
-
----
-
-## 2. Shared GPU Frontend (`src/frontend.cu`)
-
-### GPU Preprocessor (`src/gpu_preprocess.cuh`)
-- **Pass 0 / 0.5 (once per VFS)**: Indexes `#` directives across all VFS files using the 9-state lexical DFA, builds a shared immutable macro pool (`VfsMacroDef`), snapshots CLI `-D` / `-include` state, and folds template-constant `#if`/`#ifdef` guards (such as Linux `IS_ENABLED(CONFIG_*)`).
-- **Automatic Multi-PCH (`K` up to 20)**: Identifies shared header closures across translation units (including Linux TUs with `#define pr_fmt`), preprocesses and declaration-parses them once, and clones their state into matching TUs.
-- **Pass 1 & Pass 2**: Work-stealing directive skeleton with per-TU Bloom filters and 1-bit include-guard skips, followed by a 2-phase expander backed by a lock-free 2-way header expansion cache in VRAM.
-
-### 9-State DFA Monoid Lexer (`src/gpu_lexer.cuh`)
-- Encodes C99 lexical states (normal, `//` comment, `/*` comment, string/char literals, escapes) as a 9-element finite transformation function packed into a `uint64_t` monoid element.
-- A parallel prefix scan resolves every chunk's entry lexical state without sequential scanning.
-- Shared-memory-staged tokenization emits coalesced Structure-of-Arrays (`TokenStreamSoA`) tokens and classifies keywords via a `constexpr` FNV-1a hash switch.
-
-### Structural Brace Indexer (`src/gpu_struct_index.cuh`)
-- Computes brace nesting depth with a vectorized 2-pass `uint4` scan and stably sorts `(tu_id, depth)` pairs via `cub::DeviceRadixSort` to build an $O(1)$ `{` ↔ `}` match table (`d_match[]`).
-- Allows the declaration pass to skip function bodies in $O(1)$ time and dispatch function bodies independently across GPU workers.
-
----
-
-## 3. Backend Architectures (`--arch=A|B|C|D`)
-
-During development we implemented four GPU backend architectures to study parallelism trade-offs:
-
-| Arch | Parallelism Model | Notes |
+| Stage | Source | What it does |
 |---|---|---|
-| **A** (`--arch=A`) | 1 TU per CUDA thread | Severe intra-warp SIMT divergence on heterogeneous files. |
-| **B** (`--arch=B`) | 1 TU per SM block | Eliminates inter-TU warp divergence, but underutilizes SMs on few-file builds (e.g., SQLite). |
-| **C** (`--arch=C`) | Function-parallel work-stealing | Direct codegen sorted by function size; fast on mid-scale C99 builds. |
-| **D** (default) | **5-stage decoupled GPU IR pipeline** | **Default.** Supports full Linux kernel ABI, inline asm, peepholes, regalloc, cross-TU ICF, and parallel GPU ELF64 emission. |
+| Reading files | `host_vfs.hpp`, `host_source.hpp` | Finds every header that can be reached and uploads them all at once |
+| Preprocessor | `gpu_preprocess.hpp` | Each file in pieces, with macros and header expansions shared between files. Headers that many files start with are compiled once |
+| Lexer | `gpu_lexer.hpp`, `num_parse.hpp` | Splits the text into tokens in parallel, also inside a single file |
+| Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
+| Declarations | `gpu_decl_pass.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
+| Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
+| Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers |
+| Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
+| Inline assembly | `host_mini_x86_asm.hpp`, `host_asm_emit.hpp` | Runs on the host |
+| Linker | `gpu_linker*`, `host_link_inputs.hpp` | Resolves symbols and lays out the program |
 
-### Architecture D Pipeline (`src/arch_d.cu`)
-1. **D0 — Declaration Pass & Dead-Function BFS (`src/gpu_decl_pass.cuh`)**: Builds types, struct/bitfield layouts, global initializers, custom ELF sections, and weak/alias bindings, then runs GPU-parallel BFS to prune unreachable `static inline` functions before codegen.
-2. **D1 — Parse to IR (`src/gpu_func_codegen.cuh`)**: Zero-divergence work-stealing parser emitting a compact 16-byte `IrOp` arena (`128-bit` stores). Giant functions split `switch` arms across parallel GPU workers.
-3. **D2 — IR Peepholes & Register Allocation (`src/gpu_ir.cuh`)**: Push/pop elimination, immediate-RHS folding, compare-branch fusion, and loop-weighted callee-saved register allocation (`RBX`, `R12–R15`).
-4. **D3 — x86-64 Lowering (`src/gpu_x86_enc.cuh`)**: Encodes x86-64 + SSE2 (or `-mno-sse` / `-mcmodel=kernel`) machine code directly on GPU.
-5. **D4 — Parallel GPU ELF64 Emission (`src/gpu_elf.cuh`)**: Builds relocatable ELF64 `.o` buffers in parallel on GPU, transfers them via double-buffered pinned D2H, and writes to disk asynchronously (or directly to a GNU `ar` archive via `--emit-archive`).
+`main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon.
 
----
+## Things to know before changing it
 
-## 4. Source Layout
+- **Tables grow.** Every table on the GPU has a fixed size at first. A full one never drops anything: the batch, or only the function, is compiled again with a larger one. `TuTable` in `gpu_types.hpp` lists them.
+- **Nothing fails silently.** What HIPcc can't compile has to become an error, never wrong code.
+- **Cores don't share caches.** While a kernel runs, a core that reads what another one has just written needs a fence on both sides. See `tu_sync_new()`.
+- **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
+- **The stack is small.** Recursive code checks `gpu_stack_low()`.
+- **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 
-```text
-src/
-├── main.cu                 # CLI, auto-linker, resident --daemon driver, wave scheduler
-├── gpucc_client.c          # Zero-CUDA pure-C thin client for daemon mode
-├── common.cuh              # Shared SoA token structs, GpuVfs, TuDesc, DFA monoid
-├── compiler_api.hpp        # Frontend/backend interface & ABI flags
-├── frontend.cu             # Shared GPU frontend orchestration
-├── host_vfs.hpp            # Multi-threaded deduplicated host VFS & Multi-PCH planner
-├── gpu_preprocess.cuh      # GPU C99 preprocessor + Multi-PCH
-├── gpu_lexer.cuh           # 9-state DFA monoid prefix-scan lexer
-├── gpu_struct_index.cuh    # Vectorized brace-depth scan & O(1) match table
-├── gpu_types.cuh           # C99 type pool, struct layout, SysV ABI classifier
-├── gpu_decl_pass.cuh       # Declaration pass, initializers & dead-function BFS
-├── gpu_func_codegen.cuh    # C99/GNU-C parser, inline asm & IR builder
-├── gpu_parse_lean.cuh      # Opt-in lean bulk parser variant
-├── gpu_ir.cuh              # 16-byte IrOp IR, peephole optimizer & regalloc
-├── gpu_x86_enc.cuh         # x86-64 / SSE2 / kernel-model machine-code encoder
-├── gpu_elf.cuh             # Parallel GPU ELF64 .o emitter
-├── arch_d.cu               # Default Architecture D backend
-├── arch_abc.cu             # Experimental Architectures A, B, and C backends
-├── host_mini_x86_asm.hpp   # In-process AT&T x86-64 assembler for inline-asm slices
-├── host_asm_emit.hpp       # Mini-GAS formatter & fallback driver
-└── host_elf_merge.hpp      # In-memory ELF64 relocatable object merger
-```
+`HIP_CC_TRACE=1` prints how long each stage takes.

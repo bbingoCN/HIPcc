@@ -1,11 +1,11 @@
 #!/usr/bin/env python3
 """Checks the preprocessor, the lexer and the options that belong to them: frontend_test.py [name...]
-GPUCC names the compiler. gcc has to agree with every case, so that a wrong one doesn't stay unnoticed."""
+HIP_CC names the compiler. gcc has to agree with every case, so that a wrong one doesn't stay unnoticed."""
 import os, re, shutil, signal, subprocess, sys, tempfile, time
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from fuzz_pp import tokens  # noqa: E402
 
@@ -130,7 +130,7 @@ for i, o in enumerate(["-std=c99", "-std=gnu89", "-std=c11", "-ffreestanding", "
 
 
 def sh(cmd, cwd, stdin=None):
-    if cmd[0] in ("gcc", gpucc): cmd = [cmd[0], "-std=gnu17", *cmd[1:]]
+    if cmd[0] in ("gcc", compiler): cmd = [cmd[0], "-std=gnu17", *cmd[1:]]
     for _ in range(40):
         r = subprocess.run(["timeout", "12", *cmd], cwd=cwd, capture_output=True, text=True, errors="replace", input=stdin)
         if not re.search(r"out of memory|too many resources", r.stderr): return r.returncode, r.stdout, r.stderr
@@ -148,7 +148,7 @@ def program(compiler, name, text, opts, files):
     return f"exit {rc}" if rc else ""
 
 
-def check_run(c): return program("gcc", *c) and "gcc: " + program("gcc", *c) or program(gpucc, *c)
+def check_run(c): return program("gcc", *c) and "gcc: " + program("gcc", *c) or program(compiler, *c)
 
 
 def check_error(c):
@@ -156,7 +156,7 @@ def check_error(c):
     d = tempfile.mkdtemp(dir=tmp)
     open(f"{d}/{name}.c", "w").write(text)
     if sh(["gcc", "-w", *opts, "-c", name + ".c", "-o", "ref.o"], d)[0] != 1: return "gcc accepts it"
-    rc, _, err = sh([gpucc, "-w", *opts, "-c", name + ".c", "-o", "out.o"], d)
+    rc, _, err = sh([compiler, "-w", *opts, "-c", name + ".c", "-o", "out.o"], d)
     if rc != 1 or os.path.exists(d + "/out.o"): return f"exit {rc}, output {'written' if os.path.exists(d + '/out.o') else 'missing'}"
     return "" if message in err else "message: " + err.strip()[-200:]
 
@@ -165,7 +165,7 @@ def check_text(c):
     name, text, opts, files = c
     d = tempfile.mkdtemp(dir=tmp)
     for n, t in {**files, name + ".c": text}.items(): open(f"{d}/{n}", "w").write(t)
-    (ra, a, ea), (rb, b, eb) = [sh([x, "-w", "-I.", *opts, "-E", "-P", name + ".c"], d) for x in ("gcc", gpucc)]
+    (ra, a, ea), (rb, b, eb) = [sh([x, "-w", "-I.", *opts, "-E", "-P", name + ".c"], d) for x in ("gcc", compiler)]
     if ra or rb: return f"gcc exit {ra}, ours {rb}: {(ea + eb).strip()[-200:]}"
     a, b = [[t for t in tokens(x)] for x in (a, b)]
     k = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
@@ -182,7 +182,7 @@ def check_batch(n):
     os.mkdir(d + "/out")
     open(d + "/out/bad_a.o", "w").write("old")
     names = sorted([f"ok{i}.c" for i in range(n)] + list(bad), key=lambda f: f[::-1])
-    rc, _, err = sh([gpucc, "--outdir", "out", *names], d)
+    rc, _, err = sh([compiler, "--outdir", "out", *names], d)
     if rc != 1: return f"exit {rc}: {err[-200:]}"
     left = sorted(set(os.listdir(d + "/out")) ^ {f"ok{i}.o" for i in range(n)})
     if left: return "missing or unexpected objects: " + " ".join(left)
@@ -200,7 +200,7 @@ def check_interrupted(_):
     for i in range(60): open(f"{d}/a{i}.c", "w").write("".join(f"int f{i}_{k}(int x) {{ return x * {k} + f{i}_{max(k - 1, 0)}(x); }}\n" for k in range(500)))
     for sig in (signal.SIGABRT, signal.SIGINT):  # the first one is what an error of the GPU raises
         for _ in range(20):
-            p = subprocess.Popen([gpucc, "--outdir", "out", *[f"a{i}.c" for i in range(60)]], cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+            p = subprocess.Popen([compiler, "--outdir", "out", *[f"a{i}.c" for i in range(60)]], cwd=d, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
             while p.poll() is None and not os.listdir(d + "/out"): time.sleep(0.0005)
             p.send_signal(sig)
             if p.wait(20) == -sig: break  # otherwise it was done, or had no GPU memory
@@ -215,15 +215,15 @@ def check_driver(_):
     d = tempfile.mkdtemp(dir=tmp)
     open(d + "/m.c", "w").write('#include "h.h"\n#warning careful\nint main(void) { return H - 3; }\n')
     open(d + "/h.h", "w").write("#define H 3\n")
-    G = [gpucc]
+    G = [compiler]
     rc, out, err = sh([*G, "-E", "m.c"], d)
     if rc or '# 3 "m.c"' not in out.replace('# 2 "m.c" 2', "") and '"m.c"' not in out or "return" not in out: return "-E: " + out + err
     if "careful" not in err: return "#warning is silent"
-    r = [sh([x, "-E", "-dM", "-DZ=4", "m.c"], d) for x in ("gcc", gpucc)][1]
+    r = [sh([x, "-E", "-dM", "-DZ=4", "m.c"], d) for x in ("gcc", compiler)][1]
     if "#define H 3\n" not in r[1] or "#define Z 4\n" not in r[1]: return "-dM: " + r[1][-200:]
     for opts, f in ((["-MM"], None), (["-MMD", "-c", "-o", "x.o"], "x.d"), (["-MMD", "-MP", "-MT", "all", "-MF", "dep", "-c", "-o", "x.o"], "dep")):
         got = []
-        for x in ("gcc", gpucc):
+        for x in ("gcc", compiler):
             rc, out, err = sh([x, *opts, "m.c"], d)
             got.append((rc, (open(f"{d}/{f}").read() if f else out).split()))
             if f: os.remove(f"{d}/{f}")

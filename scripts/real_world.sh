@@ -1,11 +1,11 @@
 #!/usr/bin/env bash
-# Compiles five real C projects with gpucc, runs the results, and compares their
-# output with the same sources built by gcc -O2. Nothing of gcc is in gpucc's programs:
-# gpucc compiles the test drivers too, and gpuld links.
-# Usage: real_world.sh [gpucc binary] [project...]
+# Compiles five real C projects with hip-cc, runs the results, and compares their
+# output with the same sources built by gcc -O2. Nothing of gcc is in hip-cc's programs:
+# hip-cc compiles the test drivers too, and hip-ld links.
+# Usage: real_world.sh [hip-cc binary] [project...]
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
 ROOT="$(cd "$(dirname "$0")/.." && pwd)"; B="$ROOT/benchmarks"; cd "$ROOT" || exit 1
-CC_GPU="$(realpath "${1:-build/gpucc}")"; shift
+CC_GPU="$(realpath "${1:-build/hip-cc}")"; shift
 OUT="$ROOT/build/real_$(basename "$(dirname "$CC_GPU")")"; REF="$ROOT/build/real_ref"; mkdir -p "$OUT" "$REF"
 names=("$@"); [ $# -eq 0 ] && names=(zlib lua zstd mbedtls sqlite)
 
@@ -30,7 +30,7 @@ run() { # run <name> <exe>: prints output that must match between compilers
     esac
 }
 link() { cc -O1 -w "${flags[@]}" "${drv[@]}" "$1"/*.o -o "$2" "${libs[@]}"; }
-LD_GPU="$(dirname "$CC_GPU")/gpuld"; [ -x "$LD_GPU" ] || LD_GPU="$ROOT/build/gpuld"
+LD_GPU="$(dirname "$CC_GPU")/hip-ld"; [ -x "$LD_GPU" ] || LD_GPU="$ROOT/build/hip-ld"
 gpu_link() { local d; for d in "${drv[@]}"; do "$CC_GPU" "${flags[@]}" -c "$d" -o "$1/driver_$(basename "$d" .c).o" || return; done; "$LD_GPU" "$1"/*.o -o "$2" "${libs[@]}"; }
 
 # Reference builds use every core; they finish before any GPU timing starts.

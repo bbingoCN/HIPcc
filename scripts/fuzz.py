@@ -1,8 +1,8 @@
 #!/usr/bin/env python3
-"""Differential fuzzing with csmith: gpucc's programs must print the same checksum as gcc's.
+"""Differential fuzzing with csmith: hip-cc's programs must print the same checksum as gcc's.
 
 usage: fuzz.py <csmith build dir> <csmith source dir> [first seed] [count] [csmith options...]
-Failing programs are kept in build/fuzz/<seed>.c. Set GPUCC to test another binary.
+Failing programs are kept in build/fuzz/<seed>.c. Set HIP_CC to test another binary.
 """
 import os, subprocess, sys, time
 from concurrent.futures import ThreadPoolExecutor
@@ -12,7 +12,7 @@ build, src = map(os.path.abspath, sys.argv[1:3])
 first = int(sys.argv[3]) if len(sys.argv) > 3 else 1
 count = int(sys.argv[4]) if len(sys.argv) > 4 else 100
 opts = sys.argv[5:] or ["--max-funcs", "5", "--max-block-depth", "3", "--max-expr-complexity", "6"]
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 d = root + "/build/fuzz"
 obj = d + "/obj"
 os.makedirs(obj, exist_ok=True)
@@ -61,7 +61,7 @@ with ThreadPoolExecutor(os.cpu_count()) as ex:
     for s in ref:
         if os.path.exists(f"{obj}/{s}.o"):
             os.remove(f"{obj}/{s}.o")
-    rc, _, err = sh([gpucc, "--outdir", obj, "--batch-size", "128", *inc, *[f"{s}.c" for s in ref]], 60)
+    rc, _, err = sh([compiler, "--outdir", obj, "--batch-size", "128", *inc, *[f"{s}.c" for s in ref]], 60)
     t2 = time.time()
     bad = {s: b for s, b in zip(ref, ex.map(check, ref)) if b}
 if rc != 0:
@@ -71,5 +71,5 @@ for s, b in list(bad.items())[:25]:
 for s in seeds:
     if s not in bad and os.path.exists(f"{d}/{s}.c"):
         os.remove(f"{d}/{s}.c")
-print(f"{len(bad)} bad of {len(ref)} programs (generate and gcc {t1 - t0:.0f}s, gpucc {t2 - t1:.1f}s, run {time.time() - t2:.0f}s)")
+print(f"{len(bad)} bad of {len(ref)} programs (generate and gcc {t1 - t0:.0f}s, hip-cc {t2 - t1:.1f}s, run {time.time() - t2:.0f}s)")
 sys.exit(bool(bad) or rc != 0)

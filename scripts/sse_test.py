@@ -1,10 +1,10 @@
 #!/usr/bin/env python3
 """Calls every intrinsic of include/xmmintrin.h and emmintrin.h on random operands, built by HIPcc with
-these headers and by gcc with its own. The output has to be the same. GPUCC=... picks the compiler."""
+these headers and by gcc with its own. The output has to be the same. HIP_CC=... picks the compiler."""
 import os, re, subprocess, sys, tempfile
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 
 
 def program(header):
@@ -57,7 +57,7 @@ for h in ("xmmintrin", "emmintrin"):
     with tempfile.TemporaryDirectory() as d:
         open(d + "/t.c", "w").write(program(f"{root}/include/{h}.h"))
         subprocess.run(["gcc", "-w", "-O0", "t.c", "-lm", "-o", "ref"], cwd=d, check=True)
-        r = subprocess.run(["timeout", "40", gpucc, "-w", "t.c", "-lm", "-o", "out"], cwd=d, capture_output=True, text=True)
+        r = subprocess.run(["timeout", "40", compiler, "-w", "t.c", "-lm", "-o", "out"], cwd=d, capture_output=True, text=True)
         if r.returncode:
             print(f"FAIL {h}: doesn't compile: {r.stderr[-300:]}")
             bad = 1

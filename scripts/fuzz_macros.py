@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
-"""Compares how gpucc and gcc expand random macros that refer to themselves and each other.
+"""Compares how hip-cc and gcc expand random macros that refer to themselves and each other.
 
-usage: fuzz_macros.py [first seed] [count]   (the environment variable GPUCC picks the compiler)
-Prints the smallest failing program. Spacing is ignored; gcc and gpucc may differ there.
+usage: fuzz_macros.py [first seed] [count]   (the environment variable HIP_CC picks the compiler)
+Prints the smallest failing program. Spacing is ignored; gcc and hip-cc may differ there.
 """
 import os, random, re, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 first, count = (int(sys.argv[1]) if len(sys.argv) > 1 else 1), (int(sys.argv[2]) if len(sys.argv) > 2 else 200)
 OBJ, FN = ["A", "B", "C", "D"], {"f": 1, "g": 1, "h": 2, "v": -1}
 
@@ -76,7 +76,7 @@ with ThreadPoolExecutor(4) as ex:
     ref = {s: o for s, o in zip(seeds, ex.map(reference, seeds)) if o is not None}
     files = [f"{d}/m{s}.c" for s in ref]
     for i in range(0, len(files), 100):
-        subprocess.run([gpucc, "--outdir", d + "/o", "--batch-size", "100", *files[i:i + 100]], capture_output=True, timeout=30)
+        subprocess.run([compiler, "--outdir", d + "/o", "--batch-size", "100", *files[i:i + 100]], capture_output=True, timeout=30)
     got = dict(zip(ref, ex.map(ours, ref)))
 norm = lambda t: re.sub(r"[ \t]+", "", t)
 bad = [s for s in ref if norm(ref[s]) != norm(got[s])]
@@ -85,7 +85,7 @@ if bad:
     print(f"seed {s}:\n{program(s)}")
     for a, b in zip(ref[s].split("\n"), got[s].split("\n")):
         if norm(a) != norm(b):
-            print(f"  gcc:   {a}\n  gpucc: {b}")
+            print(f"  gcc:   {a}\n  hip-cc: {b}")
 print(f"{len(bad)} bad of {len(ref)} (seeds {bad[:20]})")
 shutil.rmtree(d)
 sys.exit(bool(bad))

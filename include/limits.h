@@ -1,5 +1,5 @@
-#ifndef _GPUCC_LIMITS_H
-#define _GPUCC_LIMITS_H
+#ifndef _HIP_CC_LIMITS_H
+#define _HIP_CC_LIMITS_H
 
 /* glibc's file at the end includes the compiler's one unless this is defined. */
 #define _GCC_LIMITS_H_

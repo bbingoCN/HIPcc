@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDALIGN_H
-#define _GPUCC_STDALIGN_H
+#ifndef _HIP_CC_STDALIGN_H
+#define _HIP_CC_STDALIGN_H
 
 #if !defined(__STDC_VERSION__) || __STDC_VERSION__ <= 201710L
 #define alignas _Alignas

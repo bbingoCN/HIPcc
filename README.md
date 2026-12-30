@@ -1,6 +1,6 @@
 # HIPcc
 
-Compile C programs using your AMD GPU. Port of [gpucc](https://github.com/kklemon/gpucc).
+Compile C programs using your AMD GPU.
 
 The whole compiler runs on the GPU, from preprocessing to the linked x86-64 program. It needs no other compiler or linker, only the C library with its headers. Inline assembly that HIPcc doesn't know goes to your system's `as`.
 
@@ -32,12 +32,12 @@ make -j4
 ## Usage
 
 ```bash
-./build/gpucc-client hello.c -o hello                  # starts the daemon on first use
-./build/gpucc-client --outdir objs -Iinclude src/*.c   # many files at once
-./build/gpucc-client --daemon-stop
+./build/hip-cc-client hello.c -o hello                  # starts the daemon on first use
+./build/hip-cc-client --outdir objs -Iinclude src/*.c   # many files at once
+./build/hip-cc-client --daemon-stop
 ```
 
-`./build/gpucc` takes the same options and runs without the daemon.
+`./build/hip-cc` takes the same options and runs without the daemon.
 
 Only one HIPcc uses the GPU at a time, so `make -j` works but doesn't help. Give it many files at once instead.
 
@@ -66,8 +66,8 @@ make test
 ./scripts/bench_projects.sh                      # the table above
 ```
 
-The documents in [`docs/`](docs) come from gpucc, and their figures were measured on an RTX 3090.
+[How it works](docs/architecture.md)
 
 ## License
 
-[GPLv3](LICENSE). The code from gpucc is under the [MIT license](LICENSE.gpucc).
+[GPLv3](LICENSE). HIPcc started from an MIT-licensed project, whose notice is in [NOTICE](NOTICE).

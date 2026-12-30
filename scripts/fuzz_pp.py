@@ -1,14 +1,14 @@
 #!/usr/bin/env python3
 """Compares the preprocessor with gcc's on random files: tokens of -E, and whether a file is an error.
 
-usage: fuzz_pp.py [first seed] [count] [gpucc options...]   (the environment variable GPUCC picks the compiler)
+usage: fuzz_pp.py [first seed] [count] [hip-cc options...]   (the environment variable HIP_CC picks the compiler)
 Prints the first differences. The files stay in build/pp_fuzz.*, one directory per run.
 """
 import os, random, re, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
-gpucc = os.path.abspath(os.environ.get("GPUCC", root + "/build/gpucc"))
+compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 OBJ, FN = ["A", "B", "C", "D"], {"f": 1, "g": 1, "h": 2, "v": -1, "w": -2, "z": 0}  # -n: n - 1 named parameters and ...
 INT = ["0", "1", "2", "7", "0x10", "010", "0b11", "1u", "3ul", "-1", "0xffffffffffffffff", "9223372036854775807", "'a'", "'\\377'", "'\\n'", "'ab'", "L'\\x99'"]
 
@@ -128,7 +128,7 @@ if __name__ == "__main__":
         return (tokens(r.stdout), "") if r.returncode == 0 else (None, r.stderr)
 
     def batch(b):
-        r = subprocess.run(["timeout", "40", gpucc, "-E", "-P", *opts, *b], cwd=d, capture_output=True, text=True, errors="replace")
+        r = subprocess.run(["timeout", "40", compiler, "-E", "-P", *opts, *b], cwd=d, capture_output=True, text=True, errors="replace")
         return r.stdout, r.stderr, r.returncode
 
     with ThreadPoolExecutor(3) as ex:
@@ -150,9 +150,9 @@ if __name__ == "__main__":
         bad += 1
         if bad > 6: continue
         mine = "\n".join([x for x in err.splitlines() if x.startswith(n) or "inc" in x][:2])
-        if a is None or b is None: print(f"{n}: gcc {'fails: ' + ref[n][1][:300] if a is None else 'accepts it'}; gpucc {'accepts it' if b is not None else 'fails: ' + mine}")
+        if a is None or b is None: print(f"{n}: gcc {'fails: ' + ref[n][1][:300] if a is None else 'accepts it'}; hip-cc {'accepts it' if b is not None else 'fails: ' + mine}")
         else:
             k = next((i for i in range(min(len(a), len(b))) if a[i] != b[i]), min(len(a), len(b)))
-            print(f"{n}: token {k}\n  gcc:   {' '.join(a[max(0, k - 8):k + 8])}\n  gpucc: {' '.join(b[max(0, k - 8):k + 8])}")
+            print(f"{n}: token {k}\n  gcc:   {' '.join(a[max(0, k - 8):k + 8])}\n  hip-cc: {' '.join(b[max(0, k - 8):k + 8])}")
     print(f"{count} files, {sum(v[0] is None for v in ref.values())} with errors, {bad} differ ({d})")
     sys.exit(bad > 0)

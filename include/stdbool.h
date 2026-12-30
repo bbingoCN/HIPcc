@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDBOOL_H
-#define _GPUCC_STDBOOL_H
+#ifndef _HIP_CC_STDBOOL_H
+#define _HIP_CC_STDBOOL_H
 
 #define bool _Bool
 #define true 1

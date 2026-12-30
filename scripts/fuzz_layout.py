@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """Compares the layout of random structs and unions with gcc: bit-fields, packing and alignment.
 
-usage: fuzz_layout.py [seed] [count] [features]   (GPUCC picks the compiler, default build/gpucc)
+usage: fuzz_layout.py [seed] [count] [features]   (HIP_CC picks the compiler, default build/hip-cc)
 features: letters of what to use besides plain members and bit-fields, default all: p #pragma pack,
           s packed structs, f packed members, a aligned
 
@@ -9,7 +9,7 @@ Each program prints the bytes after storing to every member, after static and lo
 initializers, and the values read back.
 """
 import os, random, subprocess, sys, tempfile
-G = os.path.abspath(os.environ.get('GPUCC', os.path.join(os.path.dirname(__file__), '..', 'build', 'gpucc')))
+G = os.path.abspath(os.environ.get('HIP_CC', os.path.join(os.path.dirname(__file__), '..', 'build', 'hip-cc')))
 F = sys.argv[3] if len(sys.argv) > 3 else 'psfa'
 def only(l): # attributes whose feature is on
     return [x for x in l if ('packed' not in x or 's' in F) and ('aligned' not in x or 'a' in F)]

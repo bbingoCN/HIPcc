@@ -2,10 +2,10 @@
 # Runs the two collections of small programs that HIPcc once compiled wrongly.
 #   tests/regress  checks itself: main returns 0, the number of the failed check, or 98 if it never got to the end
 #   tests/compare  has to print the same as when gcc compiles it
-# usage: regress.sh [name pattern]   (GPUCC and GPULD pick the tools)
+# usage: regress.sh [name pattern]   (HIP_CC and HIP_LD pick the tools)
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
-G="${GPUCC:-./build/gpucc}" L="${GPULD:-./build/gpuld}" d=build/regress; mkdir -p $d/a $d/b $d/ref; find $d -type f -delete
+G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/b $d/ref; find $d -type f -delete
 # Known gaps. They have to stay errors, not turn into wrong code.
 errors=' d08_complex d10_nested_function '
 # A `const` on the pointed-to type is not part of a type yet.

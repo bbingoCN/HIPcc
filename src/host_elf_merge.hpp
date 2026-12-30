@@ -238,7 +238,7 @@ static inline bool merge_elf64_objs(
     std::vector<uint32_t> map_sec_B(B.nsh, 0);
     std::vector<uint64_t> b_delta(B.nsh, 0);
 
-    // Track standard section merged indices for __gpucc_rodata / __gpucc_data / __gpucc_bss
+    // Track standard section merged indices for __hip_cc_rodata / __hip_cc_data / __hip_cc_bss
     uint32_t msec_rodata = 0, msec_data = 0, msec_bss = 0;
 
     // 1. Copy all content sections from A
@@ -451,9 +451,9 @@ static inline bool merge_elf64_objs(
         std::string_view nsv(nm);
         // Special Mini-GAS section-base symbols -> redirect to merged section symbol!
         if (bs.st_shndx == M_SHN_UNDEF) {
-            if (nsv == "__gpucc_rodata" && msec_rodata) { b_sym_tag[i] = msec_rodata; continue; }
-            if (nsv == "__gpucc_data"   && msec_data)   { b_sym_tag[i] = msec_data;   continue; }
-            if (nsv == "__gpucc_bss"    && msec_bss)    { b_sym_tag[i] = msec_bss;    continue; }
+            if (nsv == "__hip_cc_rodata" && msec_rodata) { b_sym_tag[i] = msec_rodata; continue; }
+            if (nsv == "__hip_cc_data"   && msec_data)   { b_sym_tag[i] = msec_data;   continue; }
+            if (nsv == "__hip_cc_bss"    && msec_bss)    { b_sym_tag[i] = msec_bss;    continue; }
             // Resolve against A's defined symbols FIRST (handles static vars/funcs & fn$L$N!)
             uint32_t ftag = 0;
             if (!nsv.empty() && a_def_tag.find(nsv, ftag)) {

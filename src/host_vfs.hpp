@@ -1,5 +1,5 @@
 #pragma once
-#include "common.cuh"
+#include "common.hpp"
 #include "host_source.hpp"
 #include <string>
 #include <string_view>
@@ -204,9 +204,9 @@ struct DaemonVfsCache {
 
     char* ensure_pinned_upload(size_t bytes) {
         if (bytes > pinned_upload_cap) {
-            if (pinned_upload_ptr) cudaFreeHost(pinned_upload_ptr);
+            if (pinned_upload_ptr) hipHostFree(pinned_upload_ptr);
             size_t nc = (bytes < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : ((bytes + (bytes >> 2) + 4095u) & ~size_t(4095u));
-            if (cudaMallocHost(&pinned_upload_ptr, nc) != cudaSuccess) {
+            if (hipHostMalloc(&pinned_upload_ptr, nc) != hipSuccess) {
                 pinned_upload_ptr = nullptr;
                 pinned_upload_cap = 0;
                 return nullptr;
@@ -217,7 +217,7 @@ struct DaemonVfsCache {
     }
 
     ~DaemonVfsCache() {
-        if (pinned_upload_ptr) { cudaFreeHost(pinned_upload_ptr); pinned_upload_ptr = nullptr; }
+        if (pinned_upload_ptr) { hipHostFree(pinned_upload_ptr); pinned_upload_ptr = nullptr; }
     }
 
     static inline size_t shard_of(const std::string& s) {
@@ -256,7 +256,7 @@ struct DaemonVfsCache {
     }
 };
 
-// Persistent single-slab GPU VFS allocation (reused across daemon compiles with ZERO cudaMalloc!)
+// Persistent single-slab GPU VFS allocation (reused across daemon compiles with ZERO hipMalloc!)
 struct PersistentVfsSlab {
     char*    d_base = nullptr;
     size_t   cap = 0;
@@ -265,16 +265,16 @@ struct PersistentVfsSlab {
     char* ensure(size_t bytes) {
         size_t need = bytes + 1024;
         if (need > cap) {
-            if (d_base) CUDA_CHECK(cudaFree(d_base));
+            if (d_base) HIP_CHECK(hipFree(d_base));
             size_t alloc_sz = (need < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (need + (need >> 2));
-            CUDA_CHECK(cudaMalloc(&d_base, alloc_sz));
+            HIP_CHECK(hipMalloc(&d_base, alloc_sz));
             cap = alloc_sz;
         }
         gen++;
         return d_base + ((size_t)(gen & 15u) * 64u);
     }
     void release() {
-        if (d_base) { cudaFree(d_base); d_base = nullptr; cap = 0; }
+        if (d_base) { hipFree(d_base); d_base = nullptr; cap = 0; }
     }
 };
 
@@ -1416,8 +1416,8 @@ struct HostVfsBuilder {
             }
             plan.anchor_fids.push_back(seq[0]);
             plan.anchor_groups.push_back(std::move(seq));
-            plan.synth_fids.push_back(add_virtual_file("/__gpucc_pch_" + std::to_string((int)pid) + ".c", vsrc));
-            if (getenv("GPUCC_TRACE")) {
+            plan.synth_fids.push_back(add_virtual_file("/__hip_cc_pch_" + std::to_string((int)pid) + ".c", vsrc));
+            if (getenv("HIP_CC_TRACE")) {
                 fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
                         (int)pid, names.c_str(), nodes[best].bytes / 1024.0, best_gain / 1048576.0, cnt);
             }
@@ -1520,7 +1520,7 @@ struct HostVfsBuilder {
     }
 
     // ============================================================
-    // Phase 0A (100% Pure CPU/Disk — ZERO CUDA calls!)
+    // Phase 0A (100% Pure CPU/Disk — ZERO HIP calls!)
     // ============================================================
     std::vector<int32_t> build_host(
         const std::vector<std::string>& tu_paths,
@@ -1634,7 +1634,7 @@ struct HostVfsBuilder {
         if (built_force_fids.size() > 8) { // GpuVfs has room for 8, so one file includes them all
             std::string all;
             for (int32_t f : built_force_fids) all += "#include \"" + std::string(paths_buf.data() + files[f].path_off, files[f].path_len) + "\"\n";
-            built_force_fids.assign(1, add_virtual_file("/__gpucc_forced.h", all));
+            built_force_fids.assign(1, add_virtual_file("/__hip_cc_forced.h", all));
         }
         if (!extra_files.empty()) load_files_parallel(extra_files, false, bfs);
 
@@ -1732,7 +1732,7 @@ struct HostVfsBuilder {
     }
 
     // ============================================================
-    // Phase 0B: Single-Slab Bulk H2D Upload (1 cudaMalloc + 1 cudaMemcpy!)
+    // Phase 0B: Single-Slab Bulk H2D Upload (1 hipMalloc + 1 hipMemcpy!)
     // ============================================================
     void upload_to_gpu(GpuVfs& out_vfs, PersistentVfsSlab* slab = nullptr) {
         memset(&out_vfs, 0, sizeof(out_vfs));
@@ -1747,9 +1747,9 @@ struct HostVfsBuilder {
         if (slab) {
             d_slab = slab->ensure(upload_total_bytes);
         } else {
-            CUDA_CHECK(cudaMalloc(&d_slab, upload_total_bytes));
+            HIP_CHECK(hipMalloc(&d_slab, upload_total_bytes));
         }
-        CUDA_CHECK(cudaMemcpy(d_slab, upload_ptr, upload_total_bytes, cudaMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(d_slab, upload_ptr, upload_total_bytes, hipMemcpyHostToDevice));
 
         out_vfs.d_data    = d_slab;
         out_vfs.d_paths   = d_slab + off_paths;
@@ -1784,7 +1784,7 @@ struct HostVfsBuilder {
     }
 
     static void free_gpu(GpuVfs& v) {
-        if (v.d_data) cudaFree(v.d_data);
+        if (v.d_data) hipFree(v.d_data);
         memset(&v, 0, sizeof(v));
     }
 
@@ -1852,7 +1852,7 @@ struct HostVfsBuilder {
         out_files.reserve(nf);
         for (size_t i = 0; i < nf; i++) {
             const auto& pl = payloads[i];
-            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file (e.g. /__gpucc_pch_0.c)
+            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file (e.g. /__hip_cc_pch_0.c)
             if (!pl.cached) return false;         // only snapshot when backed by DaemonCachedFile stats
             VfsTrackedFile tf;
             tf.path.assign(paths_buf.data() + files[i].path_off, files[i].path_len);

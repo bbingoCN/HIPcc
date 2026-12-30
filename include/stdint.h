@@ -1,5 +1,5 @@
-#ifndef _GPUCC_STDINT_H
-#define _GPUCC_STDINT_H
+#ifndef _HIP_CC_STDINT_H
+#define _HIP_CC_STDINT_H
 
 typedef signed char        int8_t;
 typedef short              int16_t;

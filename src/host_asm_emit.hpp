@@ -1,8 +1,8 @@
 #pragma once
-#include "common.cuh"
-#include "gpu_x86_enc.cuh"
-#include "gpu_types.cuh"
-#include "gpu_ir.cuh"
+#include "common.hpp"
+#include "gpu_x86_enc.hpp"
+#include "gpu_types.hpp"
+#include "gpu_ir.hpp"
 #include "host_mini_x86_asm.hpp"
 #include <string>
 #include <vector>
@@ -400,18 +400,18 @@ static inline std::string serialize_mini_tu_to_gas(const MiniGasWavePack& pack, 
         uint32_t off = (uint32_t)(packed & 0xFFFFFFFFULL);
         uint32_t len = (uint32_t)(packed >> 32);
         if ((size_t)off + len <= ssz) dst.append(sp + off, len);
-        else dst.append("__gpucc_unk");
+        else dst.append("__hip_cc_unk");
     };
     auto app_mini_reloc = [&](std::string& dst, const IrOp& o) {
         int64_t add = (int32_t)o.aux;
         if (o.r2 == REL_SYM) {
             app_packed_str(dst, o.imm);
         } else if (o.r2 == REL_RODATA) {
-            dst.append("__gpucc_rodata"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_rodata"); add += (int64_t)(uint32_t)o.imm;
         } else if (o.r2 == REL_DATA) {
-            dst.append("__gpucc_data"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_data"); add += (int64_t)(uint32_t)o.imm;
         } else if (o.r2 == REL_BSS) {
-            dst.append("__gpucc_bss"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_bss"); add += (int64_t)(uint32_t)o.imm;
         } else {
             dst.push_back('0');
         }
@@ -439,7 +439,7 @@ static inline std::string serialize_mini_tu_to_gas(const MiniGasWavePack& pack, 
             out.append("\t.section .text,\"ax\",@progbits\n", 31);
         }
         out.append("\t.p2align 4\n", 12);
-        const char* fnm = ((size_t)fd.name_off + fd.name_len <= ssz) ? (sp + fd.name_off) : "__gpucc_fn";
+        const char* fnm = ((size_t)fd.name_off + fd.name_len <= ssz) ? (sp + fd.name_off) : "__hip_cc_fn";
         uint32_t flen = ((size_t)fd.name_off + fd.name_len <= ssz) ? fd.name_len : 10;
         if (fd.linkage == LINK_GLOBAL) {
             out.append(fd.is_weak ? "\t.weak " : "\t.globl ");
@@ -498,7 +498,7 @@ struct TuAsmInput {
 };
 
 static inline void append_sym_name_of(std::string& dst, const TuAsmInput& ti, const char* h_src, uint32_t sid) {
-    if (sid >= ti.syms.size()) { dst.append("__gpucc_unk"); return; }
+    if (sid >= ti.syms.size()) { dst.append("__hip_cc_unk"); return; }
     const SymRec& s = ti.syms[sid];
     auto app_off = [&](uint32_t off, uint32_t len) {
         if (off & 0x80000000u) {
@@ -755,19 +755,19 @@ static inline std::string serialize_tu_to_gas(const TuAsmInput& ti, const char* 
     return out;
 }
 
-// Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates CUDA UVA fork() & /tmp .s I/O!)
+// Fast posix_spawn + pipe stdin + /dev/shm tmpfs driver (eliminates HIP UVA fork() & /tmp .s I/O!)
 static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid, std::vector<uint8_t>& out_obj) {
     static std::atomic<uint32_t> seq_gen{0};
     uint32_t seq = seq_gen.fetch_add(1);
     pid_t pid = getpid();
-    bool keep_s = (getenv("GPUCC_KEEP_ASM") != nullptr);
+    bool keep_s = (getenv("HIP_CC_KEEP_ASM") != nullptr);
 
     char opath[128];
-    snprintf(opath, sizeof(opath), "/dev/shm/gpucc_as_%d_%u_%u.o", (int)pid, uid, seq);
+    snprintf(opath, sizeof(opath), "/dev/shm/hip_cc_as_%d_%u_%u.o", (int)pid, uid, seq);
 
     if (keep_s) {
         char spath[128];
-        snprintf(spath, sizeof(spath), "/tmp/gpucc_as_%d_%u_%u.s", (int)pid, uid, seq);
+        snprintf(spath, sizeof(spath), "/tmp/hip_cc_as_%d_%u_%u.s", (int)pid, uid, seq);
         FILE* fp = fopen(spath, "wb");
         if (fp) { fwrite(asm_src.data(), 1, asm_src.size(), fp); fclose(fp); }
     }
@@ -805,7 +805,7 @@ static inline bool assemble_gas_to_obj(const std::string& asm_src, uint32_t uid,
     int status = 0;
     waitpid(cpid, &status, 0);
     if (!WIFEXITED(status) || WEXITSTATUS(status) != 0) {
-        fprintf(stderr, "gpucc: /usr/bin/as failed (status=%d) on uid=%u (set GPUCC_KEEP_ASM=1 to inspect)\n",
+        fprintf(stderr, "hip-cc: /usr/bin/as failed (status=%d) on uid=%u (set HIP_CC_KEEP_ASM=1 to inspect)\n",
                 WEXITSTATUS(status), uid);
         unlink(opath);
         return false;
@@ -869,7 +869,7 @@ static inline bool assemble_mini_funcs_inproc(
         uint32_t off = (uint32_t)(packed & 0xFFFFFFFFULL);
         uint32_t len = (uint32_t)(packed >> 32);
         if ((size_t)off + len <= ssz) return std::string_view(sp + off, len);
-        return "__gpucc_unk";
+        return "__hip_cc_unk";
     };
 
     std::vector<uint32_t> ir_pos;
@@ -969,11 +969,11 @@ static inline bool assemble_mini_funcs_inproc(
                     if (o.r2 == REL_SYM) {
                         sid = elf.intern_sym(sv_from_packed(o.imm));
                     } else if (o.r2 == REL_RODATA) {
-                        sid = elf.intern_sym("__gpucc_rodata"); add += (int64_t)(uint32_t)o.imm;
+                        sid = elf.intern_sym("__hip_cc_rodata"); add += (int64_t)(uint32_t)o.imm;
                     } else if (o.r2 == REL_DATA) {
-                        sid = elf.intern_sym("__gpucc_data"); add += (int64_t)(uint32_t)o.imm;
+                        sid = elf.intern_sym("__hip_cc_data"); add += (int64_t)(uint32_t)o.imm;
                     } else if (o.r2 == REL_BSS) {
-                        sid = elf.intern_sym("__gpucc_bss"); add += (int64_t)(uint32_t)o.imm;
+                        sid = elf.intern_sym("__hip_cc_bss"); add += (int64_t)(uint32_t)o.imm;
                     }
                     if (sid >= 0) enc.lea_rip_reloc(o.r1, sid, add);
                     else { enc.rex(true, o.r1, 0, 0); enc.emit8(0x8D); enc.modrm(0, o.r1, 5); enc.emit32(0); }
@@ -1108,7 +1108,7 @@ static inline bool assemble_mini_funcs_inproc(
         if (!fctx.resolve_all(elf)) return false;
         std::string_view fnm = ((size_t)fd.name_off + fd.name_len <= ssz)
                                    ? std::string_view(sp + fd.name_off, fd.name_len)
-                                   : std::string_view("__gpucc_fn");
+                                   : std::string_view("__hip_cc_fn");
         elf.define_func_sym(fnm, fd.linkage, fd.is_weak, sec_idx, fn_start, fn_end - fn_start);
     }
 
@@ -1142,18 +1142,18 @@ static inline std::string serialize_mini_subset_to_gas(
         uint32_t off = (uint32_t)(packed & 0xFFFFFFFFULL);
         uint32_t len = (uint32_t)(packed >> 32);
         if ((size_t)off + len <= ssz) dst.append(sp + off, len);
-        else dst.append("__gpucc_unk");
+        else dst.append("__hip_cc_unk");
     };
     auto app_mini_reloc = [&](std::string& dst, const IrOp& o) {
         int64_t add = (int32_t)o.aux;
         if (o.r2 == REL_SYM) {
             app_packed_str(dst, o.imm);
         } else if (o.r2 == REL_RODATA) {
-            dst.append("__gpucc_rodata"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_rodata"); add += (int64_t)(uint32_t)o.imm;
         } else if (o.r2 == REL_DATA) {
-            dst.append("__gpucc_data"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_data"); add += (int64_t)(uint32_t)o.imm;
         } else if (o.r2 == REL_BSS) {
-            dst.append("__gpucc_bss"); add += (int64_t)(uint32_t)o.imm;
+            dst.append("__hip_cc_bss"); add += (int64_t)(uint32_t)o.imm;
         } else {
             dst.push_back('0');
         }
@@ -1181,7 +1181,7 @@ static inline std::string serialize_mini_subset_to_gas(
             out.append("\t.section .text,\"ax\",@progbits\n", 31);
         }
         out.append("\t.p2align 4\n", 12);
-        const char* fnm = ((size_t)fd.name_off + fd.name_len <= ssz) ? (sp + fd.name_off) : "__gpucc_fn";
+        const char* fnm = ((size_t)fd.name_off + fd.name_len <= ssz) ? (sp + fd.name_off) : "__hip_cc_fn";
         uint32_t flen = ((size_t)fd.name_off + fd.name_len <= ssz) ? fd.name_len : 10;
         if (fd.linkage == LINK_GLOBAL) {
             out.append(fd.is_weak ? "\t.weak " : "\t.globl ");
