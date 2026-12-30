@@ -145,7 +145,7 @@ enum SymSection : uint8_t {
 };
 
 static constexpr uint32_t MAX_CUSTOM_SECS_TU = 64;
-static constexpr uint32_t MAX_CDATA_ITEMS_TU = 512;
+static constexpr uint32_t MAX_CDATA_ITEMS_TU = 4096;
 
 enum CustomSecKind : uint8_t {
     CSEC_NORMAL = 0,
@@ -324,6 +324,7 @@ struct TuEnv {
     uint8_t         pack_stk[8];
     uint32_t        stack_bytes;    // GPU stack per thread for this run
     uint32_t        overflow;       // bit per TuTable, set when an allocation did not fit
+    uint32_t        deep[4];        // the workers that had too little stack, see tu_too_deep()
 };
 
 inline uint32_t tu_full_tables(const TuEnv& e) {
@@ -337,6 +338,21 @@ inline uint32_t tu_full_tables(const TuEnv& e) {
     if (e.asm_text_used   > e.asm_text_cap)    m |= 1u << TBL_ASM;
     if (e.num_cdata_items > e.max_cdata_items) m |= 1u << TBL_SYMS;
     return m;
+}
+
+// An expression is too deep for the stack. The bit of this worker tells the function that it is compiling, which then runs
+// again with a larger one: see k_find_outgrown(). Two workers rarely have the same bit, and then one function more runs again.
+__device__ __forceinline__ uint32_t tu_worker_bit() { return (blockIdx.x * blockDim.x + threadIdx.x) / 32u % 128u; }
+__device__ __noinline__ static void tu_too_deep(TuEnv& env) {
+    const uint32_t w = tu_worker_bit();
+    atomicOr(&env.deep[w / 32u], 1u << (w % 32u));
+    atomicOr(&env.overflow, 1u << TBL_STACK);
+}
+// Whether this worker was; `forget`: at the end of the function. Atomic, because a core can have an old value in its cache.
+__device__ __forceinline__ bool tu_was_too_deep(const TuEnv& env, bool forget) {
+    const uint32_t w = tu_worker_bit(), bit = 1u << (w % 32u);
+    uint32_t* p = const_cast<uint32_t*>(&env.deep[w / 32u]);
+    return (forget ? atomicAnd(p, ~bit) : atomicOr(p, 0u)) & bit;
 }
 
 // How many times larger than it is each full table would have to be, as far as the file was read.

@@ -123,6 +123,7 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         if (pdesc) pdesc->skel_ir_off = ir_off;
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+        if (tu_was_too_deep(*fc.env, true)) fj.error_code = ERR_NESTING;
         if (fj.error_code != 0) fj.code_off = fc.err_pos; // there is no code; see k_describe_func()
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);

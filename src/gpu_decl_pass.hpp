@@ -467,6 +467,7 @@ __host__ __device__ constexpr uint64_t decl_fnv1a_cstr(const char* s) {
 
 // Remembers the first declaration of the file that can't be compiled; the host reports it.
 __device__ __noinline__ static void tu_decl_error(TuEnv& env, const TokenStreamSoA* ts, uint32_t pos, int32_t code) {
+    if (tu_was_too_deep(env, false)) return; // it will run again
     const uint32_t len = ts->d_len[pos] ? ts->d_len[pos] : 1u;
     if (env.single_threaded) {
         if (env.init_error_len != 0u) return;
@@ -926,7 +927,7 @@ struct ConstEval {
     // Asks for a rerun with a larger stack when this one runs out.
     __device__ __noinline__ bool too_deep() {
         if (!gpu_stack_low(env.stack_bytes)) return false;
-        atomicOr(&env.overflow, 1u << TBL_STACK);
+        tu_too_deep(env);
         failed = true;
         return true;
     }
@@ -3061,7 +3062,7 @@ static __device__ __noinline__ void ensure_type_complete(
     TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth)
 {
     if (tid >= env.max_types) return;
-    if (gpu_stack_low(env.stack_bytes)) { atomicOr(&env.overflow, 1u << TBL_STACK); return; }
+    if (gpu_stack_low(env.stack_bytes)) { tu_too_deep(env); return; }
     TypeRec& t = env.types[tid];
     if (t.kind == TY_ARRAY) {
         ensure_type_complete(env, ts, t.base, dscr, depth + 1);
@@ -3687,7 +3688,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     const LocalTypedefTable* ltabs,
     uint16_t* io_flags, uint16_t* io_align, DeclAttrInfo* io_attr)
 {
-    if (gpu_stack_low(env.stack_bytes)) { atomicOr(&env.overflow, 1u << TBL_STACK); return base_tid; }
+    if (gpu_stack_low(env.stack_bytes)) { tu_too_deep(env); return base_tid; }
     uint16_t df = 0, da = 0;
     uint16_t& rf = io_flags ? *io_flags : df;
     uint16_t& ra = io_align ? *io_align : da;
@@ -4011,6 +4012,7 @@ static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& e
 
 // Remembers the first initializer of the file that can't be compiled; the host reports it.
 __device__ __noinline__ static void tu_init_error(TuEnv& env, const TokCursor& cur) {
+    if (tu_was_too_deep(env, false)) return; // it will run again
     const uint32_t len = cur.tok_len() ? cur.tok_len() : 1u;
     if (env.single_threaded) {
         if (env.init_error_len != 0u) return;
@@ -4223,7 +4225,7 @@ struct GlobalInitEmitter {
     __device__ void touch(uint32_t) {}
     __device__ void skip() { if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE); else skip_init_expr(cur); }
     __device__ void fail() { tu_init_error(env, cur); }
-    __device__ void too_deep() { atomicOr(&env.overflow, 1u << TBL_STACK); }
+    __device__ void too_deep() { tu_too_deep(env); }
 
     __device__ __forceinline__ void put_int(uint32_t off, const TypeRec& t, uint64_t u) {
         if (t.kind == TY_BOOL) u = u != 0;
@@ -4408,7 +4410,7 @@ struct InitExtent {
     __device__ void skip() { if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE); else skip_init_expr(cur); }
     __device__ void touch(uint32_t e) { if (e > end) end = e; }
     __device__ void fail() { tu_init_error(env, cur); }
-    __device__ void too_deep() { atomicOr(&env.overflow, 1u << TBL_STACK); }
+    __device__ void too_deep() { tu_too_deep(env); }
     __device__ void string(const InitChild& c, bool) {
         const TypeRec& t = env.types[c.tid];
         const uint32_t esz = env.types[t.base].size;

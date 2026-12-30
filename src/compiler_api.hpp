@@ -111,6 +111,10 @@ struct CompiledObjResult {
     std::string error;               // set when a file could not be compiled; no objects are written
     uint32_t    error_tu = 0;        // index of that file in the batch
     uint32_t    error_off = UINT32_MAX; // where in the preprocessed text of the batch, if known
+    // Set by the caller if it can compile a file again on its own. Then a few files that need larger tables don't cost the
+    // others a second pass: they are listed in set_aside, and their objects are empty.
+    bool        may_set_aside = false;
+    std::vector<uint32_t> set_aside;
     std::vector<uint8_t> elf_buf;
     uint8_t* pinned_buf = nullptr;   // optional caller-owned hipHostMalloc buffer!
     size_t   pinned_cap = 0;

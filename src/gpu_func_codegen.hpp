@@ -9086,7 +9086,8 @@ struct FuncCompilerT {
         // Restore local_hash[] to all -1 so subsequent compile_function() calls on this worker see a clean table!
         for (uint32_t b = 0; b < 256u; b++) local_hash_ptr[b] = -1;
         end_names();
-        if (par_chunk_abort || has_any_cleanup || a.overflow || err_code != 0 ||
+        const bool deep = tu_was_too_deep(*env, true);
+        if (par_chunk_abort || has_any_cleanup || a.overflow || err_code != 0 || deep ||
             nc > 256u || num_breaks > 256u || num_conts > 128u || num_rets > 128u || num_labels > 128u) {
             res.abort_flag = 1u;
             res.ir_len     = 0;

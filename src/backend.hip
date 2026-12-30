@@ -4874,13 +4874,14 @@ struct TableScale {
             mul[t] *= (t >= TBL_IR && t < TBL_FUNC) ? 2u : 4u;
             while ((float)mul[t] < (float)old * need[t] && mul[t] < max_of(t)) mul[t] *= 2u; // each try costs a whole pass
         }
-        for (float& n : need) n = 0.0f;
         return nullptr;
     }
-    void trace(const char* what, uint32_t full) const {
+    void trace(const char* what, uint32_t full) {
+        const TableScale& s = *this; float need[TBL_COUNT];
+        for (uint32_t t = 0; t < TBL_COUNT; t++) { need[t] = s.need[t]; this->need[t] = 0.0f; }
         if (!getenv("HIP_CC_TRACE")) return;
         for (uint32_t t = 0; t < TBL_COUNT; t++)
-            if (full & (1u << t)) fprintf(stderr, "[TRACE] %s: table of %s was full, retrying with x%u\n", what, TU_TABLE_NAMES[t], mul[t]);
+            if (full & (1u << t)) fprintf(stderr, "[TRACE] %s: table of %s was full (needs %.1f times as much), retrying with x%u\n", what, TU_TABLE_NAMES[t], need[t], mul[t]);
     }
 };
 
@@ -5279,8 +5280,44 @@ __global__ void k_find_outgrown(const FuncJob* d_jobs, uint32_t num_jobs, uint32
         if (i < cap) d_list[i] = j;
     }
 }
-__global__ void k_set_stack_bytes(TuEnv* d_envs, uint32_t num_tus, uint32_t bytes) {
-    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < num_tus; i += gridDim.x * blockDim.x) d_envs[i].stack_bytes = bytes;
+// Before a function is compiled again: the statics that it has put into custom sections are there from the first time.
+// Programs go through such sections as a list, so they become ordinary variables, which are removed because nothing uses them.
+__global__ void k_forget_entries(const FuncJob* d_jobs, const uint32_t* d_list, uint32_t n, TuEnv* d_envs) {
+    if (blockIdx.x >= n) return;
+    const FuncJob& fj = d_jobs[d_list[blockIdx.x]];
+    TuEnv& env = d_envs[fj.tu_id];
+    char own[16] = {'.', 'L', 's'}; // see "unique synthetic name" in the function parser
+    uint32_t len = 3u, unit = 1u;
+    while (fj.sym_id / unit >= 10u) unit *= 10u;
+    for (; unit; unit /= 10u) own[len++] = (char)('0' + fj.sym_id / unit % 10u);
+    own[len++] = '_';
+    const uint32_t items = std::min(env.num_cdata_items, env.max_cdata_items), syms = std::min(env.num_syms, env.max_syms), relocs = std::min(env.num_data_relocs, env.max_data_relocs);
+    for (uint32_t i = threadIdx.x; i < items; i += blockDim.x) {
+        CustomDataItem& it = env.cdata_items[i];
+        if (it.sym_id >= syms || !(env.syms[it.sym_id].name_off & 0x80000000u)) continue;
+        SymRec& s = env.syms[it.sym_id];
+        const char* name = env.synth_names + (s.name_off & 0x7FFFFFFFu);
+        bool mine = s.name_len > len;
+        for (uint32_t c = 0; c < len && mine; c++) mine = name[c] == own[c];
+        if (!mine) continue;
+        const bool data = it.data_off != UINT32_MAX;
+        for (uint32_t k = 0; k < relocs && data; k++) {
+            RelocRec& r = env.data_relocs[k];
+            if (r.src_sec >= SEC_FIRST_CUSTOM && r.offset >= it.data_off && r.offset < it.data_off + it.size) r.src_sec = SEC_DATA;
+        }
+        s.section = data ? SEC_DATA : SEC_BSS;
+        s.marks = 0;
+        it.sec_idx = 0xFFu; // no section
+    }
+}
+// `again`: before the functions run again that didn't have enough
+__global__ void k_set_stack_bytes(TuEnv* d_envs, uint32_t num_tus, uint32_t bytes, bool again) {
+    for (uint32_t i = blockIdx.x * blockDim.x + threadIdx.x; i < num_tus; i += gridDim.x * blockDim.x) {
+        d_envs[i].stack_bytes = bytes;
+        TuEnv& e = d_envs[i];
+        // What is left in `deep` was not in one of these functions: the whole batch has to run again.
+        if (again && !(e.deep[0] | e.deep[1] | e.deep[2] | e.deep[3])) e.overflow &= ~(1u << TBL_STACK);
+    }
 }
 
 // Compiles the batch once; returns the full tables as a TuTable bit mask, in
@@ -5305,20 +5342,22 @@ static uint32_t run_backend_once(
     uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1);
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
-    bool wide_heavy = heavy_tu && (num_tus >= 200);
     static ScaleMemory sizes;
-    const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (wide_heavy ? 4u : 0u);
+    const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (heavy_tu && num_tus >= 32u ? 4u : 0u);
     if (first) scale = sizes.start(kind, num_tus);
-    const uint32_t MAX_TYPES_TU   = scale.mul[TBL_TYPES] * (single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
-    const uint32_t MAX_FIELDS_TU  = scale.mul[TBL_FIELDS] * (single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_PARAMS_TU  = scale.mul[TBL_PARAMS] * (single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_SYMS_TU    = scale.mul[TBL_SYMS] * (single_giant ? 65536 : (wide_heavy ? 40960 : (heavy_tu ? 49152 : 8192)));
-    const uint32_t MAX_RODATA_TU  = scale.mul[TBL_RODATA] * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (192 * 1024) : (256 * 1024)));
-    const uint32_t MAX_DATA_TU    = scale.mul[TBL_DATA] * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
+    // In a large batch, the tables of all files together decide how many files fit into memory. In Linux, the largest file has
+    // 26,000 types, 23,000 fields, 30,000 parameters, 36,000 symbols and about 15,000 functions. One that needs more is set aside.
+    const bool many_heavy = heavy_tu && num_tus >= 32u;
+    const uint32_t MAX_TYPES_TU   = scale.mul[TBL_TYPES] * (single_giant ? 65536 : (many_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_FIELDS_TU  = scale.mul[TBL_FIELDS] * (single_giant ? 131072 : (many_heavy ? 32768 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_PARAMS_TU  = scale.mul[TBL_PARAMS] * (single_giant ? 131072 : (many_heavy ? 40960 : (heavy_tu ? 98304 : 16384)));
+    const uint32_t MAX_SYMS_TU    = scale.mul[TBL_SYMS] * (single_giant ? 65536 : (many_heavy ? 40960 : (heavy_tu ? 49152 : 8192)));
+    const uint32_t MAX_RODATA_TU  = scale.mul[TBL_RODATA] * (single_giant ? (8 * 1024 * 1024) : (many_heavy ? (192 * 1024) : (256 * 1024)));
+    const uint32_t MAX_DATA_TU    = scale.mul[TBL_DATA] * (single_giant ? (8 * 1024 * 1024) : (many_heavy ? (384 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = scale.mul[TBL_DRELOCS] * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
     const uint32_t MAX_SYNTH_TU   = scale.mul[TBL_SYNTH] * (single_giant ? (1024 * 1024) : (64 * 1024));
-    const uint32_t MAX_ASM_TXT_TU = scale.mul[TBL_ASM] * ((compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024));
-    const uint32_t MAX_JOBS_TU    = scale.mul[TBL_JOBS] * (wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
+    const uint32_t MAX_ASM_TXT_TU = scale.mul[TBL_ASM] * ((compile_flags & CF_KERNEL_MODEL) ? (512 * 1024) : (16 * 1024));
+    const uint32_t MAX_JOBS_TU    = scale.mul[TBL_JOBS] * (many_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
     FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
@@ -5532,6 +5571,24 @@ static uint32_t run_backend_once(
             d_deferred, tr ? (d_bumps + 32) : nullptr);
     }
     if (tr) HIP_CHECK(hipEventRecord(de_3i));
+    if (out.may_set_aside) {
+        HIP_CHECK(hipMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
+        std::vector<uint32_t> aside;
+        for (uint32_t t = 0; t < num_tus; t++) if (tu_full_tables(h_envs[t])) aside.push_back(t);
+        if (aside.size() <= 4u && aside.size() * 8u <= num_tus) { // alone, a file takes about a fourth of the time of a second pass
+            for (uint32_t t : aside) {
+                TuEnv& e = h_envs[t];
+                if (tr) for (uint32_t k = 0, full = tu_full_tables(e); k < TBL_COUNT; k++) if (full & (1u << k)) fprintf(stderr, "[TRACE] file %u is set aside: its table of %s was full\n", t, TU_TABLE_NAMES[k]);
+                e.num_types = std::min(e.num_types, e.max_types); e.num_fields = std::min(e.num_fields, e.max_fields); e.num_params = std::min(e.num_params, e.max_params);
+                e.num_syms = e.rodata_size = e.data_size = e.bss_size = e.num_data_relocs = e.synth_used = e.num_custom_secs = e.num_cdata_items = 0u;
+                e.asm_text_used = e.num_top_asms = e.has_real_asm = e.init_error_len = e.overflow = 0u;
+                e.init_error_code = 0;
+                HIP_CHECK(hipMemcpy(d_envs + t, &e, sizeof(e), hipMemcpyHostToDevice));
+                HIP_CHECK(hipMemsetAsync(d_fcnt + t, 0, sizeof(uint32_t))); // no functions
+            }
+            out.set_aside = std::move(aside);
+        }
+    }
     size_t tb = 0;
     HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb, d_fcnt, d_foff, num_tus + 1));
     void* d_tmp = P.prim_tmp.ensure<uint8_t>(tb + 16);
@@ -6080,6 +6137,7 @@ static uint32_t run_backend_once(
                 HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_fb + 1u) >> 1 < main_blocks) ? ((n_fb + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
+                k_forget_entries<<<n_fb, 64>>>(d_jobs, d_par_fallback, n_fb, d_envs);
                 launch_parse(fb_blks, 64u, 2u, d_par_fallback, n_fb);
             }
         }
@@ -6102,7 +6160,7 @@ static uint32_t run_backend_once(
                 if (found[1] & 2u) {
                     stack_mul *= 2u;
                     HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * stack_mul));
-                    k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * stack_mul);
+                    k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * stack_mul, true);
                 }
                 const size_t stride = FuncScratch::stride(table_mul);
                 uint32_t blks = std::min((found[0] + 1u) / 2u, (uint32_t)((1ull << 30) / (2u * stride)));
@@ -6110,6 +6168,7 @@ static uint32_t run_backend_once(
                 d_scratches = (FuncScratch*)P.scratches.ensure<char>(blks * 2u * parse_lpw * stride);
                 if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, blks * 2u * stride / 4u);
                 HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
+                k_forget_entries<<<found[0], 64>>>(d_jobs, d_list, found[0], d_envs);
                 launch_parse(blks, 64u, 2u, d_list, found[0]);
                 if (tr) fprintf(stderr, "[TRACE] %u functions compiled again: tables x%u, stack x%u\n", found[0], table_mul, stack_mul);
             }
@@ -6117,7 +6176,7 @@ static uint32_t run_backend_once(
             d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * parse_lpw * scratch_stride);
             if (stack_mul != scale.mul[TBL_STACK]) {
                 HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
-                k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * scale.mul[TBL_STACK]);
+                k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * scale.mul[TBL_STACK], false);
             }
         }
 
@@ -6134,6 +6193,7 @@ static uint32_t run_backend_once(
                 HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
                 uint32_t fb_blks = ((n_icf_fb + 1u) >> 1 < main_blocks) ? ((n_icf_fb + 1u) >> 1) : main_blocks;
                 if (fb_blks < 1u) fb_blks = 1u;
+                k_forget_entries<<<n_icf_fb, 64>>>(d_jobs, d_icf_fb, n_icf_fb, d_envs);
                 launch_parse(fb_blks, 64u, 2u, d_icf_fb, n_icf_fb);
             }
         }
@@ -6320,6 +6380,26 @@ static uint32_t run_backend_once(
     // Kernel D3: Zero-Divergence 32-Warps/SM x86-64 Lowering!
     // ========================================================
     if (uint32_t full = full_tables()) return full; // function bodies add symbols, types and data too
+    if (tr) {
+        std::vector<uint32_t> first(num_tus + 1u);
+        HIP_CHECK(hipMemcpy(first.data(), d_foff, sizeof(uint32_t) * (num_tus + 1u), hipMemcpyDeviceToHost));
+        fprintf(stderr, "[TRACE] tables, average and most used of what each file has:");
+        auto line = [&](const char* name, auto&& used, uint32_t cap) {
+            uint64_t sum = 0; uint32_t most = 0;
+            for (uint32_t t = 0; t < num_tus; t++) { sum += used(t); most = std::max(most, (uint32_t)used(t)); }
+            fprintf(stderr, " %s %u %u/%u", name, (uint32_t)(sum / num_tus), most, cap);
+        };
+        line("types", [&](uint32_t t) { return h_envs[t].num_types; }, MAX_TYPES_TU);
+        line("fields", [&](uint32_t t) { return h_envs[t].num_fields; }, MAX_FIELDS_TU);
+        line("params", [&](uint32_t t) { return h_envs[t].num_params; }, MAX_PARAMS_TU);
+        line("syms", [&](uint32_t t) { return h_envs[t].num_syms; }, MAX_SYMS_TU);
+        line("rodata", [&](uint32_t t) { return h_envs[t].rodata_size; }, MAX_RODATA_TU);
+        line("data", [&](uint32_t t) { return h_envs[t].data_size; }, MAX_DATA_TU);
+        line("relocs", [&](uint32_t t) { return h_envs[t].num_data_relocs; }, MAX_DRELOC_TU);
+        line("asm", [&](uint32_t t) { return h_envs[t].asm_text_used; }, MAX_ASM_TXT_TU);
+        line("functions", [&](uint32_t t) { return first[t + 1u] - first[t]; }, MAX_JOBS_TU);
+        fprintf(stderr, "\n");
+    }
     if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
     uint32_t ir_used = 0;
     HIP_CHECK(hipMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), hipMemcpyDeviceToHost));

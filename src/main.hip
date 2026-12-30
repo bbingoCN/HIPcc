@@ -386,6 +386,7 @@ struct DaemonState {
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
+    size_t            units_per_batch = 64;
     std::set<std::string> exact_macros; // that -include headers mention: only commands that define these alike are merged
 
     void invalidate_vram_caches() {
@@ -400,6 +401,11 @@ struct DaemonState {
 
     void init_once() {
         hipFree(0);
+        // How many merged commands run as one batch. Every batch waits for its slowest file and function, so larger is faster.
+        // With the headers of Linux, each file needs about 60 MB. The rest is for what doesn't depend on the number, the stack of
+        // the GPU, and the processes that assemble .S files meanwhile.
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) units_per_batch = free_b > (7ULL << 30) ? std::min<size_t>(128, (free_b - (6ULL << 30)) >> 26) : 16;
         HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES));
         (void)gpu_dev_info();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
@@ -423,19 +429,28 @@ struct DaemonState {
         bool critical_low = (!same_giant && num_tus >= 256 && free_b < (4ULL << 30)) ||
                             (!same_giant && free_b < (512ULL << 20)) ||
                             (free_b < (64ULL << 20));
-        if (switching_giant || critical_low) {
-            if (ts.d_src) hipFree(ts.d_src);
-            if (ts.d_kind) {
-                hipFree(ts.d_kind); hipFree(ts.d_off); hipFree(ts.d_len); hipFree(ts.d_val);
-                hipFree(ts.d_flags); hipFree(ts.d_match); hipFree(ts.d_depth);
-                if (ts.d_line) hipFree(ts.d_line);
-            }
-            ts = {}; // zero ALL pointers cleanly (never double-hipFree!)
-            invalidate_vram_caches();
-            gpu_release_backend_pool();
-            gpu_frontend_release_cache();
-        }
+        if (switching_giant || critical_low) release_gpu_pools();
         if (num_tus >= 256) last_big_tus = num_tus;
+    }
+
+    void release_gpu_pools() {
+        if (ts.d_src) hipFree(ts.d_src);
+        if (ts.d_kind) {
+            hipFree(ts.d_kind); hipFree(ts.d_off); hipFree(ts.d_len); hipFree(ts.d_val);
+            hipFree(ts.d_flags); hipFree(ts.d_match); hipFree(ts.d_depth);
+            if (ts.d_line) hipFree(ts.d_line);
+        }
+        ts = {}; // zero ALL pointers cleanly (never double-hipFree!)
+        invalidate_vram_caches();
+        gpu_release_backend_pool();
+        gpu_frontend_release_cache();
+    }
+
+    // Other programs need the memory of the card, too: a build of Linux assembles its symbol table in a process of its own
+    // while this one waits. The buffers of small projects stay, so that the next command starts faster.
+    void release_if_much() {
+        size_t free_b = 0, total_b = 0;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess && free_b < total_b / 2) release_gpu_pools();
     }
 
     TuDesc* ensure_d_tus(size_t n) {
@@ -1189,6 +1204,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
 
         obj_out = CompiledObjResult{};
+        obj_out.may_set_aside = units && w_count > 1;
         if (daemon) {
             obj_out.pinned_buf = h_pinned[slot];
             obj_out.pinned_cap = h_pinned_cap;
@@ -1238,8 +1254,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
         sink.dir_fd = (opt.inputs.size() == 1 && !opt.out_file.empty()) || units ? -1 : out_dir_fd;
-        auto report_units = [&opt, ids = [&] { std::vector<std::pair<uint32_t, uint32_t>> v; if (units) for (uint32_t m : members) v.push_back({m, wave_order[m]}); return v; }()](bool ok) {
-            for (const auto& [output, id] : ids) {
+        auto report_units = [&opt, ids = [&] { std::vector<std::pair<uint32_t, uint32_t>> v; if (units) for (uint32_t m : members) v.push_back({m, wave_order[m]}); return v; }(), aside = obj_out.set_aside](bool written) {
+            for (uint32_t i = 0; i < ids.size(); i++) {
+                const auto [output, id] = ids[i];
+                const bool ok = written && std::find(aside.begin(), aside.end(), i) == aside.end();
                 if (ok) OutputGuard::finished[output] = 1;
                 opt.unit_done(id, ok);
             }
@@ -1644,7 +1662,7 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
     all.dep_file.clear();
     all.dep_targets.clear();
     all.deps = false;
-    all.batch_size = 64;
+    all.batch_size = daemon.units_per_batch;
     if (const char* e = getenv("HIP_CC_UNITS")) all.batch_size = std::max(1, atoi(e));
     // The directories at the start that all have, and the macros that all define alike, are shared.
     size_t common = all.inc_dirs.size();
@@ -1790,7 +1808,12 @@ static int run_daemon_server(const std::string& sock_path) {
         lap();
         {
             std::unique_lock<std::mutex> g(mtx);
-            arrived.wait(g, [&] { return !queue.empty(); });
+            if (!arrived.wait_for(g, std::chrono::milliseconds(500), [&] { return !queue.empty(); })) {
+                g.unlock();
+                daemon.release_if_much();
+                g.lock();
+                arrived.wait(g, [&] { return !queue.empty(); });
+            }
             // `make -j` starts many commands at once. As long as more keep coming, it pays to wait for them.
             for (size_t seen = 0; queue.size() > seen && !stopping && queue.size() < 4096u && queue.back()->may_merge(); ) {
                 const auto quiet = std::chrono::milliseconds(seen == 0 && queue.size() == 1 ? 2 : 25);

@@ -289,7 +289,7 @@ struct StaticEval {
     __device__ __noinline__ StaticVal unary(int depth) {
         if (failed) return integer(0, TID_I32);
         if (gpu_stack_low(env.stack_bytes)) {
-            atomicOr(&env.overflow, 1u << TBL_STACK);
+            tu_too_deep(env);
             return fail();
         }
         const uint8_t k = cur.kind();

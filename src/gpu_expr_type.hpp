@@ -102,7 +102,7 @@ struct ExprTyper {
 
     __device__ __noinline__ uint32_t unary(int depth) {
         if (failed) return TID_I32;
-        if (gpu_stack_low(env.stack_bytes)) { atomicOr(&env.overflow, 1u << TBL_STACK); return fail(); }
+        if (gpu_stack_low(env.stack_bytes)) { tu_too_deep(env); return fail(); }
         const uint8_t k = cur.kind();
         switch (k) {
             case TK_EXTENSION: cur.pos++; return unary(depth + 1);
@@ -207,7 +207,7 @@ struct ExprTyper {
         cur.match(TK_SEMI);
     }
     __device__ __noinline__ void skip_statement() {
-        if (gpu_stack_low(env.stack_bytes)) { atomicOr(&env.overflow, 1u << TBL_STACK); fail(); cur.pos = cur.end; return; }
+        if (gpu_stack_low(env.stack_bytes)) { tu_too_deep(env); fail(); cur.pos = cur.end; return; }
         const uint8_t k = cur.kind();
         if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
         if (k == TK_IF || k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
@@ -260,7 +260,7 @@ struct ExprTyper {
     // to those of the function, for as long as this takes.
     __device__ __noinline__ uint32_t statement_expr(int depth) {
         LocalNames* ln = LocalNames::of(cur);
-        if (!ln || gpu_stack_low(env.stack_bytes)) { if (ln) atomicOr(&env.overflow, 1u << TBL_STACK); return fail(); }
+        if (!ln || gpu_stack_low(env.stack_bytes)) { if (ln) tu_too_deep(env); return fail(); }
         const uint32_t vars = *ln->num_locals, tags = ln->num_tags, block = ln->block_tags;
         const LocalTypedefTable* const outer = ltabs;
         const LocalTypedefTable own = ln->table();
