@@ -36,7 +36,7 @@ struct MiniFuncDesc {
     uint8_t  is_weak;
     uint8_t  used_callee_mask;
     uint8_t  pad;
-    int32_t  callee_save_base;
+    int32_t  callee_slot[5]; // see IrFuncMeta
 };
 
 struct MiniAliasDesc {
@@ -249,7 +249,6 @@ struct HostX64Enc {
 // Assembles one file's functions and top-level asm into `obj`. On failure returns false with the reason in `error`.
 static inline bool assemble_tu(const MiniGasWavePack& pack, const MiniTuSlice& sl, std::vector<uint8_t>& obj, host_elf::AsmSymbols& syms, std::string& error)
 {
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     using namespace x86as;
     const std::string_view strs(pack.strs.data(), pack.strs.size()), asms(pack.asms.data(), pack.asms.size());
     auto slice = [](std::string_view s, uint64_t off, uint64_t len) { return off + len <= s.size() ? s.substr(off, len) : std::string_view(); };
@@ -309,30 +308,14 @@ static inline bool assemble_tu(const MiniGasWavePack& pack, const MiniTuSlice& s
                 case IR_UD2: enc.ud2(); break;
                 case IR_RET: enc.ret(); break;
                 case IR_LEAVE:
-                    if (fd.used_callee_mask) {
-                        int slot = 0;
-                        for (int r = 0; r < 5; r++) {
-                            if (fd.used_callee_mask & (1u << r)) {
-                                enc.mov_rm64(CALLEE_REGS[r], RBP, fd.callee_save_base - slot * 8);
-                                slot++;
-                            }
-                        }
-                    }
+                    for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) if (fd.used_callee_mask >> r & 1u) enc.mov_rm64(callee_saved(r), RBP, fd.callee_slot[r]);
                     enc.leave();
                     break;
                 case IR_PROLOGUE_SUB_RSP:
                     if (o.imm != 0) {
                         enc.rex(true, 0, 0, RSP); enc.emit8(0x81); enc.modrm(3, 5, RSP); enc.emit32((uint32_t)o.imm);
                     }
-                    if (fd.used_callee_mask) {
-                        int slot = 0;
-                        for (int r = 0; r < 5; r++) {
-                            if (fd.used_callee_mask & (1u << r)) {
-                                enc.mov_mr64(RBP, fd.callee_save_base - slot * 8, CALLEE_REGS[r]);
-                                slot++;
-                            }
-                        }
-                    }
+                    for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) if (fd.used_callee_mask >> r & 1u) enc.mov_mr64(RBP, fd.callee_slot[r], callee_saved(r));
                     break;
                 case IR_PUSH: enc.push(o.r1); break;
                 case IR_POP:  enc.pop(o.r1); break;

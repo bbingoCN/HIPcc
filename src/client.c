@@ -19,7 +19,7 @@ static const char *const ENV_KEYS[] = {
     "HIP_CC_NO_PCH",
     "HIP_CC_MAX_PCHS",
     "HIP_CC_OPTIMIZE",
-    "HIP_CC_KEEP_ASM",
+    "HIP_CC_OPT_LIMIT", "HIP_CC_KEEP_ASM",
     "HIP_CC_NO_INPROC_ASM",
     "HIP_CC_NO_TAIL_SCHED",
     "HIP_CC_DISK_THREADS",

@@ -70,9 +70,9 @@ enum IrOpcode : uint8_t {
     IR_PROLOGUE_SUB_RSP,
     // Inline assembly & symbolic C labels for asm goto
     IR_ASM_BARRIER,
-    IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text
+    IR_INLINE_ASM,   // imm = ((uint64_t)len << 32) | off in env.asm_text, r2 = the callee-saved registers that it changes, see CALLEE_SAVED
     IR_CLABEL,       // imm = ((uint64_t)len << 32) | off in ts.d_src
-    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!)
+    IR_RAW_BYTES,    // r1 = len (1..8), imm = packed LE machine bytes (Tier-1 GPU inline asm!), r2 as above
     // Like IR_RAW_BYTES, but from the compiler itself: touches no callee-saved register, and reaches
     // stack slots only through an address made by IR_LEA. Functions with it are still optimized.
     IR_CODE_BYTES,
@@ -83,6 +83,11 @@ enum IrOpcode : uint8_t {
     IR_ASM_SYM,      // the asm before it uses the symbol imm
     IR_FRESH         // the aux bytes of the frame at imm are for something new now: nobody has their address
 };
+
+// Bit k of a mask stands for CALLEE_SAVED[k].
+__host__ __device__ __forceinline__ uint8_t callee_saved(uint32_t k) { return k == 0u ? RBX : (uint8_t)(R12 + k - 1u); }
+static constexpr uint32_t NUM_CALLEE_SAVED = 5u;
+__host__ __device__ __forceinline__ bool is_callee_saved(uint8_t r) { return r == RBX || (r >= R12 && r <= R15); }
 
 // Of IR_LEA: anything may happen to the object from here on (a volatile one).
 static constexpr uint8_t IRF_ESCAPES = 0x40;
@@ -181,8 +186,8 @@ struct X64IrRec {
     // address that is left in another register does not get out.
     static constexpr uint32_t INPUTS_KNOWN = IR_INPUTS_KNOWN, ONLY_ONCE = IR_ONLY_ONCE; // ONLY_ONCE: a copy of it would not work
     __device__ __forceinline__ void own_address() { emit_ir(IR_CODE_BYTES, 7, 0, 0x058D48ull, INPUTS_KNOWN | ONLY_ONCE); } // lea 0(%rip), %rax
-    __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len, uint32_t inputs) {
-        emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off, inputs | INPUTS_KNOWN);
+    __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len, uint32_t inputs, uint8_t changed) {
+        emit_ir(IR_INLINE_ASM, 0, changed, ((uint64_t)len << 32) | (uint64_t)off, inputs | INPUTS_KNOWN);
     }
     // The value of the register becomes unknown to the optimizer.
     __device__ __forceinline__ void hide(uint8_t r) { emit_ir(IR_CODE_BYTES, 0, 0, 0, (1u << r) | INPUTS_KNOWN); }
@@ -369,13 +374,13 @@ struct X64IrRec {
     __device__ __forceinline__ void cvtsi2ss64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SS64, d, s); }
     __device__ __forceinline__ void cvttsd2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSD2SI64, d, s); }
     __device__ __forceinline__ void cvttss2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSS2SI64, d, s); }
-    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n, uint32_t inputs) {
+    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n, uint32_t inputs, uint8_t changed) {
         uint8_t p = 0;
         while (p < n) {
             uint8_t chunk = (n - p > 8) ? 8 : (n - p);
             uint64_t v = 0;
             for (uint8_t k = 0; k < chunk; k++) v |= ((uint64_t)b[p + k]) << (k * 8);
-            emit_ir(IR_RAW_BYTES, chunk, 0, v, inputs | INPUTS_KNOWN);
+            emit_ir(IR_RAW_BYTES, chunk, changed, v, inputs | INPUTS_KNOWN);
             p += chunk;
         }
     }
@@ -387,8 +392,8 @@ struct X64IrRec {
 struct IrFuncMeta {
     uint32_t ir_off;
     uint32_t ir_len;
-    uint8_t  used_callee_mask; // bit 0=RBX, 1=R12, 2=R13, 3=R14, 4=R15
-    int32_t  callee_save_base; // negative rbp offset where callee-saved regs are stored
+    uint8_t  used_callee_mask; // see callee_saved()
+    int32_t  callee_slot[5];   // where each of them is saved, from %rbp
 };
 
 __device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
@@ -444,6 +449,7 @@ __device__ inline void opt_regalloc_warp(
     const char* __restrict__ d_src,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
+    uint32_t opt_limit, // see HIP_CC_OPT_LIMIT
     OptTraceRec* __restrict__ d_opt_tr = nullptr)
 {
     if (d_jobs[jid].func_flags & 512u) return; // FJ_ICF_DUP: canonical representative optimizes shared IR!
@@ -464,14 +470,15 @@ __device__ inline void opt_regalloc_warp(
     }
     if (lane == 0) { ws.n_leas = 0u; ws.lea_ovf = 0u; ws.ht_count = 0u; }
 
-    // Step 0a (32-lane coalesced): clear flags, detect inline-asm/barrier AND setjmp!
+    // Step 0a (32-lane coalesced): clear flags, detect setjmp and the registers that asm changes. An asm saves and
+    // restores those, but its outputs are stored in between, so a variable can't be in one of them.
     const TuEnv& env = d_envs[d_jobs[jid].tu_id];
-    uint32_t my_asm = 0u, my_sj = 0u;
+    uint32_t my_taken = 0u, my_sj = 0u;
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
         uint8_t op = ops[i].op;
         ops[i].flags &= 0x30u; // preserve segment prefix bits (4..5)!
-        if (op == IR_INLINE_ASM || op == IR_ASM_BARRIER || op == IR_RAW_BYTES) my_asm = 1u;
+        if (op == IR_INLINE_ASM || op == IR_RAW_BYTES) my_taken |= ops[i].r2;
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {
@@ -479,7 +486,9 @@ __device__ inline void opt_regalloc_warp(
             }
         }
     }
-    bool has_asm    = (__any_sync(0xFFFFFFFFu, my_asm) != 0);
+    for (int off = 16; off > 0; off >>= 1) my_taken |= __shfl_xor_sync(0xFFFFFFFFu, my_taken, off);
+    const uint32_t taken = my_taken;
+    const bool left_out = d_jobs[jid].sym_id < nsyms && (uint32_t)(env.syms[d_jobs[jid].sym_id].name_hash % 1000000u) >= opt_limit;
     bool has_setjmp = (__any_sync(0xFFFFFFFFu, my_sj) != 0);
     __syncwarp();
 
@@ -489,7 +498,7 @@ __device__ inline void opt_regalloc_warp(
         if (op == IR_JMP || op == IR_JCC) {
             uint32_t tgt = (uint32_t)ops[i].imm;
             if (tgt < n) ops[tgt].flags |= 1u;
-            if (!has_asm && !has_setjmp && tgt < i && i - tgt <= 2048u) {
+            if (!left_out && !has_setjmp && tgt < i && i - tgt <= 2048u) {
                 uint32_t b0 = tgt >> 6;
                 uint32_t b1 = i >> 6;
                 if (b1 >= 2048u) b1 = 2047u;
@@ -500,7 +509,7 @@ __device__ inline void opt_regalloc_warp(
         }
     }
     __syncwarp();
-    if (has_asm) return;
+    if (left_out) return;
 
     // Partition [0, n) into L1-friendly tiled chunks (256 ops/lane per tile = 128 KB/tile!) for Step 1 & Step 3
     auto is_tgt_c = [&](uint32_t idx) -> bool { return (ops[idx].flags & 1u) != 0; };
@@ -690,8 +699,8 @@ __device__ inline void opt_regalloc_warp(
         if (op == IR_LEA && o.r2 == RBP) {
             req_k = 255;
             lea_sp = o.aux ? (int32_t)o.aux : 1024;
-        } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = 1;
-        else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = 1;
+        } else if (op == IR_MOV_RM64 && o.r2 == RBP) req_k = is_callee_saved(o.r1) ? 255 : 1; // what an asm saves stays on the stack, where
+        else if (op == IR_MOV_MR64 && o.r1 == RBP) req_k = is_callee_saved(o.r2) ? 255 : 1;   // objtool looks for it
         else if (op == IR_MOVSXD_RM && o.r2 == RBP) req_k = 2;
         else if (op == IR_MOV_RM32 && o.r2 == RBP) req_k = 3;
         else if (op == IR_MOV_MR32 && o.r1 == RBP) req_k = 4;
@@ -828,13 +837,14 @@ __device__ inline void opt_regalloc_warp(
     __syncwarp();
 
     uint64_t t_s2rew = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
-    // Step 2C (32-lane warp reduction): Pick top 5 hottest eligible locals -> RBX, R12, R13, R14, R15!
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
-    int32_t prom_disp[5];
-    uint8_t prom_kind[5];
+    // Step 2C (32-lane warp reduction): Pick the hottest eligible locals, one for each register that is free
+    int32_t prom_disp[NUM_CALLEE_SAVED];
+    uint8_t prom_kind[NUM_CALLEE_SAVED], prom_reg[NUM_CALLEE_SAVED];
     int nprom = 0;
+    uint32_t prom_mask = 0u;
 
-    for (int r = 0; r < 5; r++) {
+    for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) {
+        if (taken >> r & 1u) continue;
         uint32_t best_u = 1u; // require >=2 uses
         int32_t  best_s = -1;
         for (uint32_t s = lane; s < 256u; s += 32u) {
@@ -860,6 +870,8 @@ __device__ inline void opt_regalloc_warp(
         if (best_s < 0) break;
         prom_disp[nprom] = ws.ht_disp[best_s];
         prom_kind[nprom] = (uint8_t)(ws.ht_state[best_s] >> 24);
+        prom_reg[nprom] = callee_saved(r);
+        prom_mask |= 1u << r;
         if (lane == 0) ws.ht_state[best_s] = (254u << 24);
         __syncwarp();
         nprom++;
@@ -887,10 +899,14 @@ __device__ inline void opt_regalloc_warp(
         for (uint32_t i = 0; i < 8u && i < n; i++) {
             if (ops[i].op == IR_PROLOGUE_SUB_RSP) {
                 uint32_t orig_frame = (uint32_t)ops[i].imm;
-                uint32_t save_bytes = ((uint32_t)nprom * 8u + 15u) & ~15u;
-                ops[i].imm = orig_frame + save_bytes;
-                fm.callee_save_base = -(int32_t)(orig_frame + 8);
-                used_mask = (1u << nprom) - 1u;
+                // A register is saved where its variable was, if there is room: the stack of a kernel is small.
+                uint32_t more = 0u;
+                for (int k = 0; k < nprom; k++) {
+                    const uint32_t reg = prom_reg[k] == RBX ? 0u : (uint32_t)(prom_reg[k] - R12) + 1u;
+                    fm.callee_slot[reg] = prom_kind[k] == 1u ? prom_disp[k] : -(int32_t)(orig_frame + (more += 8u));
+                }
+                ops[i].imm = orig_frame + ((more + 15u) & ~15u);
+                used_mask = prom_mask;
                 fm.used_callee_mask = (uint8_t)used_mask;
                 break;
             }
@@ -908,7 +924,7 @@ __device__ inline void opt_regalloc_warp(
             int32_t d = (int32_t)(int64_t)o.imm;
             for (int r = 0; r < nprom; r++) {
                 if (prom_disp[r] == d) {
-                    uint8_t preg = CALLEE_REGS[r];
+                    uint8_t preg = prom_reg[r];
                     if (op == IR_MOV_RM64) ops[i] = {IR_MOV_RR64, o.r1, preg, o.flags, 0, 0};
                     else if (op == IR_MOVSXD_RM) ops[i] = {IR_MOVSXD_RR, o.r1, preg, o.flags, 0, 0};
                     else ops[i] = {IR_MOV_RR32, o.r1, preg, o.flags, 0, 0};
@@ -919,7 +935,7 @@ __device__ inline void opt_regalloc_warp(
             int32_t d = (int32_t)(int64_t)o.imm;
             for (int r = 0; r < nprom; r++) {
                 if (prom_disp[r] == d) {
-                    uint8_t preg = CALLEE_REGS[r];
+                    uint8_t preg = prom_reg[r];
                     if (op == IR_MOV_MR64) ops[i] = {IR_MOV_RR64, preg, o.r2, o.flags, 0, 0};
                     else if (prom_kind[r] == 2) ops[i] = {IR_MOVSXD_RR, preg, o.r2, o.flags, 0, 0};
                     else ops[i] = {IR_MOV_RR32, preg, o.r2, o.flags, 0, 0};
@@ -932,9 +948,7 @@ __device__ inline void opt_regalloc_warp(
 
     uint64_t t_s3 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
     // Step 3 (32-lane L1-tiled chunk-parallel): Post-RegAlloc Peephole Pass!
-    auto is_prom_reg = [](uint8_t r) -> bool {
-        return r == RBX || r == R12 || r == R13 || r == R14 || r == R15;
-    };
+    auto is_prom_reg = [](uint8_t r) -> bool { return is_callee_saved(r); };
     auto is_load_from_prom = [&](const IrOp& o) -> bool {
         return (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) &&
                o.r1 == RAX && is_prom_reg(o.r2);
@@ -1036,7 +1050,6 @@ __device__ inline void opt_regalloc_warp(
 // Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering!
 // ============================================================
 __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& fm, X64Asm& a) {
-    static const uint8_t CALLEE_REGS[5] = {RBX, R12, R13, R14, R15};
     switch (o.op) {
             case IR_NOP:
             case IR_ASM_BARRIER:
@@ -1054,15 +1067,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
             case IR_RET: a.ret(); break;
             case IR_LEAVE:
                 // Restore callee-saved registers before `leave; ret`!
-                if (fm.used_callee_mask) {
-                    int slot = 0;
-                    for (int r = 0; r < 5; r++) {
-                        if (fm.used_callee_mask & (1u << r)) {
-                            a.mov_rm64(CALLEE_REGS[r], RBP, fm.callee_save_base - slot * 8);
-                            slot++;
-                        }
-                    }
-                }
+                for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) if (fm.used_callee_mask >> r & 1u) a.mov_rm64(callee_saved(r), RBP, fm.callee_slot[r]);
                 a.leave();
                 break;
             case IR_PROLOGUE_SUB_RSP:
@@ -1070,15 +1075,7 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
                     a.rex(true, 0, 0, RSP); a.emit8(0x81); a.modrm(3, 5, RSP); a.emit32((uint32_t)o.imm);
                 }
                 // Save callee-saved registers right after allocating stack frame!
-                if (fm.used_callee_mask) {
-                    int slot = 0;
-                    for (int r = 0; r < 5; r++) {
-                        if (fm.used_callee_mask & (1u << r)) {
-                            a.mov_mr64(RBP, fm.callee_save_base - slot * 8, CALLEE_REGS[r]);
-                            slot++;
-                        }
-                    }
-                }
+                for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) if (fm.used_callee_mask >> r & 1u) a.mov_mr64(RBP, fm.callee_slot[r], callee_saved(r));
                 break;
             case IR_PUSH: a.push(o.r1); break;
             case IR_POP:  a.pop(o.r1); break;

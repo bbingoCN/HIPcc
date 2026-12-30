@@ -7261,6 +7261,8 @@ struct FuncCompilerT {
         // 5. Save any callee-saved registers used or clobbered by this asm block into [rbp - slot] (RSP untouched!)
         static const uint8_t CALLEE_R[5] = {RBX, R12, R13, R14, R15};
         uint32_t touch_mask = used_regs | clobber_mask;
+        uint8_t changed = 0; // see callee_saved()
+        for (int r = 0; r < 5; r++) if (touch_mask >> CALLEE_R[r] & 1u) changed |= (uint8_t)(1u << r);
         int32_t csave_slot[5] = {0, 0, 0, 0, 0};
         for (int r = 0; r < 5; r++) {
             if (touch_mask & (1u << CALLEE_R[r])) {
@@ -7791,15 +7793,15 @@ struct FuncCompilerT {
         uint8_t raw_b[16]; uint8_t raw_len = 0;
         if (long_off != UINT32_MAX) {
             inst[ipos] = '\0';
-            a.inline_asm(long_off, ipos, inputs);
+            a.inline_asm(long_off, ipos, inputs, changed);
         } else if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
-            if (raw_len > 0) a.raw_bytes(raw_b, raw_len, inputs);
+            if (raw_len > 0) a.raw_bytes(raw_b, raw_len, inputs, changed);
         } else {
             uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1);
             if (aoff != UINT32_MAX) {
                 for (uint32_t k = 0; k < ipos; k++) env->asm_text[aoff + k] = inst[k];
                 env->asm_text[aoff + ipos] = '\0';
-                a.inline_asm(aoff, ipos, inputs);
+                a.inline_asm(aoff, ipos, inputs, changed);
             }
         }
         uint32_t edge_of[MAX_ASM_OPS];

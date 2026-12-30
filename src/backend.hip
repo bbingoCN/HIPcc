@@ -24,6 +24,7 @@ __global__ void k_opt_regalloc(
     uint32_t* __restrict__ d_next_job,
     IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
+    uint32_t opt_limit,
     OptTraceRec* __restrict__ d_opt_tr = nullptr)
 {
     __shared__ OptWarpSmem s_warps[4];
@@ -36,7 +37,7 @@ __global__ void k_opt_regalloc(
         slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
+        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, opt_limit, d_opt_tr);
     }
 }
 
@@ -2820,7 +2821,7 @@ __global__ void k_icf_scatter_code(
         fj.code_len    = cj.code_len;
         fj.error_code  = cj.error_code;
         d_meta[jid].used_callee_mask = d_meta[cid].used_callee_mask;
-        d_meta[jid].callee_save_base = d_meta[cid].callee_save_base;
+        for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) d_meta[jid].callee_slot[r] = d_meta[cid].callee_slot[r];
         if (d_icf_ok[cid] == 2u && cj.reloc_count > 0u) {
             uint32_t roff = atomicAdd(d_reloc_bump, cj.reloc_count);
             if (roff + cj.reloc_count <= reloc_arena_cap) {
@@ -4744,7 +4745,7 @@ __global__ void k_mini_gas_pack(
         fd.linkage          = link;
         fd.is_weak          = weak;
         fd.used_callee_mask = fm.used_callee_mask;
-        fd.callee_save_base = fm.callee_save_base;
+        for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) fd.callee_slot[r] = fm.callee_slot[r];
         d_funcs[my_fpos] = fd;
     }
 
@@ -6289,8 +6290,11 @@ static uint32_t run_backend_once(
     if (tr) HIP_CHECK(hipMemsetAsync(d_otr, 0, sizeof(OptTraceRec)));
     HIP_CHECK(hipEventRecord(P.ev0));
     if (total_funcs > 0) {
+        // To find the function that this breaks: with HIP_CC_OPT_LIMIT=n, only names whose hash modulo a million is below n
+        // take part. That is the same for all files, so a whole kernel can be narrowed down by halving n.
+        const char* limit = getenv("HIP_CC_OPT_LIMIT");
         k_opt_regalloc<<<warp_blocks, 128>>>(
-            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, d_otr);
+            d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, limit ? (uint32_t)strtoul(limit, nullptr, 10) : UINT32_MAX, d_otr);
     }
     HIP_CHECK(hipEventRecord(P.ev1));
     HIP_CHECK(hipEventSynchronize(P.ev1));
