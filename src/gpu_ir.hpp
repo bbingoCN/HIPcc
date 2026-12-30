@@ -533,13 +533,13 @@ __device__ inline void opt_regalloc_warp(
     uint64_t t_s1 = (d_opt_tr && lane == 0) ? clock64() : 0ULL;
 
     // Steps 1 and 3 count on it that nothing reads RAX, RCX and RDX after certain ops. FlowPass, which does all this and
-    // more in functions that are optimized, lets values stay there.
-    const bool optimized = (env.compile_flags & CF_OPTIMIZE) != 0u;
+    // more when it rewrites code, lets values stay there.
+    const bool rewritten = (env.compile_flags & CF_REWRITE) != 0u;
 
     // Step 1 (32-lane L1-tiled chunk-parallel): Peephole Push/Pop & Assignment Fusion + Compare-Branch Fusion!
     uint32_t tile_stride = (n < 256u) ? n : (32u * 256u);
     uint32_t lane_chunk  = (n < 256u) ? n : 256u;
-    for (uint32_t tbase = 0; tbase < n && !optimized; tbase += tile_stride) {
+    for (uint32_t tbase = 0; tbase < n && !rewritten; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {
@@ -974,7 +974,7 @@ __device__ inline void opt_regalloc_warp(
         return (o.op == IR_MOV_RR64 || o.op == IR_MOV_RR32 || o.op == IR_MOVSXD_RR) &&
                o.r1 == RAX && is_prom_reg(o.r2);
     };
-    for (uint32_t tbase = 0; tbase < n && !optimized; tbase += tile_stride) {
+    for (uint32_t tbase = 0; tbase < n && !rewritten; tbase += tile_stride) {
         uint32_t c_s = (n < 256u) ? (lane == 0u ? 0u : n) : (tbase + lane * lane_chunk);
         uint32_t c_e = (c_s + lane_chunk < n) ? (c_s + lane_chunk) : n;
         for (uint32_t i = c_s; i < c_e; i++) {

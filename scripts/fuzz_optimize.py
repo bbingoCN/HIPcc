@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Random programs for the optimizer: with it, without it and with clang they must print the same.
+"""Random programs for the optimizer: without it, with -O1, with -O2 and with clang they must print the same.
 
 They are made of what is hard for the assignment of registers: many variables in use at once, some of them with
 their address taken, volatile or narrow, loops, goto, switch, setjmp, calls and a lot of inline assembly.
@@ -297,7 +297,7 @@ def run(job):
 if __name__ == "__main__":
     t0 = time.time()
     seeds = list(range(first, first + count))
-    variants = {"plain": {"HIP_CC_OPTIMIZE": "0"}, "optimized": {"HIP_CC_OPTIMIZE": "1"}}
+    variants = ["O0", "O1", "O2"]
     for v in variants:
         os.makedirs(f"{d}/{v}", exist_ok=True)
         for s in seeds:
@@ -308,8 +308,8 @@ if __name__ == "__main__":
         good = [s for s in seeds if ref[s][0] and ref[s][0][0] == 0]
         t1 = time.time()
         messages = {}
-        for v, env in variants.items():
-            rc, _, messages[v] = sh([compiler, "--outdir", v, *[f"{s}.c" for s in good]], 100, **env)
+        for v in variants:
+            rc, _, messages[v] = sh([compiler, "-" + v, "--outdir", v, *[f"{s}.c" for s in good]], 100)
         t2 = time.time()
         jobs = [(s, v) for s in good for v in variants]
         got = dict(zip(jobs, ex.map(run, jobs)))

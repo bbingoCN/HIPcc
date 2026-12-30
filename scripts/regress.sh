@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Runs the two collections of small programs that HIPcc once compiled wrongly.
 #   tests/regress  checks itself: main returns 0, the number of the failed check, or 98 if it never got to the end.
-#                  Runs twice, the second time with the optimizer that kernels are compiled with
+#                  Runs three times: without optimization, with -O1 and with -O2
 #   tests/compare  has to print the same as when gcc compiles it
 # usage: regress.sh [name pattern]   (HIP_CC and HIP_LD pick the tools)
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
-G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/o $d/b $d/ref; find $d -type f -delete
+G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/o1 $d/o2 $d/b $d/ref; find $d -type f -delete
 # Known gaps. They have to stay errors, not turn into wrong code.
 errors=' d08_complex d10_nested_function '
 # A `const` on the pointed-to type is not part of a type yet.
@@ -17,10 +17,10 @@ fail=0 pass=0
 ok() { pass=$((pass + 1)); }; bad() { echo "FAIL $*"; fail=1; }
 a=($(ls tests/regress/*"${1:-}"*.c 2>/dev/null)); b=($(ls tests/compare/*"${1:-}"*.c 2>/dev/null))
 [ ${#a[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/a "${a[@]}" > $d/a.log 2>&1
-[ ${#a[@]} -gt 0 ] && HIP_CC_OPTIMIZE=1 timeout 60 "$G" --outdir $d/o "${a[@]}" > $d/o.log 2>&1
+for o in 1 2; do [ ${#a[@]} -gt 0 ] && timeout 60 "$G" -O$o --outdir $d/o$o "${a[@]}" > $d/o$o.log 2>&1; done
 [ ${#b[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/b "${b[@]}" > $d/b.log 2>&1
 for f in "${b[@]}"; do n=$(basename "$f" .c); echo "$f $n"; done | xargs -P"$(nproc)" -L1 bash -c 'cc -w -O0 $0 -o build/regress/ref/$1 -lm 2> /dev/null'
-for v in a o; do for f in "${a[@]}"; do n=$(basename "$f" .c); as=$n; [ $v = o ] && as="$n, optimized"
+for v in a o1 o2; do for f in "${a[@]}"; do n=$(basename "$f" .c); as=$n; [ $v = a ] || as="$n, -O${v#o}"
     [ $v = a ] && [[ $optimized_only == *" $n "* ]] && continue
     if [[ $errors == *" $n "* ]]; then [ -e $d/$v/$n.o ] && bad "$as: compiles, but is expected to be an error" || ok; continue; fi
     [ -e $d/$v/$n.o ] || { bad "$as: $(grep -m1 "$n" $d/$v.log)"; continue; }

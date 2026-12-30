@@ -5855,6 +5855,11 @@ static uint32_t run_backend_once(
 
     IrOp*       d_ir_arena = P.ir_arena.ensure<IrOp>(IR_ARENA_CAP);
     IrFuncMeta* d_meta     = P.meta.ensure<IrFuncMeta>(job_alloc);
+    auto ir_finish = [&]() {
+        HIP_CHECK(hipMemsetAsync(d_bumps + 6, 0, sizeof(uint32_t)));
+        const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u)); // as for k_ir_optimize
+        k_ir_finish<<<blocks, 64>>>(d_jobs, d_envs, total_funcs, opt_limit, d_ir_arena, d_meta, d_bumps + 6, P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES));
+    };
     HIP_CHECK(hipMemsetAsync(d_bumps, 0, sizeof(uint32_t) * 6));
     HIP_CHECK(hipMemsetAsync(d_bumps + 9, 0, sizeof(uint32_t)));
 
@@ -6143,8 +6148,8 @@ static uint32_t run_backend_once(
         }
         if (tr) HIP_CHECK(hipEventRecord(pe_st));
 
-        // 5d. Copy small functions into their callers, and remove the code that can't run or whose result is unused.
-        // Linux only links after that. It takes time, so other programs go without it, see main.hip.
+        // 5d. Copy functions into their callers, and remove the code that can't run or whose result is unused.
+        // Linux only links after that. It takes time, so it only happens from -O1 on.
         if (compile_flags & CF_OPTIMIZE) {
             const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u));
             uint8_t* d_flow = P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES);
@@ -6197,6 +6202,7 @@ static uint32_t run_backend_once(
                 fprintf(stderr, "  [TRACE-FLOW] slowest: %u Kclk (follow %u, unused %u, waited %u), %u ops, %u steps, %u labels, %u slots; all: %u Mclk, %u calls\n",
                         t.kclk, t.run_kclk, t.unused_kclk, t.wait_kclk, t.ops, t.steps, t.labels, t.slots, t.total_mclk, num_edges);
             }
+            if (!(compile_flags & CF_REWRITE)) ir_finish();
             if (enable_icf) k_ir_sync_copies<<<icf_blocks, 256>>>(d_jobs, d_meta, d_canon, total_funcs);
         }
         if (tr) HIP_CHECK(hipEventRecord(pe_flow));
@@ -6292,10 +6298,8 @@ static uint32_t run_backend_once(
     if (total_funcs > 0) {
         k_opt_regalloc<<<warp_blocks, 128>>>(
             d_jobs, d_vals_out, d_envs, ts.d_src, total_funcs, d_bumps + 4, d_ir_arena, d_meta, opt_limit, d_otr);
-        if (compile_flags & CF_OPTIMIZE) {
-            HIP_CHECK(hipMemsetAsync(d_bumps + 6, 0, sizeof(uint32_t)));
-            const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u)); // as for k_ir_optimize
-            k_ir_finish<<<blocks, 64>>>(d_jobs, d_envs, total_funcs, opt_limit, d_ir_arena, d_meta, d_bumps + 6, P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES));
+        if (compile_flags & CF_REWRITE) {
+            ir_finish();
             if (enable_icf) k_ir_sync_copies<<<(total_funcs + 255u) / 256u, 256>>>(d_jobs, d_meta, d_icf_canon, total_funcs);
         }
     }

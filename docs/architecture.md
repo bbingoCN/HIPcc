@@ -11,8 +11,8 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
 | Declarations | `gpu_decl_pass.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
-| Optimizer | `gpu_ir_flow.hpp` | Only for kernels, or with `HIP_CC_OPTIMIZE=1`. Copies small functions into their callers, follows constants and copies, rewrites code with what it knows, and removes unused code and data |
-| Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers. The optimizer then cleans up once more, now that it is known what is in a register |
+| Optimizer | `gpu_ir_flow.hpp` | Only from `-O1` on. Copies functions into their callers, follows constants, and removes unused code and data. With `-O2`, which is not finished, it also rewrites code to leave out needless copies |
+| Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers. With `-O2`, the optimizer then cleans up once more |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
 | Options | `host_options.hpp` | Which of GCC's `-f` and `-m` options have nothing to do here, give a warning or are refused |
 | Assembler | `host_x86_as.hpp`, `host_x86_insn.hpp`, `host_x86_table.inc`, `host_asm_emit.hpp` | Inline assembly, assembly outside functions, and `.s` and `.S` files. Runs on the host; `.S` files are preprocessed on the GPU |

@@ -6,7 +6,7 @@ The whole compiler runs on the GPU, from preprocessing to the linked x86-64 prog
 
 ## Benchmarks
 
-GCC `-O2` vs HIPcc daemon, compile time without linking:
+GCC `-O2` vs HIPcc daemon without optimization, compile time without linking:
 
 | Project | Files | GCC `-O2` | HIPcc daemon | Speedup |
 |---|---:|---:|---:|---:|
@@ -23,7 +23,7 @@ Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 
 
 curl and waytator gain less because they include large headers and need several calls with different options. Each call has a fixed cost, and a single file's headers can't be spread over the GPU as well as many files can.
 
-HIPcc optimizes far less than `-O2`, so the programs it produces run slower than GCC's. All of them pass the same tests as their GCC builds.
+The programs that HIPcc produces run slower than those of GCC `-O2`. All of them pass the same tests as their GCC builds.
 
 ## Install
 
@@ -46,7 +46,15 @@ make -j4
 
 With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
 
-Code for a kernel (`-mcmodel=kernel`) is optimized: small functions are copied into their callers, needless copies between registers and memory are left out, and code and data that nothing uses are removed. `HIP_CC_OPTIMIZE=1` does the same for other programs, and `HIP_CC_OPTIMIZE=0` turns it off. Compiling takes longer with it.
+### Optimization levels
+
+| Option | |
+|---|---|
+| none, `-O0` | Compiles as fast as possible |
+| `-O1` | For programs that don't build without optimization, such as Linux. Copies functions into their callers, follows constants, and removes unused code and data. Compiling takes longer |
+| `-O2`, `-O3` | Not available yet, work in progress |
+
+If linking fails because of a function that the program never calls, try `-O1`.
 
 ## What it compiles
 
@@ -56,7 +64,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j300 vmlinux` with 2,935 C files takes 1 min 24 s, and 1 min 38 s with `-j100`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone, at `-O1`. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 25 s, and 1 min 39 s with `-j100`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
 
 HIPcc is experimental.
 
@@ -66,7 +74,7 @@ HIPcc is experimental.
 make test
 ./scripts/fetch_benchmarks.sh && make test-real   # compares five real projects with GCC
 ./scripts/regress.sh                             # small programs that were once compiled wrongly
-./scripts/fuzz_optimize.py 1 500                 # random programs, with and without the optimizer (needs clang)
+./scripts/fuzz_optimize.py 1 500                 # random programs at every optimization level (needs clang)
 ./scripts/bench_projects.sh                      # the first five in the table above
 ./scripts/bench_program.py                       # any program, from its own compile commands
 ```

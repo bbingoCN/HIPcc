@@ -148,6 +148,7 @@ static void print_usage(FILE* fp) {
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
+        "  -O1                    Remove unused code and copy functions into their callers\n"
         "  -D<name[=val]>         Define preprocessor macro\n"
         "  -U<name>               Undefine preprocessor macro\n"
         "  -include <header>      Force-include header before compilation\n"
@@ -249,13 +250,21 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-MT" || a == "-MQ") && i + 1 < argc) { opt.dep_targets.push_back(argv[++i]); }
         else if (a.rfind("-MT", 0) == 0 || a.rfind("-MQ", 0) == 0) { opt.dep_targets.push_back(a.substr(3)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
-        else if (a == "-mcmodel=kernel") { opt.compile_flags |= CF_KERNEL_MODEL | CF_OPTIMIZE; opt.lang.pic = opt.lang.pie = 0; }
+        else if (a == "-mcmodel=kernel") { opt.compile_flags |= CF_KERNEL_MODEL; opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fno-PIC" || a == "-fno-pic") { opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fPIC" || a == "-fpic") { opt.lang.pic = a == "-fPIC" ? 2 : 1; opt.lang.pie = 0; }
         else if (a == "-fPIE" || a == "-fpie") { opt.lang.pic = opt.lang.pie = a == "-fPIE" ? 2 : 1; }
         else if (a == "-ffreestanding" || a == "-fno-hosted") { opt.lang.freestanding = true; }
         else if (a == "-fhosted" || a == "-fno-freestanding") { opt.lang.freestanding = false; }
+        else if (a.rfind("-O", 0) == 0) { // the last one counts
+            const std::string level = a.substr(2);
+            const bool number = !level.empty() && level.find_first_not_of("0123456789") == std::string::npos;
+            if (!number && !level.empty() && level != "g" && level != "s" && level != "z" && level != "fast") { opt.error = "'" + a + "' is not an optimization level"; return false; }
+            const bool none = number && level.find_first_not_of('0') == std::string::npos;
+            const bool rewrite = level == "fast" || (number && !none && level != "1");
+            opt.compile_flags = (opt.compile_flags & ~(CF_OPTIMIZE | CF_REWRITE)) | (none ? 0u : rewrite ? CF_OPTIMIZE | CF_REWRITE : (uint32_t)CF_OPTIMIZE);
+        }
         else if (a == "-trigraphs") { opt.lang.trigraphs = true; }
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char" || a == "-fno-signed-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
@@ -323,7 +332,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             i++;
         } else if (a[0] == '-') {
             // About warnings, optimization, debug information or gcc's own messages.
-            static const char* const ok[] = {"-W", "-O", "-g", "-w", "-pipe", "-pedantic", "-v", "-Q", "-save-temps", "--param=", "-ftime-report", "-undef", "-B", "--sysroot=/", "-nostdlibinc", "-C", "-H"};
+            static const char* const ok[] = {"-W", "-g", "-w", "-pipe", "-pedantic", "-v", "-Q", "-save-temps", "--param=", "-ftime-report", "-undef", "-B", "--sysroot=/", "-nostdlibinc", "-C", "-H"};
             bool known = false;
             for (const char* o : ok) known |= a.rfind(o, 0) == 0;
             if (!known) { opt.error = "unrecognized command-line option '" + a + "'"; return false; }
@@ -345,7 +354,6 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (const auto& w : opt.warnings) fprintf(stderr, "hip-cc: warning: %s\n", w.c_str());
     if (opt.lang.version < 199901) opt.compile_flags |= CF_IMPLICIT_FUNC;
     if ((opt.compile_flags & CF_KERNEL_MODEL) && opt.lang.pic) opt.compile_flags |= CF_KERNEL_PIC;
-    if (const char* e = getenv("HIP_CC_OPTIMIZE")) opt.compile_flags = *e == '0' ? opt.compile_flags & ~CF_OPTIMIZE : opt.compile_flags | CF_OPTIMIZE;
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
     opt.lang.short_wchar = (opt.compile_flags & CF_SHORT_WCHAR) != 0;
     return !opt.inputs.empty() || !opt.asm_inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
@@ -1405,7 +1413,7 @@ static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
 static const char* const DAEMON_ENV_KEYS[] = {
-    "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS", "HIP_CC_OPTIMIZE",
+    "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS",
     "HIP_CC_OPT_LIMIT", "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
 };
 

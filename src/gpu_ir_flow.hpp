@@ -10,9 +10,9 @@
 // of a part of the frame, and which branches that decides. A label starts with what all branches to it agree on. A part of the
 // frame whose address got out of sight ("escaped") has no known values any more.
 //
-// When all of that is known, the pass goes over the code once more and rewrites each op with it: see rewritten().
+// When all of that is known, the pass goes over the code once more with -O2 and rewrites each op with it: see rewritten().
 // What is no longer needed then is found from the end of the code to its start: see sweep_unused() and folded().
-// That runs again after opt_regalloc_warp() has assigned the registers: see k_ir_finish.
+// With -O2, that runs again after opt_regalloc_warp() has assigned the registers: see k_ir_finish.
 //
 // All 32 lanes of a warp run the same steps on the same function; loops over the table of values are split
 // between them.
@@ -1784,7 +1784,7 @@ struct IrInfo {
 enum : uint8_t { IN_ALWAYS = 1, IN_NEVER = 2, IN_HINT = 4 };
 
 static constexpr uint32_t FJ_IDLE = 2048u;       // func_flags: the function does nothing but return
-static constexpr uint32_t INLINE_SMALL = 32u;    // ops of a function that is copied anyway
+static constexpr uint32_t INLINE_SMALL = 32u;    // ops of a function that is copied anyway, with -O2
 static constexpr uint32_t INLINE_HINTED = 96u;   // ... if it is declared `inline`
 static constexpr uint32_t INLINE_ONCE = 4096u;   // ... if there is only one call to it
 static constexpr uint32_t INLINE_ALWAYS = 8192u; // ... with the attribute always_inline
@@ -1955,6 +1955,7 @@ struct IrCallees {
         const uint32_t frame = ir_frame_size(d_ir_arena + fm.ir_off);
         if (once(ir_job_of(env, ops[i].imm))) return fm.ir_len <= INLINE_ONCE && frame <= 1024u ? code : UINT32_MAX;
         if (info.has_asm && !(rules.rules & IN_HINT)) return UINT32_MAX; // it can define symbols
+        if (!(rules.rules & IN_HINT) && !(env.compile_flags & CF_REWRITE)) return UINT32_MAX; // Linux links without this
         return fm.ir_len <= ((rules.rules & IN_HINT) ? INLINE_HINTED : INLINE_SMALL) && frame <= 256u ? code : UINT32_MAX;
     }
 };
@@ -2153,13 +2154,13 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
         bool twice = false;
         for (uint32_t i = lane; i < n; i += 32u) if (p.ops[i].op == IR_CALL_SYM && p.ops[i].imm < env.num_syms) twice = twice || ir_returns_twice(env.syms[p.ops[i].imm].name_hash);
         twice = lanes_where(twice) != 0u;
-        const bool rewrite = !uniform((uint32_t)ir_left_out(env, fj, opt_limit));
+        const bool rewrites = (uniform(env.compile_flags) & CF_REWRITE) != 0u, rewrite = rewrites && !uniform((uint32_t)ir_left_out(env, fj, opt_limit));
         const uint64_t t1 = clock64();
         uint64_t t2 = t1, t3 = t1;
         const bool done = !twice && p.run(scratch, rewrite);
-        // The calls in copied functions don't align the stack themselves, see IRF_PAD. If it can't be adjusted to where the
+        // Rewritten calls in copied functions don't align the stack themselves, see IRF_PAD. If it can't be adjusted to where the
         // copy is, there are no copies in this function. In a kernel, it doesn't matter.
-        if (!(done && rewrite) && !p.kernel && ir_off != own_off) {
+        if (rewrites && !(done && rewrite) && !p.kernel && ir_off != own_off) {
             ir_off = own_off; n = own_n;
             p.ops = d_ir_arena + ir_off; p.n = n;
         } else if (done) {
@@ -2218,7 +2219,8 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
     }
 }
 
-// Cleans up after registers are assigned, and removes the ops that were only there for k_ir_optimize.
+// Removes the ops that were only there for k_ir_optimize. With CF_REWRITE, it runs after registers are assigned, and cleans up
+// what became simpler by that.
 __global__ __launch_bounds__(64) void k_ir_finish(
     const FuncJob* __restrict__ d_jobs, const TuEnv* __restrict__ d_envs, uint32_t total_funcs, uint32_t opt_limit, IrOp* __restrict__ d_ir_arena, IrFuncMeta* __restrict__ d_meta, uint32_t* __restrict__ d_next_job, uint8_t* __restrict__ d_scratch)
 {
@@ -2238,7 +2240,7 @@ __global__ __launch_bounds__(64) void k_ir_finish(
         const uint32_t used = uniform((uint32_t)d_meta[jid].used_callee_mask);
         uint32_t restored = 0u;
         for (uint32_t r = 0; r < NUM_CALLEE_SAVED; r++) if (used >> r & 1u) restored |= 1u << callee_saved(r);
-        p.finish(scratch, !lanes_where(twice) && !uniform((uint32_t)ir_left_out(env, d_jobs[jid], opt_limit)), restored);
+        p.finish(scratch, (uniform(env.compile_flags) & CF_REWRITE) != 0u && !lanes_where(twice) && !uniform((uint32_t)ir_left_out(env, d_jobs[jid], opt_limit)), restored);
         if (lane == 0u) d_meta[jid].ir_len = p.n;
         __syncwarp();
     }

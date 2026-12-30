@@ -85,7 +85,8 @@ enum CompileFlags : uint32_t {
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
     CF_SHORT_WCHAR   = 1u << 3, // -fshort-wchar: wchar_t is unsigned short
-    CF_OPTIMIZE      = 1u << 6, // copy small functions into their callers and remove code that is not needed
+    CF_OPTIMIZE      = 1u << 6, // -O1: copy functions into their callers, follow constants and remove code that is not needed. Linux only links after that
+    CF_REWRITE       = 1u << 7, // -O2, with CF_OPTIMIZE: also rewrite code to leave out needless copies. Work in progress
     CF_IMPLICIT_FUNC = 1u << 5, // a function can be called without a declaration, as in C89
     CF_KERNEL_PIC    = 1u << 4, // -fpic with CF_KERNEL_MODEL: symbols are addressed relative to the code, still without a GOT
 };
