@@ -180,6 +180,10 @@ struct CustomDataItem {
 // A function with __attribute__((error("..."))). No program defines it: a call is a mistake that the optimizer
 // has to prove impossible. HIPcc can't always do that, so a call that is left becomes a trap.
 static constexpr uint8_t SYM_NEVER_CALLED = 2;
+// SymRec::marks. SM_IDLE: the function only returns, so calls to it can go. SM_USED: __attribute__((used)).
+// SM_PLAIN_POINTER: a variable declared as `*name`, so the pointer itself is not volatile.
+// SM_HAS_JOB: body_start is the index of the FuncJob, once all functions are IR.
+enum : uint8_t { SM_INIT_ARRAY = 1, SM_FINI_ARRAY = 2, SM_NORETURN = 4, SM_IDLE = 8, SM_USED = 16, SM_HAS_JOB = 32, SM_PLAIN_POINTER = 64 };
 
 struct SymRec {
     uint64_t name_hash;
@@ -196,7 +200,7 @@ struct SymRec {
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     uint8_t  declared_static; // a declaration said `static`; GNU `extern inline` is LINK_STATIC without it
     uint8_t  is_tls;        // __thread / _Thread_local
-    uint8_t  init_arrays;   // bit 0: has an entry in .init_array, bit 1: in .fini_array
+    uint8_t  marks;         // SM_*
     uint8_t  has_old_body;  // defined again; tu_func_job_slot() replaces the job of the first body
     int64_t  val;           // enum value, or byte offset in section, or stack offset
     int32_t  next_hash;     // hash chain link (-1 if end)

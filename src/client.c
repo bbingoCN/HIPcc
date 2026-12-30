@@ -5,6 +5,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <unistd.h>
@@ -17,6 +18,7 @@ static const char *const ENV_KEYS[] = {
     "HIP_CC_TRACE",
     "HIP_CC_NO_PCH",
     "HIP_CC_MAX_PCHS",
+    "HIP_CC_OPTIMIZE",
     "HIP_CC_KEEP_ASM",
     "HIP_CC_NO_INPROC_ASM",
     "HIP_CC_NO_TAIL_SCHED",
@@ -195,29 +197,40 @@ int main(int argc, char **argv) {
     }
 
     int fd = connect_daemon_sock(sock_path);
-    if (fd < 0 && !stop_cmd) {
-        char exe_path[4096];
-        if (resolve_daemon_exe(exe_path, sizeof(exe_path))) {
-            pid_t pid = fork();
-            if (pid == 0) {
-                setsid();
-                int devnull = open("/dev/null", O_RDWR);
-                if (devnull >= 0) {
-                    dup2(devnull, STDIN_FILENO);
-                    dup2(devnull, STDOUT_FILENO);
-                    dup2(devnull, STDERR_FILENO);
-                    if (devnull > 2) close(devnull);
+    char exe_path[4096], lock_path[4200];
+    if (fd < 0 && !stop_cmd && resolve_daemon_exe(exe_path, sizeof(exe_path)) &&
+        (size_t)snprintf(lock_path, sizeof(lock_path), "%s.lock", sock_path) < sizeof(lock_path)) {
+        int started = 0;
+        for (int tries = 0; tries < 2000 && fd < 0; tries++) {
+            // The daemon holds this lock as long as it lives. `make -j` can start hundreds of commands before it
+            // listens, and only the one that gets the lock may start a daemon.
+            int lock = started ? -1 : open(lock_path, O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+            if (lock >= 0 && flock(lock, LOCK_EX | LOCK_NB) == 0) {
+                fd = connect_daemon_sock(sock_path); // one could have started since
+                if (fd < 0 && fork() == 0) {
+                    setsid();
+                    int devnull = open("/dev/null", O_RDWR);
+                    if (devnull >= 0) {
+                        dup2(devnull, STDIN_FILENO);
+                        dup2(devnull, STDOUT_FILENO);
+                        dup2(devnull, STDERR_FILENO);
+                        if (devnull > 2) close(devnull);
+                    }
+                    unsetenv("HIP_CC_DAEMON");
+                    char num[16];
+                    snprintf(num, sizeof(num), "%d", lock);
+                    setenv("HIP_CC_DAEMON_LOCK_FD", num, 1); // the lock goes over to the daemon
+                    fcntl(lock, F_SETFD, 0);
+                    char *dargv[] = { exe_path, (char *)"--daemon", (char *)"--daemon-sock", (char *)sock_path, NULL };
+                    execv(exe_path, dargv);
+                    _exit(127);
                 }
-                unsetenv("HIP_CC_DAEMON");
-                char *dargv[] = { exe_path, (char *)"--daemon", (char *)"--daemon-sock", (char *)sock_path, NULL };
-                execv(exe_path, dargv);
-                _exit(127);
+                started = 1;
             }
-            for (int tries = 0; tries < 2000; tries++) {
-                usleep(5000);
-                fd = connect_daemon_sock(sock_path);
-                if (fd >= 0) break;
-            }
+            if (lock >= 0) close(lock);
+            if (fd >= 0) break;
+            usleep(5000);
+            fd = connect_daemon_sock(sock_path);
         }
     }
     if (fd < 0) {

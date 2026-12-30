@@ -697,12 +697,14 @@
         // A variadic function wants the number of XMM registers used in AL.
         if (ft.is_variadic || nparams == 0) a.mov_ri32(RAX, (uint32_t)fp);
         if (direct_sym >= 0) {
-            a.call_sym((uint32_t)direct_sym);
+            a.call_sym((uint32_t)direct_sym, (uint8_t)(1 + gp));
+            if (optimizing() && (env->syms[direct_sym].marks & SM_NORETURN)) a.noreturn();
+            end_aligned_call(stack_bytes);
         } else {
             a.mov_rm64(R10, RBP, fn_ptr_slot);
-            a.call_r64(R10);
+            a.call_r64(R10, (uint8_t)(1 + gp));
+            end_aligned_call(stack_bytes);
         }
-        end_aligned_call(stack_bytes);
         if (!any_arg_expr_alloc && frame_used > f_before_args) frame_used = f_before_args;
 
         if (ret_agg) {
@@ -977,7 +979,7 @@
         uint32_t l = p;
         while (l > fn_tok_s && p - l < 12u && (cur.kinds[l] != TK_COLON || cur.vals[l - 1u] != h)) l--;
         if (cur.kinds[l] != TK_COLON || cur.vals[l - 1u] != h) set_err(find_label_token(h, cur.lens[p]) == UINT32_MAX ? ERR_NO_LABEL : ERR_EXPRESSION);
-        a.code_bytes(7, 0x058D48ull); // lea 0(%rip), %rax
+        a.own_address();
     }
     // True if a table of labels in [s, e) is not for a `goto *` in this function.
     __device__ __noinline__ bool has_stray_labels(uint32_t s, uint32_t e) {
@@ -1031,7 +1033,7 @@
             if (r.patch != UINT32_MAX) a.patch_branch(r.patch, a.pos);
             if (r.hi - r.lo == 1u) {
                 const uint32_t p = labs[r.lo].tok, j = a.jmp_rel32();
-                if (room(num_gotos, FC_MAX_GOTOS)) sc->gotos[num_gotos++] = {cur.vals[p], tag_cur_off(cur.offs[p]), cur.lens[p], j, cur_inline_id};
+                add_goto({cur.vals[p], tag_cur_off(cur.offs[p]), cur.lens[p], j, cur_inline_id});
                 continue;
             }
             const uint32_t mid = (r.lo + r.hi) / 2u;

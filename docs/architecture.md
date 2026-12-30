@@ -6,10 +6,12 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 |---|---|---|
 | Reading files | `host_vfs.hpp`, `host_source.hpp` | Finds every header that can be reached and uploads them all at once |
 | Preprocessor | `gpu_preprocess.hpp` | Each file in pieces, with macros and header expansions shared between files. Headers that many files start with are compiled once |
+| Large macro expansions | `pp_host_expand.hpp` | About 1 of 1000 pieces is so much serial work that every other core would wait for it. The CPU expands these with the functions of the preprocessor |
 | Lexer | `gpu_lexer.hpp`, `num_parse.hpp` | Splits the text into tokens in parallel, also inside a single file |
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
 | Declarations | `gpu_decl_pass.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
+| Optimizer | `gpu_ir_flow.hpp` | Only for kernels, or with `HIP_CC_OPTIMIZE=1`. Copies small functions into their callers, follows constants and removes unused code and data |
 | Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
 | Options | `host_options.hpp` | Which of GCC's `-f` and `-m` options have nothing to do here, give a warning or are refused |
@@ -17,7 +19,9 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | `-S` | `host_elf_text.hpp` | Writes an object file as assembly |
 | Linker | `gpu_linker*`, `host_link_inputs.hpp` | Resolves symbols and lays out the program |
 
-`main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon.
+`main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon. `backend_parse_c99.hip` and `backend_parse_kernel.hip` are the two versions of the function parser, in files of their own because they take the longest to build.
+
+The daemon merges commands for one file each that wait at the same moment, see `run_units()` in `main.hip`. What fails or prints something there is compiled again on its own, so that messages and exit codes are the same as without merging.
 
 ## Things to know before changing it
 
@@ -25,6 +29,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 - **Nothing fails silently.** What HIPcc can't compile has to become an error, never wrong code. That includes options: build systems try them out to learn what a compiler can do.
 - **Cores don't share caches.** While a kernel runs, a core that reads what another one has just written needs a fence on both sides. See `tu_sync_new()`.
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
+- **`__COUNTER__` is filled in late.** The text of a header is shared between files, but the numbers differ. The cached text has a mark for each number, see `PP_CTR_MARK`.
 - **The stack is small.** Recursive code checks `gpu_stack_low()`.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 

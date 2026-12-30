@@ -14,6 +14,60 @@
 #include <mutex>
 #include <thread>
 
+// One warp per function
+__global__ void k_opt_regalloc(
+    const FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_sorted_job_idx,
+    const TuEnv* __restrict__ d_envs,
+    const char* __restrict__ d_src,
+    uint32_t num_jobs,
+    uint32_t* __restrict__ d_next_job,
+    IrOp* __restrict__ d_ir_arena,
+    IrFuncMeta* __restrict__ d_meta,
+    OptTraceRec* __restrict__ d_opt_tr = nullptr)
+{
+    __shared__ OptWarpSmem s_warps[4];
+    uint32_t warp_id = threadIdx.x >> 5;
+    uint32_t lane    = threadIdx.x & 31u;
+    OptWarpSmem& ws  = s_warps[warp_id];
+    while (true) {
+        uint32_t slot = 0u;
+        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
+        if (slot >= num_jobs) break;
+        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
+    }
+}
+
+__global__ void k_lower_x86(
+    FuncJob* __restrict__ d_jobs,
+    const uint32_t* __restrict__ d_sorted_job_idx,
+    uint32_t num_jobs,
+    uint32_t* __restrict__ d_next_job,
+    const IrOp* __restrict__ d_ir_arena,
+    const IrFuncMeta* __restrict__ d_meta,
+    uint32_t* __restrict__ d_ir_to_byte,
+    uint8_t* __restrict__ d_code_arena,
+    uint32_t* __restrict__ d_code_bump,
+    uint32_t code_arena_cap,
+    RelocRec* __restrict__ d_reloc_arena,
+    uint32_t* __restrict__ d_reloc_bump,
+    uint32_t reloc_arena_cap)
+{
+    uint32_t lane = threadIdx.x & 31u;
+    while (true) {
+        uint32_t slot = 0u;
+        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
+        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
+        if (slot >= num_jobs) break;
+        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
+        lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
+                       d_code_arena, d_code_bump, code_arena_cap,
+                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
+    }
+}
+
 // Fused Raw-Job Compaction + Per-TU Exact-Range `d_sym_map` Init + BFS Root Seeding!
 // Eliminates 114MB full-cap hipMemset(d_sym_map), wasted d_sort_keys/vals writes,
 // and separate k_reach_seed pass (saving 158MB re-read of d_flat_raw on Linux!).
@@ -1968,7 +2022,7 @@ __global__ void k_classify_inline4(
 
     for (uint32_t bp = body_s; bp <= body_e; bp++) {
         uint8_t bk = __ldg(f_kind + bp);
-        if (bk == TK_IF && bp + 1 <= body_e && __ldg(f_kind + bp + 1) == TK_LPAREN) {
+        if ((bk == TK_IF || bk == TK_SWITCH) && bp + 1 <= body_e && __ldg(f_kind + bp + 1) == TK_LPAREN) {
             int pd = 1; uint32_t q = bp + 2;
             while (q <= body_e && pd > 0) {
                 uint8_t qk = __ldg(f_kind + q);
@@ -1985,7 +2039,7 @@ __global__ void k_classify_inline4(
             }
         } else if (bk == TK_ASM) {
             needs_inline4 = true;
-        } else if (bk == TK_GOTO || bk == TK_STATIC || bk == TK_SWITCH ||
+        } else if (bk == TK_GOTO || bk == TK_STATIC ||
                    bk == TK_WHILE || bk == TK_FOR || bk == TK_DO) {
             return;
         } else if (bk == TK_IDENT) {
@@ -2426,7 +2480,7 @@ __device__ inline bool icf_compute_key(
                         } else if (sr.kind == SYM_FUNC) {
                             if (sr.is_inline_asm == 1 || sr.is_inline_asm == 4) return false;
                             uint64_t fmeta = ((uint64_t)sr.is_inline_asm << 16) | ((uint64_t)sr.linkage << 8) |
-                                             ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xF1000000ULL;
+                                             ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xF1000000ULL | ((uint64_t)(sr.marks & SM_NORETURN) << 32);
                             icf_mix(h0, h1, fmeta);
                             icf_mix(h0, h1, sr.name_hash ^ ((uint64_t)sr.name_len << 48));
                             if (sr.is_inline_asm == 2) {
@@ -2600,6 +2654,8 @@ __device__ __forceinline__ int32_t icf_remap_sym(
     const char* nm = tu_str_ptr(canon_env, d_src, csr.name_off);
     return tu_find_sym_ro(dup_env, d_src, dup_env.sym_hash, csr.name_hash, nm, csr.name_len);
 }
+
+#include "gpu_ir_flow.hpp" // uses icf_remap_sym()
 
 __global__ void k_icf_resolve_dups(
     const char* __restrict__ d_src,
@@ -2864,16 +2920,6 @@ __global__ void k_match_inline_helper_parens(
         else if (k == TK_RBRACK && bsp > 0) { bsp--; if (bsp < 32) { uint32_t lb = bstk[bsp]; match[lb] = p; match[p] = lb; } }
     }
 }
-
-struct ParseTraceRec {
-    uint32_t max_kclk;
-    uint32_t tu_id;
-    uint32_t tok_len;
-    uint32_t ir_len;
-    uint32_t sym_id;
-    uint32_t pad;
-    FuncProf prof;
-};
 
 // ============================================================
 // Intra-Function Parallel ParseIR Planner (PAR_SWITCH / PAR_IFCHAIN / PAR_SEQ)
@@ -3533,7 +3579,7 @@ __global__ void k_par_stitch(
     // 1. Copy PREFIX [0 .. hole_ir_pos) with suffix branch shifting
     for (uint32_t i = tid; i < pd.hole_ir_pos; i += blockDim.x) {
         IrOp o = skel_ops[i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if (ir_is_branch(o.op) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[i] = o;
@@ -3542,7 +3588,7 @@ __global__ void k_par_stitch(
     // 2. Copy SUFFIX [suffix_skel_pos .. skel_ir_len) with suffix branch shifting
     for (uint32_t i = tid; i < s_suffix_len; i += blockDim.x) {
         IrOp o = skel_ops[pd.suffix_skel_pos + i];
-        if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
+        if (ir_is_branch(o.op) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
             o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
         }
         dst[s_suffix_base + i] = o;
@@ -3556,7 +3602,7 @@ __global__ void k_par_stitch(
         uint32_t cbase = s_chunk_base[c];
         for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
             IrOp o = c_ops[i];
-            if ((o.op == IR_JMP || o.op == IR_JCC) && o.imm != UINT32_MAX) {
+            if (ir_is_branch(o.op) && o.imm != UINT32_MAX) {
                 o.imm += (uint64_t)cbase;
             }
             dst[cbase + i] = o;
@@ -4071,10 +4117,7 @@ __global__ void k_par_local_static_init(
     }
 }
 
-// IR reserved for one function, at 6 ops per token. The arena is sized from the
-// same estimate, so this only bounds a single function.
-static constexpr uint32_t MAX_FUNC_IR = 4u * 1024u * 1024u;
-
+// In backend_parse_*.hip
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
 __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
     TokenStreamSoA ts,
@@ -4108,332 +4151,23 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
     DeferredLocalStaticInit* __restrict__ d_def_static,
     uint32_t* __restrict__ d_def_static_cnt,
     uint32_t table_mul,
-    ParseTraceRec* __restrict__ d_trace = nullptr)
-{
-    uint32_t lane = threadIdx.x & 31u;
-    uint32_t w_in_blk = threadIdx.x >> 5;
-    uint32_t warps_per_blk = (blockDim.x >= 64u) ? (blockDim.x >> 5) : 1u;
-    uint32_t wid = blockIdx.x * warps_per_blk + w_in_blk;
-    if (par_phase == 0u && wid >= n_par_funcs) return;
-    // SMEM-resident hot parser state (~5.0 KB/block -> 50 KB at 10 blks/SM)
-    // Eliminates 32-lane interleaved local-memory L1D thrashing for FuncCompilerT, local_hash[256], sym_cache[32], and field_cache[16]!
-    __shared__ alignas(16) uint8_t s_fc_raw[2][sizeof(FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>)];
-    __shared__ int16_t         s_local_hash[2][256];
-    __shared__ SymCacheEntry   s_sym_cache[2][32];
-    __shared__ FieldCacheEntry s_field_cache[2][16];
-    // 32-lane warp-parallel ONCE-per-worker init (~8 cycles in SMEM + ~8 cycles in VRAM!)
-    FuncScratch* my_sc = FuncScratch::at(d_scratches, wid, table_mul);
-    for (uint32_t i = lane; i < 256u; i += 32u) {
-        s_local_hash[w_in_blk][i] = -1;
-        my_sc->const_memo[i].epoch = 0u;
-    }
-    s_sym_cache[w_in_blk][lane].epoch = 0u;
-    if (lane < 16u) s_field_cache[w_in_blk][lane].pad = 0u;
-    if (lane == 0u) {
-        my_sc->memo_epoch  = 1u;
-        my_sc->cache_epoch = 1u;
-        my_sc->bind(table_mul);
-        my_sc->dscr.init();
-    }
-    __syncwarp();
-    if (lane != 0u) return;
-    FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>& fc =
-        *reinterpret_cast<FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>*>(s_fc_raw[w_in_blk]);
-    FuncProf& local_prof = my_sc->prof_buf;
-
-    auto run_full_func = [&](uint32_t jid, ParFuncDesc* pdesc) {
-        uint64_t t0 = d_trace ? clock64() : 0ULL;
-        if (d_trace) local_prof = {};
-        FuncJob& fj = d_jobs[jid];
-
-        uint32_t est_ir = (fj.tok_len * 6u + 1536u) * table_mul; // grows with the tables if the code does not fit
-        if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
-        uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
-        if (ir_off + est_ir > ir_arena_cap) {
-            fj.error_code = -99;
-            d_meta[jid] = {0, 0, 0, 0};
-            if (pdesc) pdesc->skel_ok = 0;
-            return;
-        }
-
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
-        my_sc->if_jmp_sp     = 0;
-
-        bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-        fc = {};
-        fc.cur = {in_pch ? &pch_ts : &ts, fj.body_start, fj.body_end + 1, &my_sc->dscr};
-        fc.wave_ts = &ts;
-        fc.pch_ts  = pch_ts.d_src ? &pch_ts : nullptr;
-        fc.env = &d_envs[fj.tu_id];
-        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
-        fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
-        fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
-        fc.field_cache_mask = 15u;
-        fc.func_sym_id  = fj.sym_id;
-        fc.func_type_id = fj.type_id;
-        fc.tu_id        = fj.tu_id;
-        fc.prof         = d_trace ? &local_prof : nullptr;
-        fc.par_desc     = pdesc;
-        fc.d_def_static     = d_def_static;
-        fc.d_def_static_cnt = d_def_static_cnt;
-
-        fc.compile_function();
-
-        uint32_t actual_ir = (fc.a.pos <= est_ir) ? fc.a.pos : est_ir;
-        if (pdesc) pdesc->skel_ir_off = ir_off;
-        d_meta[jid] = {ir_off, actual_ir, 0, 0};
-        fj.error_code = fc.a.overflow ? -98 : fc.err_code;
-        if (fj.error_code != 0) fj.code_off = fc.err_pos; // there is no code; see k_describe_func()
-        if (d_trace) {
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
-            if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
-                d_trace->tu_id = fj.tu_id;
-                d_trace->tok_len = fj.tok_len;
-                d_trace->ir_len = actual_ir;
-                d_trace->sym_id = fj.sym_id;
-                d_trace->prof = local_prof;
-            }
-        }
-    };
-
-    auto run_par_chunk = [&](uint32_t cid) {
-        ParChunkResult& cr = d_par_chunks[cid];
-        const ParFuncDesc& pd = d_par_funcs[cr.par_fid & 0x7FFFFFFFu];
-        if (pd.skel_ok != SKEL_SPLIT) {
-            cr.abort_flag = 0;
-            cr.ir_len = 0;
-            return;
-        }
-        uint64_t t0 = d_trace ? clock64() : 0ULL;
-        if (d_trace) local_prof = {};
-        const FuncJob& fj = d_jobs[pd.jid];
-        uint32_t c_tlen = (cr.tok_end > cr.tok_start) ? (cr.tok_end - cr.tok_start) : 1u;
-        uint32_t est_ir = (c_tlen * 6u + 1536u) * table_mul;
-        if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
-        uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
-        if (ir_off + est_ir > ir_arena_cap) {
-            cr.abort_flag = 1u;
-            cr.err_code   = -99;
-            return;
-        }
-        cr.ir_off = ir_off;
-        my_sc->dscr.field_sp = 0;
-        my_sc->dscr.param_sp = 0;
-        my_sc->if_jmp_sp     = 0;
-
-        bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-        fc = {};
-        fc.cur = {in_pch ? &pch_ts : &ts, cr.tok_start, cr.tok_end, &my_sc->dscr};
-        fc.wave_ts = &ts;
-        fc.pch_ts  = pch_ts.d_src ? &pch_ts : nullptr;
-        fc.env = &d_envs[fj.tu_id];
-        fc.a   = {d_ir_arena + ir_off, 0, est_ir, 0, false};
-        fc.sc  = my_sc;
-        fc.local_hash_ptr   = s_local_hash[w_in_blk];
-        fc.sym_cache_ptr    = s_sym_cache[w_in_blk];
-        fc.sym_cache_mask   = 31u;
-        fc.field_cache_ptr  = s_field_cache[w_in_blk];
-        fc.field_cache_mask = 15u;
-        fc.func_sym_id  = fj.sym_id;
-        fc.func_type_id = fj.type_id;
-        fc.tu_id        = fj.tu_id;
-        fc.prof         = d_trace ? &local_prof : nullptr;
-        fc.d_def_static     = d_def_static;
-        fc.d_def_static_cnt = d_def_static_cnt;
-
-        fc.compile_par_chunk(pd, cr);
-
-        if (d_trace) {
-            uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
-            if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
-                d_trace->tu_id = fj.tu_id;
-                d_trace->tok_len = c_tlen;
-                d_trace->ir_len = cr.ir_len;
-                d_trace->sym_id = fj.sym_id;
-                d_trace->prof = local_prof;
-            }
-        }
-    };
-
-    auto run_solo_item = [&](uint32_t packed) {
-        if (packed & 0x80000000u) run_par_chunk(packed & 0x7FFFFFFFu);
-        else run_full_func(packed, nullptr);
-    };
-
-    auto run_skel = [&](uint32_t pf) {
-        ParFuncDesc& pd = d_par_funcs[pf];
-        run_full_func(pd.jid, &pd);
-        __threadfence();
-        if (pd.skel_ok == SKEL_SPLIT && pd.num_chunks > 0u) {
-            atomicOr(&d_par_sched[2u + (pf >> 5)], 1u << (pf & 31u));
-            __threadfence();
-        }
-        atomicAdd(&d_par_sched[1u], 1u);
-    };
-
-    // Phase 0: Legacy standalone skeleton phase (unused when fused in Phase 1!)
-    if (par_phase == 0u) {
-        if (wid >= n_par_funcs) return;
-        ParFuncDesc& pd = d_par_funcs[wid];
-        run_full_func(pd.jid, &pd);
-        return;
-    }
-
-    // Phase 2: Work-stealing fallback for aborted split funcs OR ICF fallback funcs!
-    if (par_phase == 2u) {
-        while (true) {
-            uint32_t fi = atomicAdd(&d_par_sched[18u], 1u);
-            if (fi >= n_fallback) break;
-            run_full_func(d_fallback_jids[fi], nullptr);
-        }
-        return;
-    }
-
-    // Phase 1: FUSED Skeletons + Solo-SM Heavy Funcs + Dynamic Chunks + Bulk on all cores
-    // Eliminates the entire serial `skel` barrier (~7-10ms/wave)!
-    uint32_t smid = 0u;
-    smid = __smid();
-    smid &= 127u;
-
-    uint32_t* d_sm_owner = d_sm_heavy ? (d_sm_heavy + 132) : nullptr;
-    bool is_sm_primary = (!d_sm_owner) ? true : (atomicCAS(&d_sm_owner[smid], 0u, 1u) == 0u);
-    const uint32_t total_top = n_par_funcs + n_solo_total;
-    const uint32_t drain_lim = (n_solo_cap > 0u && solo_drain_lim < n_solo_total) ? solo_drain_lim : ((n_solo_cap > 0u) ? n_solo_total : 0u);
-
-    if (n_solo_cap > 0u && total_top > 0u && d_sm_heavy && d_heavy_armed) {
-        if (is_sm_primary) {
-            uint32_t h = atomicAdd(&d_heavy_armed[1], 1u);
-            if (h < n_solo_cap) {
-                atomicAdd(&d_sm_heavy[smid], 1u);
-                __threadfence();
-                atomicAdd(&d_heavy_armed[0], 1u);
-                // ADAPTIVE SOLO-SM DRAIN: run top skeletons + top `drain_lim` unsplit heavy functions
-                // at 1 warp/SM (ZERO SM contention -> 4x faster per straggler!), then release SM back to bulk!
-                uint32_t skel_solo_cap = (n_par_funcs > 0u) ? ((n_par_funcs < (n_solo_cap >> 2)) ? n_par_funcs : (n_solo_cap >> 2)) : 0u;
-                if (skel_solo_cap == 0u && n_par_funcs > 0u) skel_solo_cap = 1u;
-                if (h < skel_solo_cap) {
-                    uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
-                    if (ord_pf < n_par_funcs) run_skel(d_par_sched[32u + PAR_MAX_FUNCS + ord_pf]);
-                }
-                while (true) {
-                    uint32_t si = atomicAdd(&d_heavy_armed[2], 1u);
-                    if (si >= drain_lim) break;
-                    run_solo_item(d_solo_ids[si]);
-                }
-                atomicSub(&d_sm_heavy[smid], 1u);
-                __threadfence();
-            }
-        } else {
-            uint64_t w0 = clock64();
-            while (*((volatile uint32_t*)&d_heavy_armed[0]) < n_solo_cap && (clock64() - w0) < 131072ULL) {}
-        }
-    }
-
-    const uint32_t n_arm = (total_top == 0u) ? ((num_jobs < 24u) ? num_jobs : 24u) : 0u;
-    if (!is_sm_primary && d_sm_heavy && d_heavy_armed && n_arm > 0u) {
-        uint64_t w0 = clock64();
-        while (*((volatile uint32_t*)d_heavy_armed) < n_arm && (clock64() - w0) < 65536ULL) {}
-    }
-
-    const uint32_t rem_solo = (n_solo_total > drain_lim) ? (n_solo_total - drain_lim) : 0u;
-    bool first_primary = is_sm_primary;
-    while (true) {
-        if (!is_sm_primary && d_sm_heavy && *((volatile uint32_t*)&d_sm_heavy[smid]) != 0u) {
-            if (*((volatile uint32_t*)d_next_job) >= num_jobs &&
-                *((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
-                *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo) {
-                uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
-                if (!any_m) break;
-            }
-            __nanosleep(4096u);
-            continue;
-        }
-        // 1. Drain remaining skeletons immediately across all active SMs!
-        if (n_par_funcs > 0u && *((volatile uint32_t*)&d_par_sched[0u]) < n_par_funcs) {
-            uint32_t ord_pf = atomicAdd(&d_par_sched[0u], 1u);
-            if (ord_pf < n_par_funcs) {
-                uint32_t pf = d_par_sched[32u + PAR_MAX_FUNCS + ord_pf];
-                run_skel(pf);
-                continue;
-            }
-        }
-        // 2. Claim any ready parallel chunks from finished skeletons (~8 cycles check!)
-        if (n_par_chunks > 0u) {
-            uint32_t claimed_cid = UINT32_MAX;
-            for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) {
-                uint32_t m = *((volatile uint32_t*)&d_par_sched[2u + w]);
-                if (!m) continue;
-                uint32_t b = (uint32_t)(__ffs((int)m) - 1);
-                uint32_t pf = (w << 5) | b;
-                uint32_t c = atomicAdd(&d_par_sched[32u + pf], 1u);
-                uint32_t nc = d_par_funcs[pf].num_chunks;
-                if (c < nc) {
-                    claimed_cid = d_par_funcs[pf].chunk_base + c;
-                    if (c + 1u >= nc) atomicAnd(&d_par_sched[2u + w], ~(1u << b));
-                    break;
-                } else {
-                    atomicAnd(&d_par_sched[2u + w], ~(1u << b));
-                }
-            }
-            if (claimed_cid != UINT32_MAX) {
-                run_par_chunk(claimed_cid);
-                continue;
-            }
-        }
-        // 3. Drain remaining heavy unsplit solo items [drain_lim .. n_solo_total)!
-        if (rem_solo > 0u && d_heavy_armed && *((volatile uint32_t*)&d_heavy_armed[3]) < rem_solo) {
-            uint32_t h2 = atomicAdd(&d_heavy_armed[3], 1u);
-            if (h2 < rem_solo) {
-                run_solo_item(d_solo_ids[drain_lim + h2]);
-                continue;
-            }
-        }
-        // 4. Bulk functions!
-        uint32_t fslot = atomicAdd(d_next_job, 1u);
-        if (fslot >= num_jobs) {
-            // Check if all skeletons finished AND all ready chunks drained
-            if (*((volatile uint32_t*)&d_par_sched[1u]) >= n_par_funcs &&
-                (!d_heavy_armed || *((volatile uint32_t*)&d_heavy_armed[3]) >= rem_solo)) {
-                uint32_t any_m = 0u;
-                for (uint32_t w = 0u; w < (PAR_MAX_FUNCS >> 5); w++) any_m |= *((volatile uint32_t*)&d_par_sched[2u + w]);
-                if (!any_m) break;
-                continue; // grab remaining chunk right away!
-            }
-            __nanosleep(2048u);
-            continue;
-        }
-
-        bool is_first_arm = (first_primary && fslot < n_arm);
-        first_primary = false;
-
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[fslot] : fslot;
-        if (d_job_par_id) {
-            if (d_job_par_id[jid] != UINT32_MAX) {
-                if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
-                continue;
-            }
-        }
-        FuncJob& fj = d_jobs[jid];
-        bool is_heavy = (is_sm_primary && d_sm_heavy != nullptr && total_top == 0u && fslot < 24u && fj.tok_len >= 4000u);
-        if (is_heavy) {
-            atomicAdd(&d_sm_heavy[smid], 1u);
-            __threadfence();
-        }
-        if (is_first_arm && d_heavy_armed) atomicAdd(d_heavy_armed, 1u);
-
-        run_full_func(jid, nullptr);
-        if (is_heavy) atomicSub(&d_sm_heavy[smid], 1u);
-    }
-}
+    ParseTraceRec* __restrict__ d_trace = nullptr);
 
 // Kernel D1b: 32-Lane Warp-Parallel Global Post-IR Dead `static inline` Pruning on all cores
 // Crushes SQLite (2 TUs, 3017 funcs) from 22.84ms -> <0.5ms and FFmpeg from 13.08ms -> ~1.5ms!
+// SymRec::is_referenced bit 2: something that stays in the object file refers to the symbol.
+__device__ __forceinline__ bool mark_used(TuEnv& env, uint32_t sid) {
+    if (env.syms[sid].is_referenced & 4u) return false;
+    return !(atomicOr((uint32_t*)&env.syms[sid].is_referenced, 4u) & 4u);
+}
+// For each 4 bytes of the data of a file, the static variable that they belong to. Laid out like the data.
+__device__ __forceinline__ uint32_t* data_owners(const TuEnv& env, uint32_t* d_owners, const uint8_t* d_data) {
+    return d_owners + (size_t)(env.data - d_data) / 4u;
+}
+
 __global__ void k_post_ir_seed(
+    uint32_t* __restrict__ d_owners,
+    const uint8_t* __restrict__ d_data,
     const char* __restrict__ d_src,
     const TuDesc* __restrict__ d_tus,
     TuEnv* __restrict__ d_envs,
@@ -4447,10 +4181,31 @@ __global__ void k_post_ir_seed(
     uint32_t fc = d_tus[tu].func_count;
     TuEnv& env = d_envs[tu];
     uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t k = tid; k < env.num_data_relocs; k += blockDim.x) {
-        const RelocRec& rr = env.data_relocs[k];
-        if (rr.target_kind == REL_SYM && rr.target_id < nsyms) {
-            atomicOr((uint32_t*)&env.syms[rr.target_id].is_referenced, 4u);
+    // Variables that others can see, and the first owner of every 4 bytes of .data
+    uint32_t* owner = data_owners(env, d_owners, d_data);
+    const uint32_t words = env.data_size / 4u + 1u;
+    for (uint32_t w = tid; w < words && w < env.data_cap / 4u; w += blockDim.x) owner[w] = UINT32_MAX;
+    __syncthreads();
+    for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
+        const SymRec& v = env.syms[s];
+        if (v.kind != SYM_VAR || !v.is_defined || v.is_alias) continue;
+        if (v.linkage != LINK_STATIC || v.section >= SEC_FIRST_CUSTOM || (v.marks & SM_USED)) mark_used(env, s);
+        else if (v.section == SEC_DATA && v.type_id < env.max_types) {
+            const uint32_t from = (uint32_t)v.val, to = std::min(from + env.types[v.type_id].size, env.data_size);
+            for (uint32_t b = from; b < to; b += 4u) owner[b / 4u] = s;
+        }
+    }
+    // Names in asm outside of functions
+    for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) {
+        const char* text = env.asm_text + env.top_asm_offs[k];
+        const uint32_t len = env.top_asm_lens[k];
+        auto in_name = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'; };
+        for (uint32_t p = tid; p < len; p += blockDim.x) {
+            if (!in_name(text[p]) || (p > 0u && in_name(text[p - 1u]))) continue;
+            uint32_t e = p + 1u;
+            while (e < len && in_name(text[e])) e++;
+            const int32_t s = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(text + p, e - p), text + p, e - p);
+            if (s >= 0 && (uint32_t)s < nsyms) mark_used(env, (uint32_t)s);
         }
     }
     for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
@@ -4471,13 +4226,70 @@ __global__ void k_post_ir_seed(
     for (uint32_t i = tid; i < fc; i += blockDim.x) {
         FuncJob& fj = d_jobs[fs + i];
         bool is_root = ((fj.func_flags & 32u) != 0) ||
-                       (env.num_top_asms > 0 && !(fj.func_flags & 1u)) ||
                        (fj.sym_id < nsyms && (env.syms[fj.sym_id].linkage != LINK_STATIC || (env.syms[fj.sym_id].is_referenced & 6u) != 0));
         if (is_root) fj.func_flags |= 4u;
     }
 }
 
+// Marks what the data of used variables refers to. A reference in data without a known variable counts.
+__global__ void k_post_ir_data(TuEnv* __restrict__ d_envs, uint32_t* __restrict__ d_owners, const uint8_t* __restrict__ d_data, uint32_t num_tus, uint32_t* __restrict__ d_changed) {
+    __shared__ uint32_t s_again;
+    if (blockIdx.x >= num_tus) return;
+    TuEnv& env = d_envs[blockIdx.x];
+    const uint32_t nsyms = env.num_syms <= env.max_syms ? env.num_syms : env.max_syms;
+    const uint32_t* owner = data_owners(env, d_owners, d_data);
+    uint32_t any = 0u;
+    for (;;) {
+        __syncthreads();
+        if (threadIdx.x == 0u) s_again = 0u;
+        __syncthreads();
+        uint32_t found = 0u;
+        for (uint32_t k = threadIdx.x; k < env.num_data_relocs; k += blockDim.x) {
+            RelocRec& r = env.data_relocs[k];
+            if (r.pad) continue;
+            const uint32_t from = r.src_sec < SEC_FIRST_CUSTOM && r.offset < env.data_size ? owner[r.offset / 4u] : UINT32_MAX;
+            if (from != UINT32_MAX && !(env.syms[from].is_referenced & 4u)) continue;
+            r.pad = 1; // stays
+            const uint32_t to = r.target_kind == REL_SYM ? r.target_id : r.target_kind == REL_DATA && r.target_id < env.data_size ? owner[r.target_id / 4u] : UINT32_MAX;
+            if (to < nsyms && mark_used(env, to)) found = 1u;
+        }
+        if (found) { atomicOr(&s_again, 1u); any = 1u; }
+        __syncthreads();
+        if (!s_again) break;
+    }
+    if (any) atomicOr(d_changed, 1u);
+}
+
+// Removes unused static variables from the symbol table, and what they refer to. Their bytes stay.
+__global__ void k_post_ir_drop_data(TuEnv* __restrict__ d_envs, uint32_t num_tus) {
+    __shared__ uint32_t s_count[256 / 32];
+    if (blockIdx.x >= num_tus) return;
+    TuEnv& env = d_envs[blockIdx.x];
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, w = tid >> 5, warps = blockDim.x >> 5;
+    const uint32_t nsyms = env.num_syms <= env.max_syms ? env.num_syms : env.max_syms;
+    for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
+        SymRec& v = env.syms[s];
+        if (v.kind == SYM_VAR && v.is_defined && v.linkage == LINK_STATIC && !v.is_alias && !(v.is_referenced & 4u)) { v.linkage = LINK_LOCAL; v.is_defined = 0; }
+    }
+    const uint32_t n = env.num_data_relocs;
+    uint32_t to = 0u;
+    for (uint32_t base = 0u; base < n; base += blockDim.x) {
+        RelocRec r{};
+        if (base + tid < n) r = env.data_relocs[base + tid];
+        const uint32_t keep = __ballot_sync(0xFFFFFFFFu, base + tid < n && r.pad);
+        if (lane == 0u) s_count[w] = (uint32_t)__popc(keep);
+        __syncthreads(); // all have read their entry before any is written
+        uint32_t at = to;
+        for (uint32_t k = 0; k < warps; k++) { if (k < w) at += s_count[k]; to += s_count[k]; }
+        if (keep >> lane & 1u) { r.pad = 0; env.data_relocs[at + (uint32_t)__popc(keep & ((1u << lane) - 1u))] = r; }
+        __syncthreads();
+    }
+    if (tid == 0u) env.num_data_relocs = to;
+}
+
 __global__ void k_post_ir_scan(
+    uint32_t* __restrict__ d_owners,
+    const uint8_t* __restrict__ d_data,
     const char* __restrict__ d_src,
     TuEnv* __restrict__ d_envs,
     const TuEnv* __restrict__ d_pch_envs,
@@ -4522,9 +4334,10 @@ __global__ void k_post_ir_scan(
                     if (dsid < 0) continue;
                     tsid = (uint32_t)dsid;
                 }
-                if (tsid < nsyms && !(env.syms[tsid].is_referenced & 4u)) {
-                    atomicOr((uint32_t*)&env.syms[tsid].is_referenced, 4u);
-                }
+                if (tsid < nsyms) mark_used(env, tsid);
+            } else if (o.op == IR_LEA_RIP_RELOC && o.r2 == REL_DATA && o.imm < env.data_size) {
+                const uint32_t v = data_owners(env, d_owners, d_data)[(uint32_t)o.imm / 4u];
+                if (v < nsyms) mark_used(env, v);
             }
         }
         bool any_asm = (__ballot_sync(0xFFFFFFFFu, my_asm != 0u) != 0u);
@@ -4928,7 +4741,7 @@ struct BackendPool {
     DevBuf giant_tus, tu_giant_idx, pre_items, pre_cnts;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
-    DevBuf ir_arena, meta, bumps, scratches, outgrown;
+    DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, prim_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
@@ -4956,7 +4769,7 @@ struct BackendPool {
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
-        ir_arena.release(); meta.release(); bumps.release(); scratches.release();
+        ir_arena.release(); meta.release(); bumps.release(); scratches.release(); flow_scratch.release(); flow_trace.release(); ir_info.release(); ir_edges.release(); ir_level.release(); data_owners.release();
         ir_to_byte.release(); code_arena.release(); reloc_arena.release();
         elf_out.release(); elf_szs.release(); elf_offs.release();
         sym_map.release(); elf_buf.release(); prim_tmp.release();
@@ -5005,6 +4818,30 @@ struct TableScale {
     }
 };
 
+// A daemon compiles many similar batches. One starts with the sizes that were enough for an earlier batch of the same
+// kind, because finding out again that a table is too small costs a second pass.
+struct ScaleMemory {
+    struct Entry { uint32_t kind, count; TableScale scale; };
+    std::vector<Entry> known;
+    // Only for at most as many files as that batch had: the tables are per file, and these are known to fit in memory.
+    TableScale start(uint32_t kind, uint32_t count) const {
+        for (const Entry& e : known) if (e.kind == kind && count <= e.count) return e.scale;
+        return {};
+    }
+    void keep(uint32_t kind, uint32_t count, TableScale scale) {
+        // Deep nesting and huge functions are rare, and these two sizes leave fewer cores to work with.
+        scale.mul[TBL_STACK] = scale.mul[TBL_FUNC] = 1u;
+        if (std::all_of(scale.mul, scale.mul + TBL_COUNT, [](uint32_t m) { return m == 1u; })) return;
+        for (Entry& e : known) if (e.kind == kind) {
+            bool more = false;
+            for (uint32_t t = 0; t < TBL_COUNT; t++) more |= scale.mul[t] > e.scale.mul[t];
+            if (count >= e.count || more) e = {kind, count, scale};
+            return;
+        }
+        known.push_back({kind, count, scale});
+    }
+};
+
 // Lays out all deferred structs, one level of by-value nesting per pass: a struct is ready once
 // everything it holds was finished by an earlier pass. `d_cnt` needs two counters.
 static void layout_all_deferred_structs(
@@ -5048,7 +4885,7 @@ static uint32_t build_multi_pch_once(
     uint32_t compile_flags,
     GpuPchContext& out_pch,
     double& out_ms,
-    const TableScale& scale)
+    TableScale& scale, bool first)
 {
     out_ms = 0.0;
     uint32_t K = (uint32_t)synth_pch_fids.size();
@@ -5073,6 +4910,9 @@ static uint32_t build_multi_pch_once(
     uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
     bool small_pch = (avg_pch_toks < 60000u);
     bool wide_pch  = (!small_pch && K >= 8u);
+    static ScaleMemory sizes;
+    const uint32_t kind = compile_flags * 4u + (small_pch ? 1u : 0u) + (wide_pch ? 2u : 0u);
+    if (first) scale = sizes.start(kind, K);
     const uint32_t P_TYPES  = scale.mul[TBL_TYPES] * (small_pch ? 8192  : (wide_pch ? 32768 : 49152));
     const uint32_t P_FIELDS = scale.mul[TBL_FIELDS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
     const uint32_t P_PARAMS = scale.mul[TBL_PARAMS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
@@ -5240,6 +5080,7 @@ static uint32_t build_multi_pch_once(
                 K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
         fflush(stderr);
     }
+    if (!full) sizes.keep(kind, K, scale);
     return full;
 }
 
@@ -5268,7 +5109,9 @@ void gpu_build_multi_pch(
     double& out_ms)
 {
     TableScale scale;
-    while (uint32_t full = build_multi_pch_once(vfs, synth_pch_fids, compile_flags, out_pch, out_ms, scale)) {
+    bool first = true;
+    while (uint32_t full = build_multi_pch_once(vfs, synth_pch_fids, compile_flags, out_pch, out_ms, scale, first)) {
+        first = false;
         if (const char* t = scale.grow(full)) {
             fprintf(stderr, "hip-cc: error: shared headers: too many %s\n", t);
             exit(1);
@@ -5383,7 +5226,7 @@ static uint32_t run_backend_once(
     uint32_t compile_flags,
     const GpuPchContext* pch,
     const int8_t* d_tu_pch_id,
-    const TableScale& scale)
+    TableScale& scale, bool first)
 {
     BackendPool& P = g_backend_pool;
     P.init_events();
@@ -5396,6 +5239,9 @@ static uint32_t run_backend_once(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
     bool wide_heavy = heavy_tu && (num_tus >= 200);
+    static ScaleMemory sizes;
+    const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (wide_heavy ? 4u : 0u);
+    if (first) scale = sizes.start(kind, num_tus);
     const uint32_t MAX_TYPES_TU   = scale.mul[TBL_TYPES] * (single_giant ? 65536 : (wide_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
     const uint32_t MAX_FIELDS_TU  = scale.mul[TBL_FIELDS] * (single_giant ? 131072 : (wide_heavy ? 57344 : (heavy_tu ? 98304 : 16384)));
     const uint32_t MAX_PARAMS_TU  = scale.mul[TBL_PARAMS] * (single_giant ? 131072 : (wide_heavy ? 49152 : (heavy_tu ? 98304 : 16384)));
@@ -6019,14 +5865,15 @@ static uint32_t run_backend_once(
 
     ParseTraceRec* d_ptr = tr ? P.parse_trace.ensure<ParseTraceRec>(1) : nullptr;
     if (tr) HIP_CHECK(hipMemsetAsync(d_ptr, 0, sizeof(ParseTraceRec)));
-    hipEvent_t pe_plan = nullptr, pe_skel = nullptr, pe_main = nullptr, pe_st = nullptr;
+    hipEvent_t pe_plan = nullptr, pe_skel = nullptr, pe_main = nullptr, pe_st = nullptr, pe_flow = nullptr;
     if (tr) {
         HIP_CHECK(hipEventCreate(&pe_plan)); HIP_CHECK(hipEventCreate(&pe_skel));
-        HIP_CHECK(hipEventCreate(&pe_main)); HIP_CHECK(hipEventCreate(&pe_st));
+        HIP_CHECK(hipEventCreate(&pe_main)); HIP_CHECK(hipEventCreate(&pe_st)); HIP_CHECK(hipEventCreate(&pe_flow));
     }
     uint32_t h_par_ctrl[10] = {};
     uint32_t h_icf_stats[4] = {};
     HIP_CHECK(hipEventRecord(P.ev0));
+    uint32_t* d_owners = P.data_owners.ensure<uint32_t>((size_t)num_tus * MAX_DATA_TU / 4u);
     if (total_funcs > 0) {
         const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
         uint32_t icf_blocks = (total_funcs + 255u) / 256u;
@@ -6219,14 +6066,75 @@ static uint32_t run_backend_once(
         }
         if (tr) HIP_CHECK(hipEventRecord(pe_st));
 
+        // 5d. Copy small functions into their callers, and remove the code that can't run or whose result is unused.
+        // Linux only links after that. It takes time, so other programs go without it, see main.hip.
+        if (compile_flags & CF_OPTIMIZE) {
+            const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u));
+            uint8_t* d_flow = P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES);
+            IrInfo* d_info = P.ir_info.ensure<IrInfo>(job_alloc);
+            const uint32_t* d_canon = enable_icf ? d_icf_canon : nullptr;
+            uint32_t* d_next = d_bumps + 6;
+            uint32_t* d_changed = d_par_ctrl + 8;
+            auto read_counter = [&](uint32_t* p) { uint32_t v = 0; HIP_CHECK(hipMemcpy(&v, p, sizeof(v), hipMemcpyDeviceToHost)); return v; };
+            if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+            k_ir_link<<<icf_blocks, 256>>>(ts, pch_ts, d_jobs, d_envs, d_info, total_funcs);
+            for (bool again = enable_icf; again;) { // a function with its own code can be a new difference for its callers
+                HIP_CHECK(hipMemsetAsync(d_changed, 0, sizeof(uint32_t)));
+                k_ir_unshare<<<icf_blocks, 256>>>(ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon, d_info, total_funcs, d_changed);
+                again = read_counter(d_changed) != 0u;
+                if (again && read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+            }
+            k_ir_count<<<warp_blocks, 128>>>(ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_ir_arena, d_meta, d_canon, d_info, total_funcs);
+            k_ir_count_data<<<num_tus, 128>>>(d_envs, num_tus, d_info, total_funcs);
+            // The order: a function after the ones that it copies
+            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
+            k_ir_edges<<<warp_blocks, 128>>>(d_jobs, d_envs, d_ir_arena, d_meta, d_canon, d_info, total_funcs, d_next, nullptr);
+            const uint32_t num_edges = read_counter(d_next);
+            uint32_t* d_edges = P.ir_edges.ensure<uint32_t>((size_t)num_edges * 2u + 2u);
+            uint32_t* d_level = P.ir_level.ensure<uint32_t>((size_t)job_alloc * 5u);
+            uint32_t *d_key = d_level + job_alloc, *d_job = d_key + job_alloc, *d_key_out = d_job + job_alloc, *d_order = d_key_out + job_alloc;
+            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
+            HIP_CHECK(hipMemsetAsync(d_level, 0, sizeof(uint32_t) * total_funcs));
+            if (num_edges) {
+                k_ir_edges<<<warp_blocks, 128>>>(d_jobs, d_envs, d_ir_arena, d_meta, d_canon, d_info, total_funcs, d_next, d_edges);
+                for (uint32_t c = 1u; c;) {
+                    HIP_CHECK(hipMemsetAsync(d_changed, 0, sizeof(uint32_t)));
+                    for (int k = 0; k < 4; k++) k_ir_level<<<std::min((num_edges + 255u) / 256u, sm_cnt * 8u), 256>>>(d_edges, num_edges, d_level, d_changed);
+                    c = read_counter(d_changed);
+                }
+            }
+            k_ir_order<<<icf_blocks, 256>>>(d_meta, d_level, d_info, d_key, d_job, total_funcs);
+            size_t tb = 0;
+            HIP_CHECK(hipcub::DeviceRadixSort::SortPairs(nullptr, tb, d_key, d_key_out, d_job, d_order, (int)total_funcs));
+            HIP_CHECK(hipcub::DeviceRadixSort::SortPairs(P.prim_tmp.ensure<uint8_t>(tb + 16), tb, d_key, d_key_out, d_job, d_order, (int)total_funcs));
+
+            FlowTrace* d_flow_trace = tr ? P.flow_trace.ensure<FlowTrace>(1) : nullptr;
+            if (tr) HIP_CHECK(hipMemset(d_flow_trace, 0, sizeof(FlowTrace)));
+            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
+            k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
+                                          enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, d_flow_trace);
+            if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+            if (tr) {
+                FlowTrace t{};
+                HIP_CHECK(hipMemcpy(&t, d_flow_trace, sizeof(t), hipMemcpyDeviceToHost));
+                fprintf(stderr, "  [TRACE-FLOW] slowest: %u Kclk (follow %u, unused %u, waited %u), %u ops, %u steps, %u labels, %u slots; all: %u Mclk, %u calls\n",
+                        t.kclk, t.run_kclk, t.unused_kclk, t.wait_kclk, t.ops, t.steps, t.labels, t.slots, t.total_mclk, num_edges);
+            }
+            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
+            k_ir_finish<<<blocks, 64>>>(d_jobs, total_funcs, d_ir_arena, d_meta, d_next, d_flow);
+            if (enable_icf) k_ir_sync_copies<<<icf_blocks, 256>>>(d_jobs, d_meta, d_canon, total_funcs);
+        }
+        if (tr) HIP_CHECK(hipEventRecord(pe_flow));
+
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning on all cores
-        k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus);
+        k_post_ir_seed<<<num_tus, 128>>>(d_owners, d_all_data, ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
-        for (int iter = 0; iter < 64; iter++) {
+        for (;;) {
             k_post_ir_scan<<<warp_blocks, 128>>>(
-                ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
+                d_owners, d_all_data, ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
             HIP_CHECK(hipMemsetAsync(d_par_ctrl + 8, 0, sizeof(uint32_t)));
+            k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_par_ctrl + 8);
             k_post_ir_mark<<<mark_blocks, 256>>>(d_envs, d_jobs, total_funcs, d_par_ctrl + 8);
             uint32_t h_chg = 0;
             HIP_CHECK(hipMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), hipMemcpyDeviceToHost));
@@ -6237,23 +6145,26 @@ static uint32_t run_backend_once(
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
     } else {
-        k_post_ir_seed<<<num_tus, 128>>>(ts.d_src, d_tus, d_envs, d_jobs, num_tus); // tables still use names
+        k_post_ir_seed<<<num_tus, 128>>>(d_owners, d_all_data, ts.d_src, d_tus, d_envs, d_jobs, num_tus); // tables still use names
+        k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_par_ctrl + 8);
     }
+    k_post_ir_drop_data<<<num_tus, 128>>>(d_envs, num_tus);
     HIP_CHECK(hipEventRecord(P.ev1));
     HIP_CHECK(hipEventSynchronize(P.ev1));
     HIP_CHECK(hipEventElapsedTime(&fms, P.ev0, P.ev1));
     prof.gpu_func_parse_ir_ms = fms;
     if (tr) {
-        float mp = 0, ms = 0, mm = 0, mst = 0, mpr = 0;
+        float mp = 0, ms = 0, mm = 0, mst = 0, mfl = 0, mpr = 0;
         if (total_funcs > 0) {
             HIP_CHECK(hipEventElapsedTime(&ms, P.ev0, pe_skel));      // ICF
             HIP_CHECK(hipEventElapsedTime(&mp, pe_skel, pe_plan));    // Match + Plan
             HIP_CHECK(hipEventElapsedTime(&mm, pe_plan, pe_main));    // Fused Main
             HIP_CHECK(hipEventElapsedTime(&mst, pe_main, pe_st));     // Stitch + ICF verify
-            HIP_CHECK(hipEventElapsedTime(&mpr, pe_st, P.ev1));       // Post-IR prune
+            HIP_CHECK(hipEventElapsedTime(&mfl, pe_st, pe_flow));     // Dead code
+            HIP_CHECK(hipEventElapsedTime(&mpr, pe_flow, P.ev1));     // Post-IR prune
         }
         hipEventDestroy(pe_plan); hipEventDestroy(pe_skel);
-        hipEventDestroy(pe_main); hipEventDestroy(pe_st);
+        hipEventDestroy(pe_main); hipEventDestroy(pe_st); hipEventDestroy(pe_flow);
         ParseTraceRec pt{};
         HIP_CHECK(hipMemcpy(&pt, d_ptr, sizeof(ParseTraceRec), hipMemcpyDeviceToHost));
         char fnm[96] = "?";
@@ -6275,8 +6186,8 @@ static uint32_t run_backend_once(
         } else {
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_parse_to_ir<true, true>, 64, 0);
         }
-        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f pr=%.2f] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
-                fms, mp, ms, mm, mst, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
+        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f flow=%.2f pr=%.2f] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
+                fms, mp, ms, mm, mst, mfl, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
                 h_par_ctrl[1], h_par_ctrl[6], (((compile_flags & CF_KERNEL_MODEL) == 0 && h_par_ctrl[5] == 0) ? 1u : 0u),
                 occ_blks, pt.max_kclk, pt.tu_id, fnm, pt.tok_len, pt.ir_len);
         fprintf(stderr, "  [PROF-PARSE] const=%lluK(%u) inval=%lluK(%u,%utoks) inl=%lluK(i1=%u,i4=%u,%utoks) asm=%lluK(%u) rw=%lluK(%u) sym=%lluK(%u) typep=%lluK(%u)\n",
@@ -6696,6 +6607,7 @@ static uint32_t run_backend_once(
         };
     }
     prof.total_code_bytes = code_sum;
+    sizes.keep(kind, num_tus, scale);
     return 0u;
 }
 
@@ -6709,7 +6621,9 @@ void gpu_run_backend(
     const int8_t* d_tu_pch_id)
 {
     TableScale scale;
-    while (uint32_t full = run_backend_once(ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale)) {
+    bool first = true;
+    while (uint32_t full = run_backend_once(ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale, first)) {
+        first = false;
         if (const char* t = scale.grow(full)) {
             out.error = std::string("too many ") + t;
             break;

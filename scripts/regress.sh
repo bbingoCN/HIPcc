@@ -1,27 +1,32 @@
 #!/usr/bin/env bash
 # Runs the two collections of small programs that HIPcc once compiled wrongly.
-#   tests/regress  checks itself: main returns 0, the number of the failed check, or 98 if it never got to the end
+#   tests/regress  checks itself: main returns 0, the number of the failed check, or 98 if it never got to the end.
+#                  Runs twice, the second time with the optimizer that kernels are compiled with
 #   tests/compare  has to print the same as when gcc compiles it
 # usage: regress.sh [name pattern]   (HIP_CC and HIP_LD pick the tools)
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
-G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/b $d/ref; find $d -type f -delete
+G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/o $d/b $d/ref; find $d -type f -delete
 # Known gaps. They have to stay errors, not turn into wrong code.
 errors=' d08_complex d10_nested_function '
 # A `const` on the pointed-to type is not part of a type yet.
 gaps=' types_compatible '
+# Only links once the unused code is gone.
+optimized_only=' dead_code '
 fail=0 pass=0
 ok() { pass=$((pass + 1)); }; bad() { echo "FAIL $*"; fail=1; }
 a=($(ls tests/regress/*"${1:-}"*.c 2>/dev/null)); b=($(ls tests/compare/*"${1:-}"*.c 2>/dev/null))
 [ ${#a[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/a "${a[@]}" > $d/a.log 2>&1
+[ ${#a[@]} -gt 0 ] && HIP_CC_OPTIMIZE=1 timeout 60 "$G" --outdir $d/o "${a[@]}" > $d/o.log 2>&1
 [ ${#b[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/b "${b[@]}" > $d/b.log 2>&1
 for f in "${b[@]}"; do n=$(basename "$f" .c); echo "$f $n"; done | xargs -P"$(nproc)" -L1 bash -c 'cc -w -O0 $0 -o build/regress/ref/$1 -lm 2> /dev/null'
-for f in "${a[@]}"; do n=$(basename "$f" .c)
-    if [[ $errors == *" $n "* ]]; then [ -e $d/a/$n.o ] && bad "$n: compiles, but is expected to be an error" || ok; continue; fi
-    [ -e $d/a/$n.o ] || { bad "$n: $(grep -m1 "$n" $d/a.log)"; continue; }
-    "$L" $d/a/$n.o -o $d/a/$n -lm 2> $d/link || { bad "$n: $(tail -1 $d/link)"; continue; }
-    out=$(timeout 5 $d/a/$n 2>&1); rc=$?; [ $rc -eq 0 ] && ok || bad "$n: exit $rc, checks: $out"
-done
+for v in a o; do for f in "${a[@]}"; do n=$(basename "$f" .c); as=$n; [ $v = o ] && as="$n, optimized"
+    [ $v = a ] && [[ $optimized_only == *" $n "* ]] && continue
+    if [[ $errors == *" $n "* ]]; then [ -e $d/$v/$n.o ] && bad "$as: compiles, but is expected to be an error" || ok; continue; fi
+    [ -e $d/$v/$n.o ] || { bad "$as: $(grep -m1 "$n" $d/$v.log)"; continue; }
+    "$L" $d/$v/$n.o -o $d/$v/$n -lm 2> $d/link || { bad "$as: $(tail -1 $d/link)"; continue; }
+    out=$(timeout 5 $d/$v/$n 2>&1); rc=$?; [ $rc -eq 0 ] && ok || bad "$as: exit $rc, checks: $out"
+done; done
 for f in "${b[@]}"; do n=$(basename "$f" .c); [[ $gaps == *" $n "* ]] && continue
     [ -e $d/ref/$n ] || { echo "skip $n: gcc does not build it"; continue; }
     [ -e $d/b/$n.o ] || { bad "$n: $(grep -m1 "$n" $d/b.log)"; continue; }

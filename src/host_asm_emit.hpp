@@ -288,12 +288,13 @@ static inline bool assemble_tu(const MiniGasWavePack& pack, const MiniTuSlice& s
             const IrOp& o = ops[i];
             int32_t d32 = (int32_t)(int64_t)o.imm;
             switch (o.op) {
-                case IR_NOP: case IR_ASM_BARRIER: break;
+                case IR_NOP: case IR_ASM_BARRIER: case IR_ASM_SYM: case IR_ASM_EDGE: case IR_NORETURN: case IR_FRESH: break;
                 case IR_CLABEL: {
                     std::string lbl;
                     lbl.reserve(40);
                     lbl.append(".Lclbl_", 7);
                     lbl += std::to_string(fd.sym_id);
+                    if (const uint32_t c = ir_copy(o)) { lbl.push_back('c'); lbl += std::to_string(c); }
                     if (o.aux > 0) { lbl.append("_i", 2); lbl += std::to_string(o.aux); }
                     lbl.push_back('_');
                     std::string_view cname = sv_from_packed(o.imm);
@@ -475,12 +476,26 @@ static inline bool assemble_tu(const MiniGasWavePack& pack, const MiniTuSlice& s
                 case IR_CVTSI2SS64:  enc.cvtsi2ss64(o.r1, o.r2); break;
                 case IR_CVTTSD2SI64: enc.cvttsd2si64(o.r1, o.r2); break;
                 case IR_CVTTSS2SI64: enc.cvttss2si64(o.r1, o.r2); break;
-                case IR_INLINE_ASM:
-                    if (!text(slice(asms, o.imm & 0xFFFFFFFFULL, o.imm >> 32), "asm in function `" + fnm + "'")) return false;
+                case IR_INLINE_ASM: {
+                    std::string_view code = slice(asms, o.imm & 0xFFFFFFFFULL, o.imm >> 32);
+                    std::string renamed;
+                    if (const uint32_t c = ir_copy(o)) { // the labels of this copy, named as in IR_CLABEL
+                        static constexpr std::string_view L = ".Lclbl_";
+                        for (size_t at; (at = code.find(L)) != std::string_view::npos;) {
+                            renamed.append(code.substr(0, at + L.size()));
+                            code.remove_prefix(at + L.size());
+                            while (!code.empty() && code[0] >= '0' && code[0] <= '9') code.remove_prefix(1); // the function it was written in
+                            renamed += std::to_string(fd.sym_id) + "c" + std::to_string(c);
+                        }
+                        renamed.append(code);
+                        code = renamed;
+                    }
+                    if (!text(code, "asm in function `" + fnm + "'")) return false;
                     if (as.current_section() != home) return fail("asm in function `" + fnm + "': it doesn't return to the section it began in");
                     if (as.current_mode() != 64) return fail("asm in function `" + fnm + "': it doesn't return to `.code64'");
                     as.code_follows();
                     break;
+                }
                 default: return fail("function `" + fnm + "': IR op " + std::to_string(o.op) + " can't be encoded next to asm");
             }
         }

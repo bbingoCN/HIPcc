@@ -85,6 +85,7 @@ enum CompileFlags : uint32_t {
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
     CF_SHORT_WCHAR   = 1u << 3, // -fshort-wchar: wchar_t is unsigned short
+    CF_OPTIMIZE      = 1u << 6, // copy small functions into their callers and remove code that is not needed
     CF_IMPLICIT_FUNC = 1u << 5, // a function can be called without a declaration, as in C89
     CF_KERNEL_PIC    = 1u << 4, // -fpic with CF_KERNEL_MODEL: symbols are addressed relative to the code, still without a GOT
 };
@@ -374,6 +375,11 @@ struct VfsFileEntry {
     uint32_t guard_off;     // offset in vfs_paths
     uint32_t guard_len;
 };
+// Stands for the value of a macro that is different for each unit, in the headers that they share. Text that
+// has it in it can't be shared, see gpu_find_unit_marks().
+#define UNIT_MARK "__hip_cc_per_unit__"
+static constexpr uint32_t VFS_OWN_DIRS_UNKNOWN = UINT32_MAX; // guard_len of a header that is shared between files with different ones
+
 
 struct VfsLookupSlot {
     uint64_t key_hash;      // hash of lookup key (full path or "dir_idx:rel_path")
@@ -399,6 +405,9 @@ struct GpuVfs {
     uint32_t*      d_inc_off;
     uint32_t*      d_inc_len;
     uint32_t       num_inc_dirs;
+    // The directories [own_lo, own_hi) are only for some files of the batch. The entry of such a file has its
+    // part in guard_off and guard_len; it has no include guard.
+    uint32_t       own_lo, own_hi;
 
     // CLI -D predefined macros buffer (already formatted as "#define NAME VAL\n")
     char*          d_predefs;

@@ -4,6 +4,11 @@
 #include "host_vfs.hpp"
 #include "host_x86_as.hpp"
 #include <chrono>
+#include <condition_variable>
+#include <deque>
+#include <functional>
+#include <map>
+#include <set>
 #include <filesystem>
 #include <fstream>
 #include <unordered_map>
@@ -13,6 +18,7 @@
 #include <fcntl.h>
 #include <unistd.h>
 #include <signal.h>
+#include <sys/file.h>
 #include <sys/socket.h>
 #include <sys/un.h>
 #include <sys/stat.h>
@@ -44,7 +50,18 @@ static std::string resolve_builtin_inc() {
     return "include";
 }
 
+// Commands for one file each that differ in little can run as one batch, see run_units(). What a file then has
+// for itself:
+struct UnitOpts {
+    std::string out_file, dep_file;
+    std::vector<std::string> dep_targets;
+    bool deps = false, deps_user = false, deps_phony = false;
+    VfsUnit vfs;
+};
+
 struct CliOpts {
+    std::vector<UnitOpts> units;                 // one for each input, or none
+    std::function<void(uint32_t, bool)> unit_done; // called with an index and whether its object is written
     std::vector<std::string> inputs;
     std::vector<std::string> link_args; // objects, libraries and linker options, in command line order
     std::vector<std::string> inc_dirs;
@@ -232,7 +249,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if ((a == "-MT" || a == "-MQ") && i + 1 < argc) { opt.dep_targets.push_back(argv[++i]); }
         else if (a.rfind("-MT", 0) == 0 || a.rfind("-MQ", 0) == 0) { opt.dep_targets.push_back(a.substr(3)); }
         else if ((a == "-include" || a == "-imacros") && i + 1 < argc) { opt.force_includes.push_back(argv[++i]); }
-        else if (a == "-mcmodel=kernel") { opt.compile_flags |= CF_KERNEL_MODEL; opt.lang.pic = opt.lang.pie = 0; }
+        else if (a == "-mcmodel=kernel") { opt.compile_flags |= CF_KERNEL_MODEL | CF_OPTIMIZE; opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fno-PIE" || a == "-fno-pie") { opt.compile_flags |= CF_KERNEL_MODEL; opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fno-PIC" || a == "-fno-pic") { opt.lang.pic = opt.lang.pie = 0; }
         else if (a == "-fPIC" || a == "-fpic") { opt.lang.pic = a == "-fPIC" ? 2 : 1; opt.lang.pie = 0; }
@@ -328,6 +345,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     for (const auto& w : opt.warnings) fprintf(stderr, "hip-cc: warning: %s\n", w.c_str());
     if (opt.lang.version < 199901) opt.compile_flags |= CF_IMPLICIT_FUNC;
     if ((opt.compile_flags & CF_KERNEL_MODEL) && opt.lang.pic) opt.compile_flags |= CF_KERNEL_PIC;
+    if (const char* e = getenv("HIP_CC_OPTIMIZE")) opt.compile_flags = *e == '0' ? opt.compile_flags & ~CF_OPTIMIZE : opt.compile_flags | CF_OPTIMIZE;
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
     opt.lang.short_wchar = (opt.compile_flags & CF_SHORT_WCHAR) != 0;
     return !opt.inputs.empty() || !opt.asm_inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
@@ -520,15 +538,15 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 static constexpr int RC_MORE_HEADERS = -1000;
 
 // Make rules for one file (-MD and its relatives).
-static std::string make_rule(const CliOpts& opt, const std::string& target, const std::vector<std::string>& files) {
+static std::string make_rule(const std::vector<std::string>& dep_targets, bool phony, const std::string& target, const std::vector<std::string>& files) {
     auto quote = [](const std::string& s) {
         std::string r;
         for (char c : s) { if (c == ' ' || c == '#') r += '\\'; if (c == '$') r += '$'; r += c; }
         return r;
     };
     std::string r;
-    if (opt.dep_targets.empty()) r = quote(target);
-    for (const auto& t : opt.dep_targets) r += (r.empty() ? "" : " ") + t;
+    if (dep_targets.empty()) r = quote(target);
+    for (const auto& t : dep_targets) r += (r.empty() ? "" : " ") + t;
     r += ":";
     size_t col = r.size();
     for (const auto& f : files) {
@@ -538,7 +556,7 @@ static std::string make_rule(const CliOpts& opt, const std::string& target, cons
         col += q.size() + 1;
     }
     r += "\n";
-    if (opt.deps_phony) for (size_t i = 1; i < files.size(); i++) r += quote(files[i]) + ":\n";
+    if (phony) for (size_t i = 1; i < files.size(); i++) r += quote(files[i]) + ":\n";
     return r;
 }
 
@@ -630,7 +648,9 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     vfs_b.after_dirs  = opt.after_dirs;
     vfs_b.extra_files = extra;
     vfs_b.prefix_maps = opt.prefix_maps;
-    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar});
+    for (const UnitOpts& u : opt.units) vfs_b.units.push_back(u.vfs);
+    const bool units = !opt.units.empty();
+    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar, units});
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
     bool enable_pch = (opt.inputs.size() >= 16 && !opt.preprocess && !opt.deps_only && getenv("HIP_CC_NO_PCH") == nullptr);
@@ -647,8 +667,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
     }
 
+    // The daemon keeps the headers of a command for the next one like it. Merged commands never come twice.
+    if (daemon && units && daemon->cached_pch_valid) { gpu_release_multi_pch(daemon->cached_pch); daemon->cached_pch_valid = false; }
     std::string env_key, req_key;
-    if (daemon) {
+    if (daemon && !units) {
         daemon->release_big_gpu_pools_if_low_vram(opt.inputs.size());
         char cwdbuf[4096];
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
@@ -683,7 +705,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
 
-    if (daemon && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
+    if (daemon && !units && daemon->vfs_snap.valid && daemon->vfs_snap.req_key == req_key &&
         daemon->vfs_snap.validate_disk_unchanged())
     {
         vfs_tier1_hit   = true;
@@ -728,7 +750,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         // Phase 0B: Single-Slab Bulk H2D Upload
         if (daemon) {
             gpu_frontend_invalidate_pp_cache();
-            have_tracking = vfs_b.collect_tracking_and_pch_sig(
+            if (!units) have_tracking = vfs_b.collect_tracking_and_pch_sig(
                 env_key, pch_plan, tracked_files, tracked_dirs, cur_pch_sig_lo, cur_pch_sig_hi);
         }
         vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
@@ -786,7 +808,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     for (uint32_t pos = 0; pos < total_tus; pos++) {
         uint32_t orig_idx = wave_order[pos];
         bool dup = stem_counts[fast_stem(opt.inputs[orig_idx])] > 1;
-        if (opt.inputs.size() == 1 && !opt.out_file.empty()) {
+        if (units) {
+            all_out_paths[pos] = opt.units[orig_idx].out_file;
+            all_rel_names[pos] = opt.units[orig_idx].out_file;
+        } else if (opt.inputs.size() == 1 && !opt.out_file.empty()) {
             all_out_paths[pos] = opt.out_file;
             all_rel_names[pos] = fast_stem(opt.out_file) + ".o";
         } else {
@@ -1079,7 +1104,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             bool rebuild = vfs_tier1_hit; // the builder has not looked at the disk
             for (const auto& m : report.missing) {
                 int32_t dir_id = -1;
-                const std::string path = vfs_tier1_hit ? "" : vfs_b.find_unloaded(m.includer, m.includer_dir, m.name, m.quoted, m.next, dir_id);
+                const std::string path = vfs_tier1_hit ? "" : vfs_b.find_unloaded(m.includer, m.includer_dir, m.name, m.quoted, m.next, h_tus[m.tu].vfs_file_id, dir_id);
                 if (path.empty()) continue;
                 if (std::none_of(extra.begin(), extra.end(), [&](const auto& e) { return e.first == path; })) extra.emplace_back(path, dir_id);
             }
@@ -1095,7 +1120,11 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             }
         }
         std::vector<bool> bad(w_count, false);
-        for (const auto& d : report.diags) bad[d.tu] = bad[d.tu] || d.error;
+        for (const auto& d : report.diags) bad[d.tu] = bad[d.tu] || d.error || units; // a unit with a message is compiled on its own, which shows it
+        if (units) {
+            const std::vector<uint32_t> marked = gpu_find_unit_marks(ts, d_tus, w_count);
+            for (uint32_t i = 0; i < w_count; i++) if (marked[i / 32u] >> (i % 32u) & 1u) bad[i] = true;
+        }
         const bool any_bad = std::find(bad.begin(), bad.end(), true) != bad.end();
         for (const auto& d : report.diags) {
             if (any_bad && !bad[d.tu]) continue; // shown when the file is compiled again
@@ -1109,20 +1138,25 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
         if (any_bad) { drop(bad); continue; }
 
-        if (opt.deps) {
+        if (opt.deps || units) {
             const auto inc = gpu_frontend_included_files(w_count);
             for (uint32_t i = 0; i < w_count; i++) {
                 std::vector<std::string> names;
+                const UnitOpts* unit = units ? &opt.units[wave_order[members[i]]] : nullptr;
+                if (unit && !unit->deps) continue;
+                if (unit) names.push_back(opt.inputs[wave_order[members[i]]]);
                 for (int32_t f : inc[i]) {
                     const int32_t dir = vfs_file_dir(f);
-                    if (f != h_tus[i].vfs_file_id && opt.deps_user && dir >= (int)(opt.quote_dirs.size() + opt.inc_dirs.size())) continue;
+                    if (f != h_tus[i].vfs_file_id && (unit ? unit->deps_user : opt.deps_user) && dir >= (int)opt.quote_dirs.size() + (int)opt.inc_dirs.size() + vfs_b.own_hi - vfs_b.own_lo) continue;
+                    if (unit && (f == h_tus[i].vfs_file_id || vfs_file_name(f) == names[0])) continue;
                     if (opt.inputs[wave_order[members[i]]] == "-" && f == h_tus[i].vfs_file_id) continue; // standard input
+                    if (vfs_file_name(f).rfind(VIRTUAL_FILE_PREFIX, 0) == 0) continue; // made by the compiler
                     names.push_back(vfs_file_name(f));
                 }
-                std::string obj = all_out_paths[members[i]], dep = opt.dep_file;
+                std::string obj = all_out_paths[members[i]], dep = unit ? unit->dep_file : opt.dep_file;
                 if (opt.deps_only) obj = fast_stem(opt.inputs[wave_order[members[i]]]) + ".o";
                 if (dep.empty()) dep = opt.deps_only ? (opt.out_file.empty() ? "-" : opt.out_file) : (has_suffix(obj, ".o") ? obj.substr(0, obj.size() - 2) : obj) + ".d";
-                if (!write_text_file(dep, make_rule(opt, obj, names))) failed++;
+                if (!write_text_file(dep, unit ? make_rule(unit->dep_targets, unit->deps_phony, obj, names) : make_rule(opt.dep_targets, opt.deps_phony, obj, names))) failed++;
             }
         }
         if (opt.preprocess || opt.deps_only) {
@@ -1182,7 +1216,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         auto tw0 = std::chrono::high_resolution_clock::now();
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
-        sink.dir_fd = (opt.inputs.size() == 1 && !opt.out_file.empty()) ? -1 : out_dir_fd;
+        sink.dir_fd = (opt.inputs.size() == 1 && !opt.out_file.empty()) || units ? -1 : out_dir_fd;
+        auto report_units = [&opt, ids = [&] { std::vector<uint32_t> v; if (units) for (uint32_t m : members) v.push_back(wave_order[m]); return v; }()](bool ok) {
+            for (uint32_t id : ids) opt.unit_done(id, ok);
+        };
         sink.archive_path = opt.emit_archive;
         sink.paths.resize(w_count);
         sink.rel_names.resize(w_count);
@@ -1196,11 +1233,15 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         if (obj_out.async_finalize_and_write) {
             auto fn = std::move(obj_out.async_finalize_and_write);
             if (num_waves > 1) {
-                writer_thr = std::thread([fn = std::move(fn), sink = std::move(sink), append_ar, &writer_err]() {
-                    if (!fn(sink, append_ar)) writer_err = true;
+                writer_thr = std::thread([fn = std::move(fn), sink = std::move(sink), append_ar, &writer_err, report_units]() {
+                    const bool ok = fn(sink, append_ar);
+                    if (!ok) writer_err = true;
+                    report_units(ok);
                 });
             } else {
-                if (!fn(sink, append_ar)) {
+                const bool ok = fn(sink, append_ar);
+                report_units(ok);
+                if (!ok) {
                     precreator.join_all();
                     join_bg_pin();
                     if (out_dir_fd >= 0) ::close(out_dir_fd);
@@ -1223,12 +1264,16 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             job.precreated = wave_precreated;
 
             if (num_waves > 1) {
-                writer_thr = std::thread([j = std::move(job), &writer_err]() {
-                    write_all_parallel(j, writer_err);
+                writer_thr = std::thread([j = std::move(job), &writer_err, report_units]() {
+                    bool e = false;
+                    write_all_parallel(j, e);
+                    if (e) writer_err = true;
+                    report_units(!e);
                 });
             } else {
                 bool e1 = false;
                 write_all_parallel(job, e1);
+                report_units(!e1);
                 if (e1) {
                     precreator.join_all();
                     join_bg_pin();
@@ -1343,6 +1388,11 @@ static int run_compile(const CliOpts& opt, DaemonState* daemon) {
 static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
+static const char* const DAEMON_ENV_KEYS[] = {
+    "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS", "HIP_CC_OPTIMIZE",
+    "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
+};
+
 
 static std::string default_daemon_sock() {
     if (const char* e = getenv("HIP_CC_DAEMON_SOCK")) {
@@ -1461,12 +1511,8 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
         std::string cwd = ::getcwd(cwdbuf, sizeof(cwdbuf)) ? cwdbuf : ".";
         write_str(req, cwd);
 
-        static const char* ENV_KEYS[] = {
-            "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS",
-            "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
-        };
         std::vector<std::pair<std::string, std::string>> envs;
-        for (const char* k : ENV_KEYS) {
+        for (const char* k : DAEMON_ENV_KEYS) {
             if (const char* v = getenv(k)) envs.emplace_back(k, v);
         }
         write_u32(req, (uint32_t)envs.size());
@@ -1495,8 +1541,144 @@ static int run_daemon_client(int argc, char** argv, const std::string& sock_path
 
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
 
+struct DaemonRequest {
+    int fd = -1;
+    uint32_t cmd = 0;
+    std::string cwd;
+    std::vector<std::pair<std::string, std::string>> envs;
+    std::vector<std::string> args;
+    std::unique_ptr<CliOpts> opt; // of a request that can be merged
+
+    bool read() {
+        uint32_t magic = 0, nenv = 0, nargs = 0;
+        if (!read_u32_fd(fd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(fd, cmd)) return false;
+        if (cmd == DCMD_STOP) return true;
+        if (cmd != DCMD_COMPILE || !read_str_fd(fd, cwd) || !read_u32_fd(fd, nenv) || nenv > 64u) return false;
+        envs.resize(nenv);
+        for (auto& e : envs) if (!read_str_fd(fd, e.first) || !read_str_fd(fd, e.second)) return false;
+        if (!read_u32_fd(fd, nargs) || nargs > (1u << 20)) return false;
+        args.resize(nargs);
+        for (auto& a : args) if (!read_str_fd(fd, a)) return false;
+        return true;
+    }
+    void answer(int rc, const std::string& out_s, const std::string& err_s) {
+        std::vector<uint8_t> resp;
+        resp.reserve(16 + out_s.size() + err_s.size());
+        write_u32(resp, (uint32_t)(int32_t)rc);
+        write_str(resp, out_s);
+        write_str(resp, err_s);
+        write_all_fd(fd, resp.data(), resp.size());
+        ::close(fd);
+        fd = -1;
+    }
+    // `-c` of one C file. The rest is up to merge_key().
+    bool may_merge() const {
+        bool c = false;
+        int files = 0;
+        for (size_t i = 1; i < args.size(); i++) {
+            c = c || args[i] == "-c";
+            files += has_suffix(args[i], ".c") && args[i][0] != '-';
+        }
+        return c && files == 1;
+    }
+};
+
+static std::string macro_name(const std::string& define) { return define.substr(0, Predefines::name_len(define)); }
+
+// Commands with the same key can be merged, whatever their other -I directories and the values of their macros.
+static std::string merge_key(const DaemonRequest& r) {
+    const CliOpts& o = *r.opt;
+    if (!o.compile_only || o.asm_out || o.preprocess || o.deps_only || o.profile || o.inputs.size() != 1 || !o.asm_inputs.empty() || !o.link_args.empty() ||
+        !o.out_dir.empty() || !o.emit_archive.empty() || !o.units.empty() || o.out_file.empty() || o.inputs[0] == "-") return "";
+    std::string k = r.cwd;
+    auto add = [&](const std::string& s) { k += '\0'; k += s; };
+    for (const auto& e : r.envs) { add(e.first); add(e.second); }
+    add(std::to_string(o.compile_flags)); add(std::to_string(o.lang.version)); add(o.builtin_inc);
+    for (int v : {(int)o.lang.strict, (int)o.lang.freestanding, (int)o.lang.trigraphs, o.lang.pic, o.lang.pie, (int)o.lang.m32, (int)o.nostdinc}) add(std::to_string(v));
+    for (const auto& m : o.prefix_maps) { add(m.first); add(m.second); }
+    for (const auto* l : {&o.quote_dirs, &o.system_dirs, &o.after_dirs, &o.force_includes}) { add("|"); for (const auto& s : *l) add(s); }
+    add(o.inc_dirs.empty() ? "" : o.inc_dirs[0]);
+    std::set<std::string> names;
+    for (const auto& d : o.defines) {
+        const std::string n = macro_name(d);
+        if (d.rfind("-U", 0) == 0) add(d);
+        else if (d.compare(n.size(), 1, "(") == 0 || !names.insert(n).second) return ""; // has parameters, or is defined twice
+    }
+    for (const auto& n : names) add(n);
+    return k;
+}
+
+// Compiles files with different -I directories, macro values and outputs as one batch, and answers the requests
+// whose file compiled without a message.
+static void run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemon) {
+    CliOpts all = *reqs[0]->opt;
+    all.inputs.clear();
+    all.out_file.clear();
+    all.dep_file.clear();
+    all.dep_targets.clear();
+    all.deps = false;
+    all.batch_size = 64;
+    if (const char* e = getenv("HIP_CC_UNITS")) all.batch_size = std::max(1, atoi(e));
+    // The directories at the start that all have, and the macros that all give the same value, are shared.
+    size_t common = all.inc_dirs.size();
+    std::map<std::string, std::string> values;
+    std::set<std::string> differ;
+    for (const DaemonRequest* r : reqs) {
+        const CliOpts& o = *r->opt;
+        size_t k = 0;
+        while (k < common && k < o.inc_dirs.size() && o.inc_dirs[k] == all.inc_dirs[k]) k++;
+        common = k;
+        for (const auto& d : o.defines) {
+            const std::string n = macro_name(d);
+            const auto it = values.emplace(n, d).first;
+            if (d.rfind("-U", 0) != 0 && it->second != d) differ.insert(n);
+        }
+    }
+    all.inc_dirs.resize(common);
+    all.defines.erase(std::remove_if(all.defines.begin(), all.defines.end(), [&](const std::string& d) { return differ.count(macro_name(d)) != 0; }), all.defines.end());
+    std::vector<DaemonRequest*> left = reqs;
+    std::vector<std::pair<std::string, int32_t>> extra;
+    for (int rc = RC_MORE_HEADERS; rc == RC_MORE_HEADERS && left.size() > 1;) {
+        CliOpts o = all;
+        for (const DaemonRequest* r : left) {
+            const CliOpts& c = *r->opt;
+            UnitOpts u;
+            u.out_file = c.out_file; u.dep_file = c.dep_file; u.dep_targets = c.dep_targets;
+            u.deps = c.deps; u.deps_user = c.deps_user; u.deps_phony = c.deps_phony;
+            u.vfs.inc_dirs.assign(c.inc_dirs.begin() + (long)common, c.inc_dirs.end());
+            for (const auto& d : c.defines) if (differ.count(macro_name(d))) u.vfs.defines.push_back(d);
+            std::sort(u.vfs.defines.begin(), u.vfs.defines.end());
+            o.inputs.push_back(c.inputs[0]);
+            o.units.push_back(std::move(u));
+        }
+        o.unit_done = [&](uint32_t i, bool ok) { if (ok) left[i]->answer(0, "", ""); };
+        if (getenv("HIP_CC_TRACE")) {
+            fprintf(stderr, "[TRACE-UNITS]");
+            for (const UnitOpts& u : o.units) fprintf(stderr, " %s", u.out_file.c_str());
+            fprintf(stderr, "\n");
+        }
+        rc = run_compile_once(o, &daemon, extra);
+        left.erase(std::remove_if(left.begin(), left.end(), [](const DaemonRequest* r) { return r->fd < 0; }), left.end());
+    }
+}
+
 static int run_daemon_server(const std::string& sock_path) {
     signal(SIGPIPE, SIG_IGN);
+
+    // There is one daemon for a socket. Before anything that takes memory, because many can be started at once. A client
+    // that starts one has the lock and hands it over; without that, one that is about to end gets some time.
+    int lock = -1;
+    if (const char* e = getenv("HIP_CC_DAEMON_LOCK_FD")) lock = atoi(e);
+    ::unsetenv("HIP_CC_DAEMON_LOCK_FD");
+    if (lock >= 0) ::fcntl(lock, F_SETFD, FD_CLOEXEC);
+    else {
+        lock = ::open((sock_path + ".lock").c_str(), O_RDWR | O_CREAT | O_CLOEXEC, 0600);
+        if (lock < 0) { perror("hip-cc --daemon lock"); return 1; }
+        for (int tries = 0; ::flock(lock, LOCK_EX | LOCK_NB) != 0; tries++) {
+            if (tries == 100) { fprintf(stderr, "hip-cc --daemon: another one uses %s\n", sock_path.c_str()); return 1; }
+            usleep(100000);
+        }
+    }
 
     DaemonState daemon;
     daemon.init_once();
@@ -1527,94 +1709,99 @@ static int run_daemon_server(const std::string& sock_path) {
     int orig_err = ::dup(STDERR_FILENO);
     int mf_out = (int)::syscall(SYS_memfd_create, "hip_cc_out", 0);
     int mf_err = (int)::syscall(SYS_memfd_create, "hip_cc_err", 0);
+    if (::listen(srv, 4096) != 0) perror("hip-cc --daemon listen");
 
-    static const char* ENV_KEYS[] = {
-        "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS",
-        "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
-    };
-
-    while (true) {
-        int cfd = ::accept(srv, nullptr, nullptr);
-        if (cfd < 0) {
-            if (errno == EINTR) continue;
-            break;
+    // A thread takes the requests, so that the ones that come while the GPU is busy can be merged.
+    std::mutex mtx;
+    std::condition_variable arrived;
+    std::deque<std::unique_ptr<DaemonRequest>> queue;
+    bool stopping = false;
+    std::thread([&] {
+        while (true) {
+            int cfd = ::accept4(srv, nullptr, nullptr, SOCK_CLOEXEC);
+            if (cfd < 0) { if (errno == EINTR || errno == ECONNABORTED || errno == EMFILE) { usleep(1000); continue; } break; }
+            auto r = std::make_unique<DaemonRequest>();
+            r->fd = cfd;
+            const bool ok = r->read();
+            std::lock_guard<std::mutex> g(mtx);
+            if (ok && r->cmd == DCMD_STOP) stopping = true;
+            if (ok) queue.push_back(std::move(r)); else ::close(cfd);
+            arrived.notify_one();
         }
-        uint32_t magic = 0, cmd = 0;
-        if (!read_u32_fd(cfd, magic) || magic != DAEMON_MAGIC || !read_u32_fd(cfd, cmd)) {
-            ::close(cfd);
-            continue;
-        }
-        if (cmd == DCMD_STOP) {
-            std::vector<uint8_t> resp;
-            write_u32(resp, 0);
-            write_str(resp, "");
-            write_str(resp, "");
-            write_all_fd(cfd, resp.data(), resp.size());
-            ::close(cfd);
-            break;
-        }
-        if (cmd != DCMD_COMPILE) { ::close(cfd); continue; }
+    }).detach();
 
-        std::string cwd;
-        uint32_t nenv = 0, rargc = 0;
-        if (!read_str_fd(cfd, cwd) || !read_u32_fd(cfd, nenv)) { ::close(cfd); continue; }
-        std::vector<std::pair<std::string, std::string>> envs(nenv);
-        bool ok = true;
-        for (uint32_t i = 0; i < nenv && ok; i++) ok = read_str_fd(cfd, envs[i].first) && read_str_fd(cfd, envs[i].second);
-        if (ok) ok = read_u32_fd(cfd, rargc);
-        std::vector<std::string> args(rargc);
-        for (uint32_t i = 0; i < rargc && ok; i++) ok = read_str_fd(cfd, args[i]);
-        if (!ok) { ::close(cfd); continue; }
-
-        // Apply client env & cwd
-        for (const char* k : ENV_KEYS) ::unsetenv(k);
-        for (const auto& kv : envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
-        if (!cwd.empty()) { int cr = ::chdir(cwd.c_str()); (void)cr; }
-
-        // Capture stdout & stderr into persistent zero-deadlock in-RAM memfds (zero memfd_create per call!)
-        if (::ftruncate(mf_out, 0) != 0) {}
-        ::lseek(mf_out, 0, SEEK_SET);
-        if (::ftruncate(mf_err, 0) != 0) {}
-        ::lseek(mf_err, 0, SEEK_SET);
+    // Runs `work` in the directory and with the variables of a request. Returns what it printed.
+    auto run_for = [&](const DaemonRequest& r, const std::function<int()>& work, std::string& out_s, std::string& err_s) {
+        for (const char* k : DAEMON_ENV_KEYS) ::unsetenv(k);
+        for (const auto& kv : r.envs) ::setenv(kv.first.c_str(), kv.second.c_str(), 1);
+        if (!r.cwd.empty()) { int cr = ::chdir(r.cwd.c_str()); (void)cr; }
+        for (int fd : {mf_out, mf_err}) { if (::ftruncate(fd, 0) != 0) {} ::lseek(fd, 0, SEEK_SET); }
         fflush(stdout); fflush(stderr);
         ::dup2(mf_out, STDOUT_FILENO);
         if (!getenv("HIP_CC_DAEMON_DEBUG")) ::dup2(mf_err, STDERR_FILENO);
-
-        std::vector<char*> cargv(rargc);
-        for (uint32_t i = 0; i < rargc; i++) cargv[i] = &args[i][0];
-        CliOpts opt;
-        int rc = 1;
-        if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            rc = cli_answer(opt);
-        } else {
-            GpuLock lock;
-            rc = run_compile_and_link(opt, &daemon);
-        }
-
+        const int rc = work();
         fflush(stdout); fflush(stderr);
         ::dup2(orig_out, STDOUT_FILENO);
         ::dup2(orig_err, STDERR_FILENO);
-
-        auto read_memfd = [](int mfd) -> std::string {
-            off_t sz = ::lseek(mfd, 0, SEEK_END);
+        auto read_memfd = [](int mfd) {
+            const off_t sz = ::lseek(mfd, 0, SEEK_END);
             std::string s;
-            if (sz > 0) {
-                s.resize((size_t)sz);
-                ::lseek(mfd, 0, SEEK_SET);
-                read_all_fd(mfd, &s[0], (size_t)sz);
-            }
+            if (sz > 0) { s.resize((size_t)sz); ::lseek(mfd, 0, SEEK_SET); read_all_fd(mfd, &s[0], (size_t)sz); }
             return s;
         };
-        std::string out_s = read_memfd(mf_out);
-        std::string err_s = read_memfd(mf_err);
+        out_s = read_memfd(mf_out);
+        err_s = read_memfd(mf_err);
+        return rc;
+    };
 
-        std::vector<uint8_t> resp;
-        resp.reserve(16 + out_s.size() + err_s.size());
-        write_u32(resp, (uint32_t)(int32_t)rc);
-        write_str(resp, out_s);
-        write_str(resp, err_s);
-        write_all_fd(cfd, resp.data(), resp.size());
-        ::close(cfd);
+    while (true) {
+        std::vector<std::unique_ptr<DaemonRequest>> work;
+        bool stop;
+        {
+            std::unique_lock<std::mutex> g(mtx);
+            arrived.wait(g, [&] { return !queue.empty(); });
+            // `make -j` starts many commands at once. As long as more keep coming, it pays to wait for them.
+            for (size_t seen = 0; queue.size() > seen && !stopping && queue.size() < 4096u && queue.back()->may_merge(); ) {
+                const auto quiet = std::chrono::milliseconds(seen == 0 && queue.size() == 1 ? 2 : 25);
+                seen = queue.size();
+                arrived.wait_for(g, quiet, [&] { return queue.size() > seen + 64u || stopping; });
+            }
+            while (!queue.empty()) { work.push_back(std::move(queue.front())); queue.pop_front(); }
+            stop = stopping;
+        }
+        std::string out_s, err_s;
+        // Merge what can be merged. What fails there is done again below, on its own.
+        std::map<std::string, std::vector<DaemonRequest*>> groups;
+        for (auto& r : work) {
+            if (r->cmd != DCMD_COMPILE || !r->may_merge()) continue;
+            run_for(*r, [&] {
+                std::vector<char*> argv;
+                for (auto& a : r->args) argv.push_back(&a[0]);
+                CliOpts opt;
+                if (parse_cli_opts((int)argv.size(), argv.data(), opt)) r->opt = std::make_unique<CliOpts>(std::move(opt));
+                return 0;
+            }, out_s, err_s);
+            if (r->opt && out_s.empty() && err_s.empty()) if (const std::string key = merge_key(*r); !key.empty()) groups[key].push_back(r.get());
+        }
+        for (auto& g : groups) {
+            if (g.second.size() < 2) continue;
+            run_for(*g.second[0], [&] { GpuLock lock; run_units(g.second, daemon); return 0; }, out_s, err_s);
+            if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "%s", err_s.c_str());
+        }
+        for (auto& r : work) {
+            if (r->fd < 0) continue; // answered
+            if (r->cmd == DCMD_STOP) { r->answer(0, "", ""); continue; }
+            std::vector<char*> cargv;
+            for (auto& a : r->args) cargv.push_back(&a[0]);
+            const int rc = run_for(*r, [&] {
+                CliOpts opt;
+                if (!parse_cli_opts((int)cargv.size(), cargv.data(), opt)) return cli_answer(opt);
+                GpuLock lock;
+                return run_compile_and_link(opt, &daemon);
+            }, out_s, err_s);
+            r->answer(rc, out_s, err_s);
+        }
+        if (stop) break;
     }
 
     ::close(srv);

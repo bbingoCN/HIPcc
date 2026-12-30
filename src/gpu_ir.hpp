@@ -76,14 +76,28 @@ enum IrOpcode : uint8_t {
     // Like IR_RAW_BYTES, but from the compiler itself: touches no callee-saved register, and reaches
     // stack slots only through an address made by IR_LEA. Functions with it are still optimized.
     IR_CODE_BYTES,
-    IR_TLS_ADDR      // r1 = dst, imm = sym_id of a thread-local variable
+    IR_TLS_ADDR,     // r1 = dst, imm = sym_id of a thread-local variable
+    // No code, only for gpu_ir_flow.hpp
+    IR_NORETURN,     // control does not get here
+    IR_ASM_EDGE,     // the `asm goto` before it can jump to imm
+    IR_ASM_SYM,      // the asm before it uses the symbol imm
+    IR_FRESH         // the aux bytes of the frame at imm are for something new now: nobody has their address
 };
+
+// Of IR_LEA: anything may happen to the object from here on (a volatile one).
+static constexpr uint8_t IRF_ESCAPES = 0x40;
+
+__host__ __device__ __forceinline__ bool ir_is_branch(uint8_t op) { return op == IR_JMP || op == IR_JCC || op == IR_ASM_EDGE; }
 
 // Whether the op's imm is the symbol it refers to.
 __host__ __device__ __forceinline__ bool ir_refs_sym(uint8_t op, uint8_t r2) {
-    return op == IR_CALL_SYM || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S || op == IR_TLS_ADDR ||
+    return op == IR_CALL_SYM || op == IR_MOV_RIP_GOT || op == IR_MOV_SYM_32S || op == IR_TLS_ADDR || op == IR_ASM_SYM ||
            (op == IR_LEA_RIP_RELOC && r2 == REL_SYM);
 }
+
+// The labels of an `asm goto` have names. Each copy of its function in another one gets its own: the
+// number of the copy is in these fields of IR_INLINE_ASM and IR_CLABEL, 0 for the function itself.
+static constexpr uint32_t IR_INPUTS_KNOWN = 0x80000000u, IR_ONLY_ONCE = 0x40000000u, IR_MAX_COPIES = 0x3FFFu;
 
 struct alignas(16) IrOp {
     uint8_t  op;
@@ -93,6 +107,11 @@ struct alignas(16) IrOp {
     uint32_t aux;     // addend or secondary field
     uint64_t imm;     // imm64, disp32, target IR idx, or sym_id
 };
+__host__ __device__ __forceinline__ uint32_t ir_copy(const IrOp& o) { return o.op == IR_CLABEL ? o.r1 | (uint32_t)o.r2 << 8 : o.aux >> 16 & IR_MAX_COPIES; }
+__host__ __device__ __forceinline__ void ir_set_copy(IrOp& o, uint32_t copy) {
+    if (o.op == IR_CLABEL) { o.r1 = (uint8_t)copy; o.r2 = (uint8_t)(copy >> 8); }
+    else o.aux = (o.aux & ~(IR_MAX_COPIES << 16)) | copy << 16;
+}
 
 // ============================================================
 // X64IrRec: Drop-in IR Recorder matching X64Asm's API for Kernel D1
@@ -158,8 +177,23 @@ struct X64IrRec {
     __device__ __forceinline__ void nop()   { emit_ir(IR_NOP); }
     __device__ __forceinline__ void ud2()   { emit_ir(IR_UD2); }
     __device__ __forceinline__ void asm_barrier() { emit_ir(IR_ASM_BARRIER); }
-    __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len) {
-        emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off);
+    // `inputs` has a bit for each register that the asm reads. The analysis in gpu_ir_flow.hpp needs it: an
+    // address that is left in another register does not get out.
+    static constexpr uint32_t INPUTS_KNOWN = IR_INPUTS_KNOWN, ONLY_ONCE = IR_ONLY_ONCE; // ONLY_ONCE: a copy of it would not work
+    __device__ __forceinline__ void own_address() { emit_ir(IR_CODE_BYTES, 7, 0, 0x058D48ull, INPUTS_KNOWN | ONLY_ONCE); } // lea 0(%rip), %rax
+    __device__ __forceinline__ void inline_asm(uint32_t off, uint32_t len, uint32_t inputs) {
+        emit_ir(IR_INLINE_ASM, 0, 0, ((uint64_t)len << 32) | (uint64_t)off, inputs | INPUTS_KNOWN);
+    }
+    // The value of the register becomes unknown to the optimizer.
+    __device__ __forceinline__ void hide(uint8_t r) { emit_ir(IR_CODE_BYTES, 0, 0, 0, (1u << r) | INPUTS_KNOWN); }
+    __device__ __forceinline__ void fresh(int32_t disp, uint32_t size) { emit_ir(IR_FRESH, 0, 0, (uint64_t)(int64_t)disp, size); }
+    __device__ __forceinline__ void noreturn() { emit_ir(IR_NORETURN); }
+    __device__ __forceinline__ uint32_t asm_edge() { return emit_ir(IR_ASM_EDGE, 0, 0, UINT32_MAX); }
+    __device__ __forceinline__ void asm_sym(uint32_t sym_id) { emit_ir(IR_ASM_SYM, 0, 0, sym_id); }
+    // The address of a volatile object: its content is never known.
+    __device__ __forceinline__ void lea_volatile(uint8_t d, uint8_t b, int32_t disp, uint32_t obj_sz) {
+        const uint32_t at = emit_ir(IR_LEA, d, b, (uint64_t)(int64_t)disp, obj_sz);
+        if (at < cap) ops[at].flags |= IRF_ESCAPES;
     }
     __device__ __forceinline__ void clabel(uint32_t off, uint32_t len, uint32_t inline_id = 0) {
         emit_ir(IR_CLABEL, 0, 0, ((uint64_t)len << 32) | (uint64_t)off, inline_id);
@@ -282,11 +316,20 @@ struct X64IrRec {
     __device__ __forceinline__ void setcc(uint8_t cc, uint8_t d) { emit_ir(IR_SETCC, cc, d); }
     __device__ __forceinline__ uint32_t jmp_rel32(int32_t = 0) { return emit_ir(IR_JMP, 0, 0, UINT32_MAX); }
     __device__ __forceinline__ uint32_t jcc_rel32(uint8_t cc, int32_t = 0) { return emit_ir(IR_JCC, cc, 0, UINT32_MAX); }
+    // A jump to a label of the program holds its number until its target is known, see add_goto().
+    __device__ __forceinline__ void number_jump(uint32_t at, uint32_t n) { if (at < cap) ops[at].aux = n; }
+    __device__ __forceinline__ bool is_jump(uint32_t at, uint32_t n) const {
+        return at < pos && at < cap && (ops[at].op == IR_JMP || ops[at].op == IR_ASM_EDGE) && ops[at].aux == n;
+    }
+    __device__ __forceinline__ bool is_clabel(uint32_t at, uint32_t off, uint32_t len, uint32_t inline_id) const {
+        return at < pos && at < cap && ops[at].op == IR_CLABEL && ops[at].imm == ((uint64_t)len << 32 | off) && ops[at].aux == inline_id;
+    }
     __device__ __forceinline__ void patch_branch(uint32_t br_idx, uint32_t target_ir_idx) {
         if (br_idx < cap) ops[br_idx].imm = target_ir_idx;
     }
-    __device__ __forceinline__ void call_sym(uint32_t sym_id) { emit_ir(IR_CALL_SYM, 0, 0, sym_id); }
-    __device__ __forceinline__ void call_r64(uint8_t r) { emit_ir(IR_CALL_R64, r); }
+    // `gp_args`: 1 + the number of argument registers from RDI on that are in use, or 0 if any register can be
+    __device__ __forceinline__ uint32_t call_sym(uint32_t sym_id, uint8_t gp_args = 0) { return emit_ir(IR_CALL_SYM, 0, gp_args, sym_id); }
+    __device__ __forceinline__ uint32_t call_r64(uint8_t r, uint8_t gp_args = 0) { return emit_ir(IR_CALL_R64, r, gp_args); }
     __device__ __forceinline__ void rep_movsb() { emit_ir(IR_REP_MOVSB); }
     __device__ __forceinline__ void rep_stosb() { emit_ir(IR_REP_STOSB); }
 
@@ -326,13 +369,13 @@ struct X64IrRec {
     __device__ __forceinline__ void cvtsi2ss64(uint8_t d, uint8_t s) { emit_ir(IR_CVTSI2SS64, d, s); }
     __device__ __forceinline__ void cvttsd2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSD2SI64, d, s); }
     __device__ __forceinline__ void cvttss2si64(uint8_t d, uint8_t s) { emit_ir(IR_CVTTSS2SI64, d, s); }
-    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n) {
+    __device__ __forceinline__ void raw_bytes(const uint8_t* b, uint8_t n, uint32_t inputs) {
         uint8_t p = 0;
         while (p < n) {
             uint8_t chunk = (n - p > 8) ? 8 : (n - p);
             uint64_t v = 0;
             for (uint8_t k = 0; k < chunk; k++) v |= ((uint64_t)b[p + k]) << (k * 8);
-            emit_ir(IR_RAW_BYTES, chunk, 0, v);
+            emit_ir(IR_RAW_BYTES, chunk, 0, v, inputs | INPUTS_KNOWN);
             p += chunk;
         }
     }
@@ -353,6 +396,16 @@ __device__ __forceinline__ bool ir_is_load_local(uint8_t op) {
 }
 __device__ __forceinline__ bool ir_is_store_local(uint8_t op) {
     return op == IR_MOV_MR64 || op == IR_MOV_MR32;
+}
+
+__device__ __forceinline__ bool ir_returns_twice(uint64_t name_hash) {
+    constexpr auto fnv = [](const char* s) constexpr -> uint64_t {
+        uint64_t h = 14695981039346656037ULL;
+        for (const char* p = s; *p; p++) { h ^= (uint8_t)(*p); h *= 1099511628211ULL; }
+        return h;
+    };
+    constexpr uint64_t A = fnv("setjmp"), B = fnv("_setjmp"), C = fnv("__sigsetjmp"), D = fnv("sigsetjmp"), E = fnv("vfork"), F = fnv("__setjmp");
+    return name_hash == A || name_hash == B || name_hash == C || name_hash == D || name_hash == E || name_hash == F;
 }
 
 struct OptTraceRec {
@@ -413,14 +466,6 @@ __device__ inline void opt_regalloc_warp(
 
     // Step 0a (32-lane coalesced): clear flags, detect inline-asm/barrier AND setjmp!
     const TuEnv& env = d_envs[d_jobs[jid].tu_id];
-    auto cexpr_fnv = [](const char* s) constexpr -> uint64_t {
-        uint64_t h = 14695981039346656037ULL;
-        for (const char* p = s; *p; p++) { h ^= (uint8_t)(*p); h *= 1099511628211ULL; }
-        return h;
-    };
-    const uint64_t H_SETJMP    = cexpr_fnv("setjmp");
-    const uint64_t H__SETJMP   = cexpr_fnv("_setjmp");
-    const uint64_t H_SIGSETJMP = cexpr_fnv("__sigsetjmp");
     uint32_t my_asm = 0u, my_sj = 0u;
     uint32_t nsyms = env.num_syms;
     for (uint32_t i = lane; i < n; i += 32u) {
@@ -430,8 +475,7 @@ __device__ inline void opt_regalloc_warp(
         else if (op == IR_CALL_SYM) {
             uint32_t sid = (uint32_t)ops[i].imm;
             if (sid < nsyms) {
-                uint64_t nh = env.syms[sid].name_hash;
-                if (nh == H_SETJMP || nh == H__SETJMP || nh == H_SIGSETJMP) my_sj = 1u;
+                if (ir_returns_twice(env.syms[sid].name_hash)) my_sj = 1u;
             }
         }
     }
@@ -988,31 +1032,6 @@ __device__ inline void opt_regalloc_warp(
     }
 }
 
-__global__ void k_opt_regalloc(
-    const FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    const TuEnv* __restrict__ d_envs,
-    const char* __restrict__ d_src,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_next_job,
-    IrOp* __restrict__ d_ir_arena,
-    IrFuncMeta* __restrict__ d_meta,
-    OptTraceRec* __restrict__ d_opt_tr = nullptr)
-{
-    __shared__ OptWarpSmem s_warps[4];
-    uint32_t warp_id = threadIdx.x >> 5;
-    uint32_t lane    = threadIdx.x & 31u;
-    OptWarpSmem& ws  = s_warps[warp_id];
-    while (true) {
-        uint32_t slot = 0u;
-        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
-        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
-        if (slot >= num_jobs) break;
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        opt_regalloc_warp(jid, lane, ws, d_jobs, d_envs, d_src, d_ir_arena, d_meta, d_opt_tr);
-    }
-}
-
 // ============================================================
 // Kernel D3: 32-Lane Warp-Cooperative x86-64 Machine Code Lowering!
 // ============================================================
@@ -1021,6 +1040,10 @@ __device__ __forceinline__ void emit_one_ir_op(const IrOp& o, const IrFuncMeta& 
     switch (o.op) {
             case IR_NOP:
             case IR_ASM_BARRIER:
+            case IR_ASM_SYM:
+            case IR_ASM_EDGE:
+            case IR_NORETURN:
+            case IR_FRESH:
             case IR_INLINE_ASM:
             case IR_CLABEL: break;
             case IR_RAW_BYTES:
@@ -1272,30 +1295,3 @@ __device__ inline void lower_x86_warp(
     }
 }
 
-__global__ void k_lower_x86(
-    FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_next_job,
-    const IrOp* __restrict__ d_ir_arena,
-    const IrFuncMeta* __restrict__ d_meta,
-    uint32_t* __restrict__ d_ir_to_byte,
-    uint8_t* __restrict__ d_code_arena,
-    uint32_t* __restrict__ d_code_bump,
-    uint32_t code_arena_cap,
-    RelocRec* __restrict__ d_reloc_arena,
-    uint32_t* __restrict__ d_reloc_bump,
-    uint32_t reloc_arena_cap)
-{
-    uint32_t lane = threadIdx.x & 31u;
-    while (true) {
-        uint32_t slot = 0u;
-        if (lane == 0u) slot = atomicAdd(d_next_job, 1u);
-        slot = __shfl_sync(0xFFFFFFFFu, slot, 0);
-        if (slot >= num_jobs) break;
-        uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-        lower_x86_warp(jid, lane, d_jobs, d_ir_arena, d_meta, d_ir_to_byte,
-                       d_code_arena, d_code_bump, code_arena_cap,
-                       d_reloc_arena, d_reloc_bump, reloc_arena_cap);
-    }
-}

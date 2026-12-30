@@ -4,6 +4,7 @@
 #include <string>
 #include <string_view>
 #include <vector>
+#include <map>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -278,6 +279,9 @@ struct PersistentVfsSlab {
     }
 };
 
+// Files that only exist in the VFS: shared headers, and what comes in front of a file.
+#define VIRTUAL_FILE_PREFIX "/__hip_cc_"
+
 // 100%-sound mtime+size+ino+dir-validated VRAM VFS + Pass0 + Multi-PCH Snapshot for --daemon!
 struct VfsTrackedFile {
     std::string path;
@@ -353,12 +357,24 @@ struct DaemonVfsSnapshot {
     }
 };
 
+// What one file of a merged batch has for itself, see UnitOpts in main.hip.
+struct VfsUnit {
+    std::vector<std::string> inc_dirs; // after the -I directories that all share
+    std::vector<std::string> defines;  // -D options, for names that all files define
+};
+
 struct HostVfsBuilder {
     std::vector<std::string> inc_dirs;
     std::vector<int>         inc_dir_fds;
     // Set before build_host(). Its `user_inc_dirs` are the -I ones.
     std::vector<std::string> quote_dirs, system_dirs, after_dirs; // -iquote, -isystem, -idirafter
     std::vector<std::pair<std::string, int32_t>> extra_files;     // see find_unloaded()
+    std::vector<VfsUnit> units; // one for each file, or none; set before build_host()
+    // The inc_dirs [own_lo, own_hi) are those of the units. A unit has a range of them, here by file id.
+    int own_lo = 0, own_hi = 0;
+    std::unordered_map<int32_t, std::pair<int, int>> own_range;
+    std::vector<std::unordered_set<std::string>> own_names; // what is in each of these directories
+    std::unordered_set<int32_t> unit_files;                 // see add_unit_files()
     std::vector<std::string> inc_dir_names; // the inc_dirs as spelled
     int                      num_quote_dirs = 0; // the first of the inc_dirs, which only #include "x" searches
     std::vector<std::string> display_names; // by file id, see set_display_name()
@@ -1132,6 +1148,49 @@ struct HostVfsBuilder {
         return id;
     }
 
+
+    template <typename AddDir> void add_unit_dirs(AddDir& add_dir, std::vector<std::pair<int, int>>& ranges) {
+        own_lo = own_hi = (int)inc_dirs.size();
+        own_range.clear(); own_names.clear(); unit_files.clear();
+        std::map<std::vector<std::string>, std::pair<int, int>> known;
+        for (const VfsUnit& u : units) {
+            auto [it, is_new] = known.emplace(u.inc_dirs, std::pair<int, int>{own_hi, own_hi + (int)u.inc_dirs.size()});
+            if (is_new) { for (const auto& d : u.inc_dirs) add_dir(d); own_hi = (int)inc_dirs.size(); }
+            ranges.push_back(it->second);
+        }
+        own_names.resize((size_t)(own_hi - own_lo));
+        global_vfs_pool().parallel_for(own_names.size(), [&](size_t k) {
+            DIR* d = ::opendir(inc_dirs[(size_t)own_lo + k].c_str());
+            if (!d) return;
+            while (const dirent* e = ::readdir(d)) own_names[k].insert(e->d_name);
+            ::closedir(d);
+        }, 4);
+    }
+    // A unit is a file in memory that defines its macros and includes the C file.
+    void add_unit_files(const std::vector<std::string>& tu_paths, const std::vector<std::pair<int, int>>& ranges, std::vector<int32_t>& ids) {
+        std::unordered_map<int32_t, int> uses;
+        for (int32_t f : ids) uses[f]++;
+        for (size_t i = 0; i < ids.size(); i++) {
+            if (ids[i] < 0) continue;
+            std::string text;
+            for (const auto& d : units[i].defines) {
+                Predefines one;
+                const std::string err = one.apply(d);
+                if (!err.empty()) option_errors.push_back(err);
+                text += "#undef " + d.substr(0, Predefines::name_len(d)) + "\n" + one.source();
+            }
+            text += "#include \"" + std::string(paths_buf.data() + files[(size_t)ids[i]].path_off, files[(size_t)ids[i]].path_len) + "\"\n";
+            const int32_t f = add_virtual_file(VIRTUAL_FILE_PREFIX "unit_" + std::to_string(i) + ".c", text);
+            files[(size_t)f].guard_off = (uint32_t)ranges[i].first;
+            files[(size_t)f].guard_len = (uint32_t)(ranges[i].second - ranges[i].first);
+            display_names.resize(files.size());
+            display_names[(size_t)f] = tu_paths[i];
+            unit_files.insert(f);
+            if (uses[ids[i]] == 1) own_range[ids[i]] = ranges[i]; // else its includes can depend on the unit, too
+            ids[i] = f;
+        }
+    }
+
     void process_bfs_level(const std::vector<int32_t>& level, std::queue<int32_t>& bfs) {
         size_t L = level.size();
         if (L == 0) return;
@@ -1142,6 +1201,7 @@ struct HostVfsBuilder {
             int32_t inc_dir_id;
             std::string cur_dir;
             std::string rel;
+            std::pair<int, int> own; // the directories of the unit, or {-1, -1} if several can include the file
         };
         std::vector<LookupJob> jobs;
         std::unordered_map<std::string, size_t> job_dedup;
@@ -1154,6 +1214,8 @@ struct HostVfsBuilder {
             std::string cur_dir(paths_buf.c_str() + f.dir_off, f.dir_len);
             const auto& rq_vec = get_file_incs(fid);
             req_ref[i].resize(rq_vec.size(), -1);
+            const auto own_it = own_range.find(fid);
+            const std::pair<int, int> own = own_it != own_range.end() ? own_it->second : std::pair<int, int>{-1, -1};
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 const auto& rq = rq_vec[r];
                 if (!rq.is_quoted && !rq.is_next) {
@@ -1178,8 +1240,9 @@ struct HostVfsBuilder {
                 } else {
                     key = "N\1" + std::to_string(f.include_dir_id) + "\1" + rq.rel;
                 }
+                if (own.first >= 0) { key.push_back('\2'); key += std::to_string(own.first) + "," + std::to_string(own.second); }
                 auto [jit, ins] = job_dedup.emplace(std::move(key), jobs.size());
-                if (ins) jobs.push_back({rq.is_quoted, rq.is_next, f.include_dir_id, rq.is_quoted ? cur_dir : std::string(), rq.rel});
+                if (ins) jobs.push_back({rq.is_quoted, rq.is_next, f.include_dir_id, rq.is_quoted ? cur_dir : std::string(), rq.rel, own});
                 req_ref[i][r] = -2 - (int64_t)jit->second;
             }
         }
@@ -1190,6 +1253,7 @@ struct HostVfsBuilder {
             RawFileBuf rf;
             bool used_angle_fallback = false;
             std::string missed_quoted;
+            std::vector<LookupRes> more; // what other units can find
         };
         std::vector<LookupRes> jres(nj);
 
@@ -1207,6 +1271,33 @@ struct HostVfsBuilder {
             return false;
         };
 
+        auto may_have = [&](int k, const std::string& rel) {
+            const std::string first = rel.substr(0, rel.find('/'));
+            return first == "." || first == ".." || first.empty() || own_names[(size_t)(k - own_lo)].count(first) != 0;
+        };
+        // Searches the directories from `from` on. Whatever a directory of a unit has is only for that unit.
+        auto search = [&](int from, const LookupJob& jb, LookupRes& out) {
+            bool found = false, only_unit = false;
+            for (int k = from; k < (int)inc_dirs.size(); k++) {
+                if (k >= own_lo && k < own_hi) {
+                    if (jb.own.first >= 0 && (k < jb.own.first || k >= jb.own.second)) continue;
+                    if (!may_have(k, jb.rel)) continue;
+                    LookupRes one;
+                    if (!probe_inc_dir(k, jb.rel, one)) continue;
+                    only_unit = true;
+                    if (!found) { found = true; out.existing_fid = one.existing_fid; out.rf = std::move(one.rf); }
+                    else out.more.push_back(std::move(one));
+                    if (jb.own.first >= 0) return true;
+                    continue;
+                }
+                LookupRes one;
+                if (!probe_inc_dir(k, jb.rel, one)) continue;
+                if (!found) { out.existing_fid = one.existing_fid; out.rf = std::move(one.rf); }
+                else out.more.push_back(std::move(one));
+                return only_unit;
+            }
+            return only_unit;
+        };
         auto run_job = [&](size_t j) {
             const auto& jb = jobs[j];
             auto& out = jres[j];
@@ -1222,24 +1313,17 @@ struct HostVfsBuilder {
             }
             if (!jb.is_next) {
                 if (jb.is_quoted) for (int k = 0; k < num_quote_dirs; k++) if (probe_inc_dir(k, jb.rel, out)) return;
-                out.used_angle_fallback = true;
                 auto ait = angle_inc_cache.find(jb.rel);
                 if (ait != angle_inc_cache.end()) { out.existing_fid = ait->second; return; }
-                for (int k = num_quote_dirs; k < (int)inc_dirs.size(); k++) {
-                    if (probe_inc_dir(k, jb.rel, out)) return;
-                }
-            } else {
-                int start_idx = std::max(jb.inc_dir_id + 1, jb.is_quoted ? 0 : num_quote_dirs);
-                for (int k = start_idx; k < (int)inc_dirs.size(); k++) {
-                    if (probe_inc_dir(k, jb.rel, out)) return;
-                }
-            }
+                // A result that depends on the unit is not one for the cache.
+                out.used_angle_fallback = !search(num_quote_dirs, jb, out) && (own_hi == own_lo || out.existing_fid >= 0 || out.rf.ok);
+            } else search(std::max(jb.inc_dir_id + 1, jb.is_quoted ? 0 : num_quote_dirs), jb, out);
         };
-
         global_vfs_pool().parallel_for(nj, run_job, 4);
 
         // Deterministic single-threaded commit
         std::vector<int32_t> job_fid(nj, -1);
+        std::vector<std::vector<int32_t>> job_more(nj);
         for (size_t j = 0; j < nj; j++) {
             auto& res = jres[j];
             if (!res.missed_quoted.empty()) missing_paths.insert(res.missed_quoted);
@@ -1248,6 +1332,10 @@ struct HostVfsBuilder {
                 fid = commit_raw_file(res.rf, bfs);
             }
             job_fid[j] = fid;
+            for (auto& o : res.more) {
+                const int32_t other = o.existing_fid < 0 && o.rf.ok ? commit_raw_file(o.rf, bfs) : o.existing_fid;
+                if (other >= 0) job_more[j].push_back(other);
+            }
             if (res.used_angle_fallback) {
                 angle_inc_cache.emplace(jobs[j].rel, fid);
             }
@@ -1265,6 +1353,11 @@ struct HostVfsBuilder {
                 int32_t target = (ref <= -2) ? job_fid[(size_t)(-2 - ref)] : (int32_t)ref;
                 if (target < 0 && rq_vec[r].leading) lead_ok = false; // the sequence ends at a missing file
                 if (target >= 0) set_display_name(target, fid, rq_vec[r]);
+                if (ref <= -2) for (int32_t other : job_more[(size_t)(-2 - ref)]) {
+                    set_display_name(other, fid, rq_vec[r]);
+                    if (!rq_vec[r].maybe) resolved_all.push_back(other);
+                    lead_ok = false; // which one it is differs
+                }
                 if (target >= 0 && !rq_vec[r].maybe) {
                     resolved_all.push_back(target);
                     if (rq_vec[r].leading && lead_ok) resolved_pre.push_back(target);
@@ -1311,7 +1404,8 @@ struct HostVfsBuilder {
 
     // Looks on disk for a header the GPU could not find, because its name is not in a plain #include.
     // Returns its path if the next build_host() will load it (by `extra_files`), or "".
-    std::string find_unloaded(const std::string& includer_path, int includer_dir_id, const std::string& rel, bool quoted, bool next, int32_t& dir_id) {
+    // `unit_file`: the file id of the unit that needs it
+    std::string find_unloaded(const std::string& includer_path, int includer_dir_id, const std::string& rel, bool quoted, bool next, int32_t unit_file, int32_t& dir_id) {
         auto probe = [&](const std::string& p) {
             struct stat st{};
             return !path_to_id.count(p) && ::stat(p.c_str(), &st) == 0 && S_ISREG(st.st_mode);
@@ -1323,6 +1417,7 @@ struct HostVfsBuilder {
         }
         for (int k = next ? includer_dir_id + 1 : 0; k < (int)inc_dirs.size(); k++) {
             if (k < num_quote_dirs && !quoted) continue;
+            if (k >= own_lo && k < own_hi && (k < (int)files[(size_t)unit_file].guard_off || k >= (int)(files[(size_t)unit_file].guard_off + files[(size_t)unit_file].guard_len))) continue;
             const std::string p = norm_path(rel[0] == '/' ? rel : inc_dirs[(size_t)k] + "/" + rel);
             dir_id = k;
             if (probe(p)) return p;
@@ -1435,7 +1530,19 @@ struct HostVfsBuilder {
             }
             plan.anchor_fids.push_back(seq[0]);
             plan.anchor_groups.push_back(std::move(seq));
-            plan.synth_fids.push_back(add_virtual_file("/__hip_cc_pch_" + std::to_string((int)pid) + ".c", vsrc));
+            plan.synth_fids.push_back(add_virtual_file(VIRTUAL_FILE_PREFIX "pch_" + std::to_string((int)pid) + ".c", vsrc));
+            if (own_hi > own_lo) { // the directories of its units, if these are the same for all
+                uint32_t from = 0, len = VFS_OWN_DIRS_UNKNOWN;
+                bool first = true;
+                for (uint32_t t = 0; t < nt; t++) {
+                    if (plan.tu_pch_id[t] != pid) continue;
+                    const VfsFileEntry& u = files[(size_t)tu_fids[t]];
+                    if (first) { from = u.guard_off; len = u.guard_len; first = false; }
+                    else if (u.guard_off != from || u.guard_len != len) len = VFS_OWN_DIRS_UNKNOWN;
+                }
+                files.back().guard_off = from;
+                files.back().guard_len = len;
+            }
             if (getenv("HIP_CC_TRACE")) {
                 fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
                         (int)pid, names.c_str(), nodes[best].bytes / 1024.0, best_gain / 1048576.0, cnt);
@@ -1576,6 +1683,8 @@ struct HostVfsBuilder {
         for (auto& d : quote_dirs) add_dir(d);
         num_quote_dirs = (int)inc_dirs.size();
         for (auto& d : user_inc_dirs) add_dir(d);
+        std::vector<std::pair<int, int>> unit_dirs;
+        add_unit_dirs(add_dir, unit_dirs);
         for (auto& d : system_dirs) add_dir(d);
         const size_t builtin_idx = inc_dirs.size();
         add_dir(builtin_inc_dir);
@@ -1596,6 +1705,7 @@ struct HostVfsBuilder {
             const std::string err = pre.apply(def);
             if (!err.empty()) option_errors.push_back(err);
         }
+        if (!units.empty()) for (const auto& d : units[0].defines) pre.apply(d.substr(0, Predefines::name_len(d)) + "=" + UNIT_MARK);
         predefs = pre.source();
         pre.undef("__TIME__");
         predefs_sig = pre.source();
@@ -1637,6 +1747,8 @@ struct HostVfsBuilder {
         display_names.resize(files.size());
         for (size_t i = 0; i < tu_file_ids.size(); i++)
             if (tu_file_ids[i] >= 0 && display_names[(size_t)tu_file_ids[i]].empty()) display_names[(size_t)tu_file_ids[i]] = tu_paths[i] == "-" ? "<stdin>" : tu_paths[i];
+        const std::vector<int32_t> c_files = tu_file_ids;
+        if (!units.empty()) add_unit_files(tu_paths, unit_dirs, tu_file_ids);
 
         built_force_fids.clear();
         for (auto& fi : force_includes) {
@@ -1654,7 +1766,7 @@ struct HostVfsBuilder {
         if (built_force_fids.size() > 8) { // GpuVfs has room for 8, so one file includes them all
             std::string all;
             for (int32_t f : built_force_fids) all += "#include \"" + std::string(paths_buf.data() + files[f].path_off, files[f].path_len) + "\"\n";
-            built_force_fids.assign(1, add_virtual_file("/__hip_cc_forced.h", all));
+            built_force_fids.assign(1, add_virtual_file(VIRTUAL_FILE_PREFIX "forced.h", all));
         }
         if (!extra_files.empty()) load_files_parallel(extra_files, false, bfs);
 
@@ -1672,6 +1784,10 @@ struct HostVfsBuilder {
         }
 
         close_inc_dir_fds();
+        for (size_t i = 0; i < units.size(); i++) if (c_files[i] >= 0) { // the unit's file starts with what the C file starts with
+            file_leading_incs[(size_t)tu_file_ids[i]] = file_leading_incs[(size_t)c_files[i]];
+            file_direct_incs[(size_t)tu_file_ids[i]] = {c_files[i]};
+        }
 
         if (out_pch_plan && max_pchs > 0) {
             plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);
@@ -1770,6 +1886,8 @@ struct HostVfsBuilder {
         out_vfs.num_files    = (uint32_t)files.size();
         out_vfs.hash_cap     = built_hash_cap;
         out_vfs.num_inc_dirs = (uint32_t)inc_dirs.size();
+        out_vfs.own_lo       = (uint32_t)own_lo;
+        out_vfs.own_hi       = (uint32_t)own_hi;
         out_vfs.predefs_len  = (uint32_t)predefs.size();
 
         char* d_slab = nullptr;

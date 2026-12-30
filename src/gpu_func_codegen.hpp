@@ -218,6 +218,16 @@ static constexpr uint32_t PAR_MIN_REGION_TOKS     = 650;
 static constexpr uint32_t PAR_TARGET_CHUNK_TOKS   = 600;
 static constexpr uint32_t DEF_STATIC_CAP          = 256;
 
+struct ParseTraceRec {
+    uint32_t max_kclk;
+    uint32_t tu_id;
+    uint32_t tok_len;
+    uint32_t ir_len;
+    uint32_t sym_id;
+    uint32_t pad;
+    FuncProf prof;
+};
+
 struct DeferredLocalStaticInit {
     uint32_t tu_id;
     uint32_t doff;
@@ -532,10 +542,15 @@ struct FuncCompilerT {
         }
     }
 
+    // Whether gpu_ir_flow.hpp runs, and wants to know more about the code
+    __device__ __forceinline__ bool optimizing() const { return (env->compile_flags & CF_OPTIMIZE) != 0u; }
+
     __device__ inline int32_t alloc_stack(uint32_t size, uint32_t align) {
         if (align < 8) align = 8;
         if (size == 0) size = 8;
+        const int32_t before = frame_used;
         frame_used = (int32_t)(((uint32_t)frame_used + size + align - 1u) & ~(align - 1u));
+        if (optimizing() && (before < max_frame_used || loop_depth > 0 || par_in_chunk)) a.fresh(-frame_used, size); // it was in use before
         if (frame_used > max_frame_used) max_frame_used = frame_used;
         return -frame_used;
     }
@@ -591,7 +606,7 @@ struct FuncCompilerT {
                 a.mov_mr64(RBP, tmp, RAX);
                 begin_aligned_call();
                 a.mov_rm64(RDI, RBP, tmp);
-                a.call_sym((uint32_t)lv.cleanup_sid);
+                a.call_sym((uint32_t)lv.cleanup_sid, 2);
                 end_aligned_call();
             }
         }
@@ -801,6 +816,34 @@ struct FuncCompilerT {
         if (!par_in_chunk) has_any_cleanup = true; // parts of a split function would not know the names
     }
     // What tells the label `name` here from others of the same name
+    // An expression can be compiled to find out its type or value, dropped, and compiled again where it belongs. The jumps
+    // and labels of a dropped copy must not count: other code is in their place now. So a jump holds the number of its
+    // entry in the list, and a label is known by its op.
+    __device__ __noinline__ void add_goto(const GotoPatch& g) {
+        if (!room(num_gotos, FC_MAX_GOTOS)) return;
+        sc->gotos[num_gotos++] = g;
+        a.number_jump(g.jmp_disp_at, num_gotos);
+    }
+    __device__ __forceinline__ bool goto_exists(uint32_t g) const {
+        return a.is_jump(sc->gotos[g].jmp_disp_at, g + 1u);
+    }
+    // Once all are resolved.
+    __device__ __forceinline__ void finish_gotos() {
+        for (uint32_t g = 0; g < num_gotos; g++) if (goto_exists(g)) a.number_jump(sc->gotos[g].jmp_disp_at, 0u);
+    }
+    __device__ __noinline__ void add_label(uint64_t hash, uint32_t off, uint32_t len, const char* name) {
+        const uint32_t id = label_id(hash);
+        bool exists = false;
+        for (uint32_t i = 0; i < num_labels && !exists; i++) {
+            LabelRec& l = sc->labels[i];
+            if (l.inline_id != id || l.hash != hash || l.len != len || !dev_streq(tu_str_ptr(*env, cur.src, l.off), l.len, name, len)) continue;
+            exists = a.is_clabel(l.code_pos, off, len, id);
+            if (!exists) l.len = 0u; // no goto finds it any more
+        }
+        if (room(num_labels, FC_MAX_LABELS)) sc->labels[num_labels++] = {hash, off, len, a.pos, id};
+        if (!exists) a.clabel(off, len, id);
+    }
+
     __device__ __forceinline__ uint32_t label_id(uint64_t name_hash) const {
         for (uint32_t i = num_local_labels; i > 0u; i--) if (sc->local_labels[i - 1u].hash == name_hash) return sc->local_labels[i - 1u].id;
         return cur_inline_id;
@@ -3202,16 +3245,7 @@ struct FuncCompilerT {
                 uint64_t lh = cur.tok_val();
                 uint32_t lo_raw = cur.tok_off(), ll = cur.tok_len();
                 uint32_t lo = tag_cur_off(lo_raw);
-                bool dup_lbl = false;
-                const uint32_t lid = label_id(lh);
-                for (uint32_t li = 0; li < num_labels; li++) {
-                    if (sc->labels[li].inline_id == lid && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
-                        dev_streq(tu_str_ptr(*env, cur.src, sc->labels[li].off), sc->labels[li].len, cur.src + lo_raw, ll)) {
-                        dup_lbl = true; break;
-                    }
-                }
-                if (room(num_labels, FC_MAX_LABELS)) sc->labels[num_labels++] = {lh, lo, ll, a.pos, lid};
-                if (!dup_lbl) a.clabel(lo, ll, lid);
+                add_label(lh, lo, ll, cur.src + lo_raw);
                 cur.pos += 2;
                 skip_label_attrs();
             }
@@ -3482,6 +3516,7 @@ struct FuncCompilerT {
         }
         if (k == TK_BUILTIN_UNREACHABLE) {
             cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            if (optimizing()) a.noreturn();
             return {TID_VOID, false, 0, 0};
         }
         if (k == TK_BUILTIN_TRAP) {
@@ -3807,6 +3842,7 @@ struct FuncCompilerT {
                             cur.pos = save;
                             return gen_postfix(depth + 1);
                         }
+                        if (tid == TID_VOID && skip_discarded()) return {TID_VOID, false, 0, 0};
                         ExprVal v = gen_unary(depth + 1);
                         return emit_cast_expr(ty_decay(*env, v.type_id), tid);
                     }
@@ -4710,6 +4746,27 @@ struct FuncCompilerT {
     }
 
     // Reports code nested too deeply for the GPU stack and skips the rest of it.
+    // Skips the operand of `(void)` if it only names a global whose value is not read: a struct, an array, a
+    // function or a plain pointer. Linux does that with variables that have no definition. Reading other scalars
+    // stays, they can be volatile.
+    __device__ __noinline__ bool skip_discarded() {
+        uint32_t p = cur.pos, open = 0;
+        while (p < cur.end && cur.kinds[p] == TK_LPAREN) { p++; open++; }
+        if (p >= cur.end || cur.kinds[p] != TK_IDENT) return false;
+        const char* name = cur.src + cur.offs[p];
+        if (find_local(cur.vals[p], name, cur.lens[p]) >= 0) return false;
+        for (uint32_t i = 0; i < open; i++) if (p + 1u + i >= cur.end || cur.kinds[p + 1u + i] != TK_RPAREN) return false;
+        const uint8_t next = p + 1u + open < cur.end ? cur.kinds[p + 1u + open] : TK_EOF;
+        if (next != TK_SEMI && next != TK_RPAREN && next != TK_COMMA && next != TK_EOF) return false;
+        const int32_t sid = find_global_sym_cached(cur.vals[p], name, cur.lens[p]);
+        if (sid < 0) return false;
+        const SymRec& s = env->syms[sid];
+        const TypeRec& t = ty(s.type_id);
+        const bool plain_pointer = s.kind == SYM_VAR && t.kind == TY_PTR && (s.marks & SM_PLAIN_POINTER);
+        if (s.kind != SYM_FUNC && !plain_pointer && (s.kind != SYM_VAR || (!ty_is_agg(t) && t.kind != TY_ARRAY))) return false;
+        cur.pos = p + 1u + open;
+        return true;
+    }
     // `(tid)value`. GNU C also allows casting to a union that has a member of the value's type.
     __device__ __noinline__ ExprVal emit_cast_expr(uint32_t from, uint32_t tid) {
         const TypeRec& t = env->types[tid];
@@ -6177,10 +6234,10 @@ struct FuncCompilerT {
 
         while (cur.pos < cur.end && cur.kind() != TK_SEMI && cur.kind() != TK_EOF) {
             uint32_t name_tok = UINT32_MAX;
-            uint32_t decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt);
-            if (needs_sizes(decl_tid)) decl_tid = resolve_vla(decl_tid, depth);
             DeclAttrInfo dattr = base_attr;
             uint16_t dflags = flags, dalign = align_ov;
+            uint32_t decl_tid = parse_declarator(cur, *env, base_tid, name_tok, false, 0, &lt, &dflags, &dalign, &dattr);
+            if (needs_sizes(decl_tid)) decl_tid = resolve_vla(decl_tid, depth);
             skip_gnu_attrs(cur, *env, dflags, dalign, &dattr.asm_off, &dattr.asm_len, &dattr);
             if (dattr.mode_bytes != 0 || dattr.vector_bytes != 0) decl_tid = tu_apply_type_attrs(*env, cur, decl_tid, dattr);
             if (env->types[decl_tid].kind == TY_FUNC && cur.kind() == TK_LBRACE) {
@@ -6233,7 +6290,7 @@ struct FuncCompilerT {
                         decl_tid = tu_make_array(*env, env->types[decl_tid].base, cnt, true);
                     }
                     const TypeRec& vt = env->types[decl_tid];
-                    uint32_t al = (align_ov > vt.align) ? align_ov : (vt.align ? vt.align : 1);
+                    uint32_t al = (dalign > vt.align) ? dalign : (vt.align ? vt.align : 1);
                     uint32_t sz = vt.size ? vt.size : 8;
                     if (has_init && vt.kind == TY_STRUCT) sz += struct_flex_extra_bytes(cur, *env, decl_tid);
 
@@ -6265,6 +6322,7 @@ struct FuncCompilerT {
                     sr.linkage   = LINK_STATIC;
                     sr.is_defined = 1;
                     sr.is_tls    = (dflags & SF_THREAD) ? 1 : 0;
+                    sr.marks     = sym_marks(dflags);
 
                     if (has_init) {
                         uint32_t sec_off_t = tag_cur_off(dattr.sec_off);
@@ -6343,7 +6401,7 @@ struct FuncCompilerT {
                     int32_t slot = al > 16u ? 0 : alloc_stack(vt.size ? vt.size : 8, al);
                     if ((dflags & SF_VOLATILE) && al <= 16u) {
                         // Mark volatile slot as address-taken so GPU RegAlloc NEVER promotes it!
-                        a.lea(R11, RBP, slot, vt.size ? vt.size : 8);
+                        a.lea_volatile(R11, RBP, slot, vt.size ? vt.size : 8);
                     }
                     uint8_t l_kk = 0;
                     int32_t l_ksym = -1;
@@ -6558,10 +6616,16 @@ struct FuncCompilerT {
                 uint32_t out_s[8], out_e[8], out_nl[8];
                 uint64_t out_nh[8];
                 char out_reg[8]; // the letter of an output's fixed register, else 0
+                bool out_rw[8];  // "+r": it is its own input
                 int n_out = 0;
                 auto fixed_reg = [](const char* c, uint32_t l) -> char {
                     for (uint32_t i = 0; i < l; i++) if (c[i] == 'a' || c[i] == 'b' || c[i] == 'c' || c[i] == 'd' || c[i] == 'S' || c[i] == 'D' || c[i] == 't' || c[i] == 'u') return c[i];
                     return 0;
+                };
+                // Memory that the asm could have changed in place is not written back: others may be writing to it, too.
+                auto only_reg = [](const char* c, uint32_t l) {
+                    for (uint32_t i = 0; i < l; i++) if (c[i] == 'm' || c[i] == 'g' || c[i] == 'o' || c[i] == 'V' || c[i] == 'X' || c[i] == 'x') return false;
+                    return true;
                 };
                 while (cur.pos < cur.end && cur.kind() != TK_COLON) {
                     uint64_t nh = 0; uint32_t nl = 0;
@@ -6575,7 +6639,7 @@ struct FuncCompilerT {
                         uint32_t es = cur.pos + 1;
                         cur.skip_balanced(TK_LPAREN, TK_RPAREN);
                         uint32_t ee = (cur.pos > es) ? (cur.pos - 1) : es;
-                        if (n_out < 8) { out_s[n_out] = es; out_e[n_out] = ee; out_nh[n_out] = nh; out_nl[n_out] = nl; out_reg[n_out] = fixed_reg(cstr, clen); n_out++; }
+                        if (n_out < 8) { out_s[n_out] = es; out_e[n_out] = ee; out_nh[n_out] = nh; out_nl[n_out] = nl; out_reg[n_out] = fixed_reg(cstr, clen); out_rw[n_out] = cstr[0] == '+' && only_reg(cstr, clen); n_out++; }
                         else set_err(ERR_ASM_OPERAND);
                     }
                     if (!cur.match(TK_COMMA)) break;
@@ -6622,6 +6686,10 @@ struct FuncCompilerT {
                         }
                         if (!cur.match(TK_COMMA)) break;
                     }
+                    for (int oi = 0; oi < n_out; oi++) {
+                        if (!optimizing() || !out_rw[oi] || has_tied[oi] || range_may_have_se(out_s[oi], out_e[oi])) continue;
+                        in_s[oi] = out_s[oi]; in_e[oi] = out_e[oi]; has_tied[oi] = true;
+                    }
                     // Evaluate all tied inputs first into temp slots, then store to outputs (safe for swaps!)
                     int32_t val_slot[8] = {};
                     uint32_t in_tid[8] = {};
@@ -6642,6 +6710,7 @@ struct FuncCompilerT {
                         if (!regs && ty(lv.type_id).size != ty(in_tid[oi]).size) set_err(ERR_ASM_OPERAND);
                         reload_value(regs ? in_tid[oi] : lv.type_id, val_slot[oi]);
                         if (regs) emit_cast(in_tid[oi], lv.type_id);
+                        if (optimizing()) a.hide(RAX); // the asm could have changed it, and is there to say so
                         a.pop(RCX);
                         emit_store(lv.type_id, RCX, 0, lv.addr_space);
                     }
@@ -7177,9 +7246,11 @@ struct FuncCompilerT {
         cur.end = tpl_tok_e;
         tpl_len = decode_strs(tpl, tpl_cap);
         if (tpl_len >= tpl_cap) tpl_len = tpl_cap - 1u;
+        uint32_t asm_syms = 0, inputs = 0; // operands that are symbols, registers that the asm reads
         for (int i = 0; i < n_ops; i++) {
+            if (ops[i].kind == 1 || (ops[i].kind == 0 && (!ops[i].is_output || ops[i].is_rw))) inputs |= 1u << ops[i].reg;
             if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < env->num_syms) {
-                env->syms[ops[i].sym_id].is_referenced = 2;
+                asm_syms |= 1u << i;
             }
         }
         char* inst = sc->asm_inst;
@@ -7241,7 +7312,7 @@ struct FuncCompilerT {
             if (ti >= tpl_len) { putc_i('%'); break; }
             char nc = tpl[ti];
             if (nc == '%') { putc_i('%'); ti++; continue; }
-            if (nc == '=') { put_i64((int64_t)uniq_id); ti++; continue; }
+            if (nc == '=') { put_i64((int64_t)uniq_id); ti++; inputs |= a.ONLY_ONCE; continue; }
             if (nc == 'v') { ti++; continue; } // a "v" when compiling for AVX, which is never the case
             if (nc == '{' || nc == '}' || nc == '|') { putc_i(nc); ti++; continue; }
 
@@ -7640,16 +7711,22 @@ struct FuncCompilerT {
         uint8_t raw_b[16]; uint8_t raw_len = 0;
         if (long_off != UINT32_MAX) {
             inst[ipos] = '\0';
-            a.inline_asm(long_off, ipos);
+            a.inline_asm(long_off, ipos, inputs);
         } else if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
-            if (raw_len > 0) a.raw_bytes(raw_b, raw_len);
+            if (raw_len > 0) a.raw_bytes(raw_b, raw_len, inputs);
         } else {
             uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1);
             if (aoff != UINT32_MAX) {
                 for (uint32_t k = 0; k < ipos; k++) env->asm_text[aoff + k] = inst[k];
                 env->asm_text[aoff + ipos] = '\0';
-                a.inline_asm(aoff, ipos);
+                a.inline_asm(aoff, ipos, inputs);
             }
+        }
+        for (int i = 0; i < n_ops; i++) {
+            if (asm_syms >> i & 1u) a.asm_sym(ops[i].sym_id);
+            if (ops[i].kind != 6 || !optimizing()) continue;
+            const uint32_t edge = a.asm_edge();
+            add_goto({ops[i].name_hash, tag_cur_off(ops[i].lbl_off), ops[i].lbl_len, edge, label_id(ops[i].name_hash)});
         }
 
         // 8. Capture `=@cc*` flag outputs IMMEDIATELY (before any instruction can modify EFLAGS!)
@@ -8118,18 +8195,7 @@ struct FuncCompilerT {
                     uint64_t lh = cur.tok_val();
                     uint32_t lo_raw = cur.tok_off(), ll = cur.tok_len();
                     uint32_t lo = tag_cur_off(lo_raw);
-                    bool dup_lbl = false;
-                    const uint32_t lid = label_id(lh);
-                    for (uint32_t li = 0; li < num_labels; li++) {
-                        if (sc->labels[li].inline_id == lid && sc->labels[li].hash == lh && sc->labels[li].len == ll &&
-                            dev_streq(tu_str_ptr(*env, cur.src, sc->labels[li].off), sc->labels[li].len, cur.src + lo_raw, ll)) {
-                            dup_lbl = true; break;
-                        }
-                    }
-                    if (room(num_labels, FC_MAX_LABELS)) {
-                        sc->labels[num_labels++] = {lh, lo, ll, a.pos, lid};
-                    }
-                    if (!dup_lbl) a.clabel(lo, ll, lid);
+                    add_label(lh, lo, ll, cur.src + lo_raw);
                     // A label may be a backward goto target: invalidate ONLY locals mutated after this label!
                     invalidate_mutated_locals(cur.pos, cur.end);
                     cur.pos += 2;
@@ -8500,7 +8566,7 @@ struct FuncCompilerT {
             else if (cur.kind() == TK_IDENT) {
                 if (has_cleanup_in(fn_local_base)) emit_goto_cleanups(cur.tok_val(), cur.tok_len());
                 uint32_t jp = a.jmp_rel32();
-                if (room(num_gotos, FC_MAX_GOTOS)) sc->gotos[num_gotos++] = {cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, label_id(cur.tok_val())};
+                add_goto({cur.tok_val(), tag_cur_off(cur.tok_off()), cur.tok_len(), jp, label_id(cur.tok_val())});
                 cur.pos++;
             }
             need(TK_SEMI);
@@ -8648,6 +8714,7 @@ struct FuncCompilerT {
         // Patch all goto statements to their target labels (scoped by inline_id so multiple inlined helpers don't collide!)
         for (uint32_t g = 0; g < num_gotos; g++) {
             const GotoPatch& gp = sc->gotos[g];
+            if (!goto_exists(g)) continue;
             bool found = false;
             for (uint32_t l = 0; l < num_labels; l++) {
                 const LabelRec& lr = sc->labels[l];
@@ -8713,7 +8780,7 @@ struct FuncCompilerT {
                     uint32_t ug = 0;
                     for (uint32_t g = 0; g < num_gotos; g++) {
                         uint32_t jp = sc->gotos[g].jmp_disp_at;
-                        if (jp < a.cap && a.ops[jp].imm == UINT32_MAX) {
+                        if (goto_exists(g) && a.ops[jp].imm == UINT32_MAX) {
                             par_desc->skel_gotos[ug++] = sc->gotos[g];
                         }
                     }
@@ -8721,6 +8788,7 @@ struct FuncCompilerT {
                 }
             }
         }
+        finish_gotos();
     }
 
     __device__ __noinline__ void snapshot_par_state(ParFuncDesc& pd) {
@@ -8883,6 +8951,7 @@ struct FuncCompilerT {
         // Resolve intra-chunk gotos immediately!
         for (uint32_t g = 0; g < num_gotos; g++) {
             const GotoPatch& gp = sc->gotos[g];
+            if (!goto_exists(g)) continue;
             for (uint32_t l = 0; l < num_labels; l++) {
                 const LabelRec& lr = sc->labels[l];
                 if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
@@ -8897,11 +8966,12 @@ struct FuncCompilerT {
         uint32_t ug = 0;
         for (uint32_t g = 0; g < num_gotos; g++) {
             uint32_t jp = sc->gotos[g].jmp_disp_at;
-            if (jp < a.cap && a.ops[jp].imm == UINT32_MAX) {
+            if (goto_exists(g) && a.ops[jp].imm == UINT32_MAX) {
                 if (ug < 256u) res.gotos[ug++] = sc->gotos[g];
                 else { par_chunk_abort = true; break; }
             }
         }
+        finish_gotos();
 
         uint32_t nc = (pd.mode == PAR_SWITCH) ? num_cases : 0u;
         // k_par_stitch compares with single values only.

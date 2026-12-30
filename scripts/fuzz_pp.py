@@ -134,9 +134,12 @@ if __name__ == "__main__":
     with ThreadPoolExecutor(3) as ex:
         ref = dict(zip(names, ex.map(reference, names)))
     out, err, rc = "", "", 0
-    for i in range(0, count, 100):
-        o, e, c = batch(names[i:i + 100])
-        out, err, rc = out + o, err + e, max(rc, c)
+    # A file with an error shows its text too, perhaps without the mark at its end, so these run on their own.
+    good, wrong = [n for n in names if ref[n][0] is not None], [n for n in names if ref[n][0] is None]
+    for i, group in [(i, good[i:i + 100]) for i in range(0, len(good), 100)] + [(names.index(n), [n]) for n in wrong]:
+        o, e, c = batch(group)
+        if c == 0 or group[0] not in wrong: out += o
+        err, rc = err + e, max(rc, c)
         other = [x for x in e.splitlines() if not re.match(r'[^\s:]+:\d+: ', x)]  # out of memory and the like
         if c not in (0, 1) or other: print(f"batch {i}: exit code {c}\n" + "\n".join(other[-5:]))
     got, start = {}, 0

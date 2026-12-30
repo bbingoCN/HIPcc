@@ -4,6 +4,35 @@
 #include "gpu_struct_index.hpp"
 #include <unordered_map>
 
+// Sets the bit of each file whose preprocessed text has UNIT_MARK in it.
+__global__ void k_find_unit_marks(const char* __restrict__ d_src, uint32_t size, const TuDesc* __restrict__ d_tus, uint32_t num_tus, uint32_t* __restrict__ d_found) {
+    static constexpr char MARK[] = UNIT_MARK;
+    static constexpr uint32_t LEN = sizeof(MARK) - 1u;
+    const uint32_t* words = (const uint32_t*)d_src;
+    for (uint32_t w = blockIdx.x * blockDim.x + threadIdx.x; w < size / 4u; w += gridDim.x * blockDim.x) {
+        const uint32_t v = words[w];
+        for (uint32_t k = 0; k < 4u; k++) { // the mark can start up to 3 bytes before a word
+            const uint32_t part = (uint8_t)MARK[k] | (uint32_t)(uint8_t)MARK[k + 1u] << 8 | (uint32_t)(uint8_t)MARK[k + 2u] << 16 | (uint32_t)(uint8_t)MARK[k + 3u] << 24;
+            if (v != part || w * 4u < k || w * 4u - k + LEN > size) continue;
+            const uint32_t at = w * 4u - k;
+            bool same = true;
+            for (uint32_t i = 0; i < LEN && same; i++) same = d_src[at + i] == MARK[i];
+            if (!same) continue;
+            for (uint32_t t = 0; t < num_tus; t++) if (at >= d_tus[t].pp_off && at < d_tus[t].pp_off + d_tus[t].pp_len) atomicOr(&d_found[t / 32u], 1u << (t % 32u));
+        }
+    }
+}
+std::vector<uint32_t> gpu_find_unit_marks(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tus) {
+    std::vector<uint32_t> found((num_tus + 31u) / 32u);
+    static uint32_t* d_found = nullptr;
+    static size_t cap = 0;
+    if (found.size() > cap) { if (d_found) hipFree(d_found); cap = found.size() + 32u; HIP_CHECK(hipMalloc(&d_found, cap * 4u)); }
+    HIP_CHECK(hipMemsetAsync(d_found, 0, found.size() * 4u));
+    k_find_unit_marks<<<1024, 256>>>(ts.d_src, ts.src_size, d_tus, num_tus, d_found);
+    HIP_CHECK(hipMemcpy(found.data(), d_found, found.size() * 4u, hipMemcpyDeviceToHost));
+    return found;
+}
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
@@ -44,6 +73,7 @@ void gpu_run_frontend_pchs(
     for (const PpNote& n : R.notes) if (n.code != PPN_HAS_INCLUDE) bad |= 1u << n.tu;
     for (uint32_t t = 0; t < R.exp_err.size(); t++) if (R.exp_err[t] != ~0ULL) bad |= 1u << t;
     if (!R.lex_err.empty()) bad = ~0u;
+    if (g_pp_cache.units) bad |= gpu_find_unit_marks(pch_ts, d_pch_tus, num_pchs)[0];
     g_pp_cache.bad_pchs = bad;
     run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
@@ -82,7 +112,7 @@ void gpu_frontend_release_cache() {
 
 uint32_t gpu_frontend_bad_pchs() { return g_pp_cache.bad_pchs; }
 
-void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; }
+void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; g_pp_cache.units = o.units; }
 
 namespace {
 // Text and tables of the last run, read back for a message.

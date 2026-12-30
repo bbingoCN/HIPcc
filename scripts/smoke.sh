@@ -16,15 +16,17 @@ for t in ret calls macros hello sections braced_strings big_tables nested_logic 
 done
 
 # Batch case: 20 files share a large header that only makes sense after a small one.
-# Sharing its compiled form without the small one turned its struct members into globals.
+# Sharing its compiled form without the small one turned its struct members into globals. The names of variables
+# that only exist in the operand of typeof have to be found there too.
 d=build/smoke/batch; mkdir -p $d/out
 printf '#ifndef TYPES_H\n#define TYPES_H\n#define MARK(x)\ntypedef struct node *node_ptr;\n#endif\n' > $d/types.h
 { printf '#ifndef BIG_H\n#define BIG_H\nstruct MARK(()) node { int member; node_ptr next; };\ntypedef node_ptr *node_list;\n'
-  for i in $(seq 2000); do echo "extern int declared_$i(node_ptr first, node_list rest); /* padding */"; done; echo '#endif'; } > $d/big.h
+  for i in $(seq 2000); do echo "extern int declared_$i(node_ptr first, node_list rest); /* padding */"; done
+  echo 'static inline int block_type(int *a) { typeof(({ typeof(a) in_block = a; *in_block; })) v = *a; return v; }'; echo '#endif'; } > $d/big.h
 main='int main(void){int s=0;'; protos=
 for i in $(seq 20); do
     # value() is only static because of its first declaration; 20 global ones would clash.
-    printf '/* file %d */\n#include "types.h"\n#include "big.h"\nstatic int value(void);\nint f%d(void){struct node n={value(),0};node_ptr p=&n;return p->member;}\nint value(void){return %d;}\n' $i $i $i > $d/f$i.c
+    printf '/* file %d */\n#include "types.h"\n#include "big.h"\nstatic int value(void);\nint f%d(void){struct node n={value(),0};node_ptr p=&n;return block_type(&p->member);}\nint value(void){return %d;}\n' $i $i $i > $d/f$i.c
     protos+="int f$i(void);"; main+="s+=f$i();"
 done
 # More macros, and more pieces of text between directives, than the initial tables hold.
@@ -94,10 +96,59 @@ timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" --outdir $d/out $d/*.
 if [ $rc -ne 0 ] || ! $ld $d/out/*.o -o $d/exe 2> $d/link; then echo "FAIL header_types: compiler rc=$rc"; tail -2 $d/log; fail=1
 else $d/exe; got=$?; [ $got -eq 50 ] && echo "PASS header_types" || { echo "FAIL header_types: exit $got, want 50"; fail=1; }; fi
 
+# Batch case: a macro of the shared header expands to 700 KB, with other text in each file. The first try does not fit
+# the usual buffer. b.c is looked up after a.c is done only when thousands of other pieces are shared too.
+d=build/smoke/large_text; mkdir -p $d/out
+{ printf '#define ROW'; printf ' T,%.0s' $(seq 1000); printf '\nstatic const char *const big[] = {'; printf 'ROW %.0s' $(seq 70); echo '};'; } > $d/big.h
+{ echo '#define P(x) x'; for i in $(seq 60); do printf '#ifndef NOT_%d\nextern int P(e%d);\n#endif\n' $i $i; done; } > $d/small.h
+for i in $(seq 60); do printf '#include "small.h"\nint x%d(void) { return %d; }\n' $i $i; done | split -l 2 -d --additional-suffix=.c - $d/x
+for i in a b; do printf '#define T "%s"\n#include "big.h"\nint %s(void) { return big[5][0]; }\n' $i$i$i$i $i; done | split -l 3 -d --additional-suffix=.c - $d/big
+echo "int a(void); int b(void); int main(void) { return a() == 'a' && b() == 'b' ? 0 : 1; }" > $d/main.c
+timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" --outdir $d/out $d/big0*.c $d/main.c $d/x*.c > $d/log 2>&1; rc=$?
+if [ $rc -ne 0 ]; then echo "FAIL large_text: compiler rc=$rc"; tail -2 $d/log; fail=1
+elif $ld $d/out/*.o -o $d/exe 2> $d/link && $d/exe; then echo "PASS large_text"; else echo "FAIL large_text: a file got the text of another one"; fail=1; fi
+
 # Compilers that run at the same time, as with `make -j`, take turns on the GPU.
 export G="${HIP_CC:-./build/hip-cc}"
 got=$(seq 16 | xargs -P8 -I{} bash -c 'timeout 60 $G -c tests/smoke/calls.c -o build/smoke/parallel{}.o > /dev/null 2>&1; echo $?' | sort | uniq -c | xargs)
 if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exit codes (count, code) $got"; fail=1; fi
+
+# With a daemon, commands for one file each that arrive together run as one batch. Each still has its own macros, include
+# directories, __FILE__, dependency file, messages and exit code. There are enough files for a shared header.
+d=$PWD/build/smoke/merged; mkdir -p $d/own1 $d/own2 $d/out
+{ echo '#ifndef BIG_H'; echo '#define BIG_H'; for i in $(seq 3000); do echo "extern int declared_$i(int first, long rest); /* long enough to be worth sharing */"; done; echo '#endif'; } > $d/big.h
+for i in 1 2; do echo "#define OWN $i" > $d/own$i/own.h; done
+main='int main(void){return '; protos=
+for i in $(seq 40); do
+    printf '#include "big.h"\n#include "own.h"\nint f%d(void){ return (NAME == %d) + (OWN == %d) + (sizeof(__FILE__) == sizeof("f%d.c")) + (__COUNTER__ == 0); }\n' $i $i $((i % 2 + 1)) $i > $d/f$i.c
+    protos+="int f$i(void);"; main+="f$i()+"
+done
+echo "$protos ${main}0==160?0:1;}" > $d/main.c
+printf '#include "big.h"\nint broken(void) { return undeclared; }\n' > $d/broken.c
+printf '#include "big.h"\n#warning look here\nint warned(void) { return 0; }\n' > $d/warned.c
+client="$(dirname "${HIP_CC:-./build/hip-cc}")/hip-cc-client"; client=$(realpath "$client"); bad=
+export HIP_CC_DAEMON_SOCK=$d/sock; "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
+for i in $(seq 100); do [ -S $d/sock ] && break; sleep 0.05; done
+(cd $d && for i in $(seq 40); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/f$i.d -c f$i.c -o out/f$i.o > out/f$i.log 2>&1 & done
+ for i in broken warned; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
+(cd $d && timeout 20 "$client" main.c out/f*.o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/f*.log $d/link.log | head -3)"; }
+for i in $(seq 40); do
+    want="$d/own$((i % 2 + 1))/own.h big.h f$i.c out/f$i.o:"; got=$(tr -d '\\\n' < $d/out/f$i.d | xargs -n1 | LC_ALL=C sort | xargs)
+    [ "$got" = "$want" ] || { bad=1; echo "FAIL merged: dependencies: $got, want $want"; break; }
+done
+[ "$(cat $d/out/broken.rc)" = 1 ] && grep -q 'broken.c:2.*not declared' $d/out/broken.log || { bad=1; echo "FAIL merged: the broken file: $(cat $d/out/broken.log)"; }
+[ "$(cat $d/out/warned.rc)" = 0 ] && grep -q 'warned.c:2.*look here' $d/out/warned.log || { bad=1; echo "FAIL merged: the warning: $(cat $d/out/warned.log)"; }
+[ -z "$(cat $d/out/f*.log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/f*.log | head -3)"; }
+"$client" --daemon-stop > /dev/null 2>&1; unset HIP_CC_DAEMON_SOCK
+[ -z "$bad" ] && echo "PASS merged" || fail=1
+
+# Commands that start at the same time without a daemon start one together, not one each: hundreds of them fill the memory.
+sock=$PWD/build/smoke/one.sock; rm -f "$sock"; one="$(realpath "$(dirname "${HIP_CC:-./build/hip-cc}")")/hip-cc-client"
+for i in $(seq 12); do HIP_CC_DAEMON_SOCK=$sock timeout 30 "$one" -c tests/smoke/calls.c -o build/smoke/one$i.o > /dev/null 2>&1 & pids[i]=$!; done
+most=0; for i in $(seq 30); do n=$(pgrep -fc -- "--daemon-sock $sock"); [ "$n" -gt "$most" ] && most=$n; sleep 0.05; done
+bad=; for p in "${pids[@]}"; do wait "$p" || bad=1; done
+HIP_CC_DAEMON_SOCK=$sock "$one" --daemon-stop > /dev/null 2>&1; pkill -f -- "--daemon-sock $sock"
+if [ -z "$bad" ] && [ "$most" -eq 1 ]; then echo "PASS one_daemon"; else echo "FAIL one_daemon: $most daemons${bad:+, and a command failed}"; fail=1; fi
 
 # Options that change what the program does are done or refused, never ignored. A missing protection is a
 # warning, or an error with -Werror, which is how build systems find out what a compiler supports.

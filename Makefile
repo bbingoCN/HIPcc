@@ -8,7 +8,7 @@ MISCOMPILE_FIX ?= -Xoffload-linker -mllvm=-disable-lsr
 FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value $(MISCOMPILE_FIX)
 
 LINKER_OBJS := build/gpu_linker.o build/gpu_linker_prims.o
-OBJS := build/frontend.o build/backend.o build/main.o $(LINKER_OBJS)
+OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/main.o $(LINKER_OBJS)
 LINK = $(HIPCC) --offload-arch=$(GPU_ARCH) $(filter %.o,$^) -o $@ && { python3 scripts/check_smem.py $@ || { mv $@ $@.miscompiled; exit 1; }; }
 
 all: build/hip-cc build/hip-cc-client build/hip-ld

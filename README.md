@@ -44,7 +44,9 @@ make -j4
 
 `./build/hip-cc` takes the same options and runs without the daemon.
 
-Only one HIPcc uses the GPU at a time, so `make -j` works but doesn't help. Give it many files at once instead.
+With `make`, use `CC=hip-cc-client` and many jobs, such as `-j100`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
+
+Code for a kernel (`-mcmodel=kernel`) is optimized: small functions are copied into their callers, and code and data that nothing uses are removed. `HIP_CC_OPTIMIZE=1` does the same for other programs, and `HIP_CC_OPTIMIZE=0` turns it off. Compiling takes longer with it.
 
 ## What it compiles
 
@@ -53,6 +55,8 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - GCC 4.7.4: its `cc1` generates the same assembly as one built by GCC, at `-O0`, `-O2`, `-O3` and `-Os`
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
+
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j100 vmlinux` with 2,935 C files takes 2 min 10 s. The result has not been booted yet.
 
 HIPcc is experimental.
 
