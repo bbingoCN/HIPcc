@@ -339,6 +339,19 @@ inline uint32_t tu_full_tables(const TuEnv& e) {
     return m;
 }
 
+// How many times larger than it is each full table would have to be, as far as the file was read.
+inline void tu_table_needs(const TuEnv& e, float (&need)[TBL_COUNT]) {
+    auto at_least = [&](uint32_t t, uint32_t used, uint32_t cap) { if (cap && used > cap) need[t] = std::max(need[t], (float)used / (float)cap); };
+    at_least(TBL_TYPES, e.num_types, e.max_types);
+    at_least(TBL_FIELDS, e.num_fields, e.max_fields);
+    at_least(TBL_PARAMS, e.num_params, e.max_params);
+    at_least(TBL_SYMS, e.num_syms, e.max_syms);
+    at_least(TBL_SYMS, e.num_cdata_items, e.max_cdata_items);
+    at_least(TBL_DRELOCS, e.num_data_relocs, e.max_data_relocs);
+    at_least(TBL_SYNTH, e.synth_used, e.synth_cap);
+    at_least(TBL_ASM, e.asm_text_used, e.asm_text_cap);
+}
+
 // ============================================================
 // Type Pool & C99 Type Rule Helpers (__device__)
 // ============================================================
@@ -922,10 +935,17 @@ __device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
     return off;
 }
 
+static constexpr uint32_t MAX_TOP_ASMS = sizeof(TuEnv::top_asm_offs) / sizeof(TuEnv::top_asm_offs[0]);
+// Does the next text of an asm outside of functions belong right behind the last one, over its '\0'? That is so
+// when all entries are taken and nothing else has come between.
+__device__ inline bool tu_top_asm_joins(const TuEnv& env) {
+    return env.num_top_asms == MAX_TOP_ASMS && env.top_asm_offs[MAX_TOP_ASMS - 1u] + env.top_asm_lens[MAX_TOP_ASMS - 1u] + 1u == env.asm_text_used;
+}
+
 // Notes the text of an asm outside of functions, which ends in a newline. When all entries are taken,
-// it is moved to the end of the last one: they are assembled in one piece anyway.
+// it is moved to the end of the last one, unless it is there: they are assembled in one piece anyway.
 __device__ inline void tu_add_top_asm(TuEnv& env, uint32_t off, uint32_t len) {
-    constexpr uint32_t MAX = sizeof(env.top_asm_offs) / sizeof(env.top_asm_offs[0]);
+    constexpr uint32_t MAX = MAX_TOP_ASMS;
     env.has_real_asm = 1;
     if (env.num_top_asms < MAX) {
         env.top_asm_offs[env.num_top_asms] = off;
@@ -933,7 +953,7 @@ __device__ inline void tu_add_top_asm(TuEnv& env, uint32_t off, uint32_t len) {
         return;
     }
     const uint32_t to = env.top_asm_offs[MAX - 1u] + env.top_asm_lens[MAX - 1u];
-    for (uint32_t i = 0; i < len; i++) env.asm_text[to + i] = env.asm_text[off + i];
+    if (to != off) for (uint32_t i = 0; i < len; i++) env.asm_text[to + i] = env.asm_text[off + i];
     env.top_asm_lens[MAX - 1u] += len;
 }
 

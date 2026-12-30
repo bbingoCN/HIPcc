@@ -6907,33 +6907,80 @@ __device__ inline bool try_exec_addressable_dev(
     return true;
 }
 
-// Single-pass handler of a top-level `asm [qualifiers] ( TK_STR+ ) ;`
-__device__ inline void exec_top_asm_fast_dev(
-    const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str)
-{
-    if (!env.asm_text || first_str >= after_last_str) return;
-    // Single-pass decode directly into scratch tail `env.asm_text + env.asm_text_used`!
-    uint32_t aoff = env.asm_text_used;
-    uint32_t cap  = env.asm_text_cap;
-    if (aoff + 4u >= cap) { atomicOr(&env.overflow, 1u << TBL_ASM); return; }
+// Decodes a string token to `out`, or only counts if that is null. Returns the number of characters.
+// The source is read by 8 bytes at a time, because a file can have thousands of long asm statements.
+__device__ __forceinline__ uint32_t decode_asm_str(const TokenStreamSoA& ts, uint32_t t, char* out) {
+    const char* s = ts.d_src + __ldg(ts.d_off + t);
+    const uint32_t l = __ldg(ts.d_len + t), e = l > 0u ? l - 1u : 0u;
+    const uint64_t* at = nullptr;
+    uint64_t word = 0;
+    auto byte = [&](const char* p) {
+        const uint64_t* a = (const uint64_t*)((uintptr_t)p & ~(uintptr_t)7u);
+        if (a != at) { at = a; word = *a; }
+        return (char)(word >> (((uintptr_t)p & 7u) * 8u));
+    };
     uint32_t w = 0u;
-    for (uint32_t t = first_str; t < after_last_str; t++) {
-        const char* s = ts.d_src + __ldg(ts.d_off + t);
-        uint32_t l = __ldg(ts.d_len + t);
-        uint32_t i = (__ldg(ts.d_flags + t) & TF_WIDE) ? 2u : 1u;
-        uint32_t e = (l > 0u) ? (l - 1u) : 0u;
-        while (i < e) {
-            int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-            if (aoff + w + 2u >= cap) { atomicOr(&env.overflow, 1u << TBL_ASM); return; }
-            env.asm_text[aoff + w++] = (char)ch;
+    for (uint32_t i = (__ldg(ts.d_flags + t) & TF_WIDE) ? 2u : 1u; i < e; w++) {
+        char c = byte(s + i++);
+        if (c == '\\') {
+            const char k = i < e ? byte(s + i) : '\0';
+            if (k == 'n') { c = '\n'; i++; }
+            else if (k == 't') { c = '\t'; i++; }
+            else if (k == '"' || k == '\\') { c = k; i++; }
+            else c = (char)decode_escape_char(s, i, e);
         }
+        if (out) out[w] = c;
     }
-    if (w == 0u) return;
-    env.asm_text[aoff + w++] = '\n';
-    env.asm_text[aoff + w]   = '\0';
+    return w;
+}
+
+// Handles a top-level `asm [qualifiers] ( TK_STR+ ) ;`. With `whole_warp` all 32 lanes call this and share the work.
+__device__ inline void exec_top_asm_fast_dev(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str, bool whole_warp)
+{
+    const uint32_t lane = whole_warp ? threadIdx.x & 31u : 0u, lanes = whole_warp ? 32u : 1u;
+    // The sum over all lanes, and over those before this one
+    auto add_up = [&](uint32_t v, uint32_t& before) {
+        uint32_t sum = v;
+        before = 0u;
+        for (uint32_t d = 1u; d < lanes; d *= 2u) { // blocks of d lanes know their sum; join them in pairs
+            const uint32_t other = __shfl_sync(0xFFFFFFFFu, sum, lane ^ d);
+            if (lane & d) before += other;
+            sum += other;
+        }
+        return sum;
+    };
+    if (!env.asm_text || first_str >= after_last_str) return;
+    // The text goes behind that of the statements before. With no entry left, it continues the last one.
+    char* const out = env.asm_text;
+    const uint32_t cap = env.asm_text_cap;
+    uint32_t used = 0u, aoff = 0u;
+    if (whole_warp) __syncwarp();
+    if (lane == 0u) { used = env.asm_text_used; aoff = tu_top_asm_joins(env) ? used - 1u : used; }
+    if (whole_warp) { used = __shfl_sync(0xFFFFFFFFu, used, 0); aoff = __shfl_sync(0xFFFFFFFFu, aoff, 0); }
+    uint32_t room = 0u, before;
+    for (uint32_t t = first_str + lane; t < after_last_str; t += lanes) room += __ldg(ts.d_len + t);
+    room = add_up(room, before) + 2u;
+    if (used + room > cap) { // counts on, so that the next try has a table that is large enough
+        if (lane == 0u) env.asm_text_used = used + room;
+        return;
+    }
+    uint32_t w = 0u;
+    for (uint32_t t = first_str + lane; t < after_last_str + lane; t += lanes) {
+        const bool mine = t < after_last_str;
+        if (lanes == 1u) { w += decode_asm_str(ts, t, out + aoff + w); continue; }
+        const uint32_t sum = add_up(mine ? decode_asm_str(ts, t, nullptr) : 0u, before);
+        if (mine) decode_asm_str(ts, t, out + aoff + w + before);
+        w += sum;
+    }
+    if (whole_warp) { __threadfence_block(); __syncwarp(); }
+    if (lane != 0u) return;
+    if (w == 0u) { if (aoff != used) out[aoff] = '\0'; return; }
+    out[aoff + w++] = '\n';
+    out[aoff + w]   = '\0';
 
     // Quick first-non-ws check: `.export_symbol` and `.initcall` ALWAYS begin with `.section`!
-    const char* buf = env.asm_text + aoff;
+    const char* buf = out + aoff;
     uint32_t p0 = 0u;
     while (p0 < w && (buf[p0] == ' ' || buf[p0] == '\t' || buf[p0] == '\n' || buf[p0] == '\r' || buf[p0] == ';')) p0++;
     if (p0 + 8u <= w && dev_streq_cstr(buf + p0, 8u, ".section")) {
@@ -9372,10 +9419,10 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                         if (sid >= 0) io_n_decls++;
                         else { fb_s = it.start_pos; fb_e = it.end_pos; }
                     } else { // PRE_TOP_ASM
-                        exec_top_asm_fast_dev(ts, env, it.aux0, it.aux1);
-                        io_n_decls++;
+                        io_n_decls++; // compiled below, by all lanes
                     }
                 }
+                if (pk == PRE_TOP_ASM) exec_top_asm_fast_dev(ts, env, base[0].aux0, base[0].aux1, true);
                 pi++;
                 fb_e = __shfl_sync(0xFFFFFFFFu, fb_e, 0);
                 if (fb_e != 0u) {
@@ -9785,7 +9832,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
                             if (cur.kind() == TK_STR && env.asm_text) {
                                 uint32_t a_s = cur.pos;
                                 while (cur.kind() == TK_STR) cur.pos++;
-                                exec_top_asm_fast_dev(ts, env, a_s, cur.pos);
+                                exec_top_asm_fast_dev(ts, env, a_s, cur.pos, false);
                             }
                             cur.pos = save_p;
                             cur.skip_balanced(TK_LPAREN, TK_RPAREN);

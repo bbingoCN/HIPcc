@@ -326,6 +326,12 @@ static inline bool merge_elf64_objs(
         else if (strcmp(nm, ".bss") == 0) msec_bss = midx;
     }
 
+    // The first section of each name. A file can have tens of thousands of them.
+    FlatSvU32Map sec_by_name;
+    sec_by_name.init(A.nsh + B.nsh);
+    auto note_sec = [&](std::string_view nm, uint32_t m) { uint32_t old; if (!sec_by_name.find(nm, old)) sec_by_name.set(nm, m); };
+    for (uint32_t i = 1; i < A.nsh; i++) if (map_sec_A[i]) note_sec(A.sec_name(i), map_sec_A[i]);
+
     // 2. Merge or append content sections from B
     for (uint32_t i = 1; i < B.nsh; i++) {
         const char* nm = B.sec_name(i);
@@ -336,11 +342,10 @@ static inline bool merge_elf64_objs(
             if (strcmp(nm, ".bss") == 0 && msec_bss)   { map_sec_B[i] = msec_bss;  b_delta[i] = msecs[msec_bss].nobits_size; continue; }
         }
         uint32_t found = 0;
-        for (uint32_t m = 1; m < msecs.size(); m++) {
-            if (msecs[m].name == nm && msecs[m].sh_type == B.sh[i].sh_type) {
-                found = m;
-                break;
-            }
+        if (sec_by_name.find(nm, found) && msecs[found].sh_type != B.sh[i].sh_type) { // the same name with another type is rare
+            const uint32_t first = found;
+            found = 0;
+            for (uint32_t m = first + 1; m < msecs.size() && !found; m++) if (msecs[m].name == nm && msecs[m].sh_type == B.sh[i].sh_type) found = m;
         }
         if (found != 0) {
             MergedSec& ms = msecs[found];
@@ -377,6 +382,7 @@ static inline bool merge_elf64_objs(
                 ms.b_len = (size_t)B.sh[i].sh_size;
             }
             msecs.push_back(std::move(ms));
+            note_sec(nm, midx);
             map_sec_B[i] = midx;
             b_delta[i] = 0;
         }
@@ -665,6 +671,7 @@ static inline bool merge_elf64_objs(
     uint32_t nm_gnustk = add_shstr(".note.GNU-stack");
 
     uint32_t total_shdrs = gnustk_shndx + 1 + num_rela_secs;
+    if (total_shdrs >= M_SHN_LORESERVE) return false; // the numbers have 16 bits
 
     // 6. Compute layout & emit binary buffer
     out.clear();

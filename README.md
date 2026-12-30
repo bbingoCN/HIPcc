@@ -44,7 +44,7 @@ make -j4
 
 `./build/hip-cc` takes the same options and runs without the daemon.
 
-With `make`, use `CC=hip-cc-client` and many jobs, such as `-j100`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
+With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
 
 Code for a kernel (`-mcmodel=kernel`) is optimized: small functions are copied into their callers, and code and data that nothing uses are removed. `HIP_CC_OPTIMIZE=1` does the same for other programs, and `HIP_CC_OPTIMIZE=0` turns it off. Compiling takes longer with it.
 
@@ -56,7 +56,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j100 vmlinux` with 2,935 C files takes 2 min 10 s. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles and links with HIPcc alone. A clean `make -j300 vmlinux` with 2,935 C files takes 1 min 27 s, and 1 min 43 s with `-j100`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
 
 HIPcc is experimental.
 

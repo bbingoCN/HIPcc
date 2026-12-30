@@ -4634,21 +4634,18 @@ __global__ void k_mini_gas_pack(
     if (env.has_real_asm != 1u) return;
 
     __shared__ uint32_t s_pos[5]; // 0=fpos, 1=apos, 2=opos, 3=spos, 4=mpos
+    for (uint32_t k = 0, mpos = d_offs[tu].n_asm_bytes; k < env.num_top_asms && k < 64u; k++) { // the text of asm outside of functions comes first
+        const uint32_t aoff = env.top_asm_offs[k], alen = env.top_asm_lens[k];
+        if (aoff + alen <= env.asm_text_cap) for (uint32_t i = tid; i < alen; i += blockDim.x) d_asms[mpos + i] = env.asm_text[aoff + i];
+        mpos += alen;
+    }
     if (tid == 0u) {
         s_pos[0] = d_offs[tu].n_funcs;
         s_pos[1] = d_offs[tu].n_aliases;
         s_pos[2] = d_offs[tu].n_ops;
         s_pos[3] = d_offs[tu].n_str_bytes;
         uint32_t mpos = d_offs[tu].n_asm_bytes;
-        // Pack file-scope top_asms (e.g. .static_call.text) at start of this TU's asm slice!
-        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) {
-            uint32_t aoff = env.top_asm_offs[k];
-            uint32_t alen = env.top_asm_lens[k];
-            if (aoff + alen <= env.asm_text_cap) {
-                for (uint32_t i = 0; i < alen; i++) d_asms[mpos + i] = env.asm_text[aoff + i];
-            }
-            mpos += alen;
-        }
+        for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) mpos += env.top_asm_lens[k];
         s_pos[4] = mpos;
     }
     __syncthreads();
@@ -4865,14 +4862,18 @@ struct TableScale {
     static constexpr uint32_t MAX_STACK = 4u;
     static uint32_t max_of(uint32_t t) { return t == TBL_STACK ? MAX_STACK : (t >= TBL_IR && t < TBL_FUNC) ? 8u : 64u; }
     uint32_t mul[TBL_COUNT];
+    float need[TBL_COUNT] = {}; // of the last try, see tu_table_needs()
     TableScale() { for (uint32_t& m : mul) m = 1u; }
     // Returns the name of a table that is already at its maximum, or nullptr.
     const char* grow(uint32_t full) {
         for (uint32_t t = 0; t < TBL_COUNT; t++) {
             if (!(full & (1u << t))) continue;
             if (mul[t] >= max_of(t)) return TU_TABLE_NAMES[t];
+            const uint32_t old = mul[t];
             mul[t] *= (t >= TBL_IR && t < TBL_FUNC) ? 2u : 4u;
+            while ((float)mul[t] < (float)old * need[t] && mul[t] < max_of(t)) mul[t] *= 2u; // each try costs a whole pass
         }
+        for (float& n : need) n = 0.0f;
         return nullptr;
     }
     void trace(const char* what, uint32_t full) const {
@@ -5128,6 +5129,7 @@ static uint32_t build_multi_pch_once(
     if (n_defs > max_pch_def) full |= 1u << TBL_DECLS;
     for (uint32_t k = 0; k < K; k++) {
         full |= tu_full_tables(hp_post[k]);
+        tu_table_needs(hp_post[k], scale.need);
         if (hp_post[k].num_syms > max_syms) max_syms = hp_post[k].num_syms;
     }
     // Defer copying 40-50MB pch_ts.d_src to host until rare Full-GAS fallback actually needs it (0ms on 100% of builds!)
@@ -5810,7 +5812,7 @@ static uint32_t run_backend_once(
     auto full_tables = [&]() -> uint32_t {
         HIP_CHECK(hipMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
         uint32_t full = 0;
-        for (const TuEnv& e : h_envs) full |= tu_full_tables(e);
+        for (const TuEnv& e : h_envs) { full |= tu_full_tables(e); tu_table_needs(e, scale.need); }
         return full;
     };
     if (uint32_t full = full_tables()) return full;
