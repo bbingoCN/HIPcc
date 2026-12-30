@@ -170,6 +170,20 @@ int main(int argc, char **argv) {
             sock_path = argv[++i];
         }
     }
+    // Standard input stays here, and the daemon's cached headers don't fit assembly: these go without it.
+    int direct = 0;
+    for (int i = 1; i < argc; i++) {
+        size_t n = strlen(argv[i]);
+        if (strcmp(argv[i], "-") == 0 || (n > 2 && argv[i][0] != '-' && (strcmp(argv[i] + n - 2, ".s") == 0 || strcmp(argv[i] + n - 2, ".S") == 0)) ||
+            strncmp(argv[i], "assembler", 9) == 0 || strncmp(argv[i], "-xassembler", 11) == 0) direct = 1;
+    }
+    char direct_exe[4096];
+    if (direct && !stop_cmd && resolve_daemon_exe(direct_exe, sizeof(direct_exe))) {
+        argv[0] = direct_exe;
+        execv(direct_exe, argv);
+        fprintf(stderr, "hip-cc-client: cannot start %s\n", direct_exe);
+        _exit(1);
+    }
     if (!sock_path) {
         const char *env_s = getenv("HIP_CC_DAEMON_SOCK");
         if (env_s && env_s[0]) {

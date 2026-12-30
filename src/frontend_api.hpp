@@ -29,12 +29,15 @@ struct FrontendReport {
 
 // Of the last gpu_run_frontend().
 FrontendReport gpu_frontend_report(const GpuVfs& vfs);
+// "file:line" of an offset in the text that the last gpu_run_frontend() made.
+std::string gpu_frontend_location(const GpuVfs& vfs, const TokenStreamSoA& ts, uint32_t src_off);
 // Of the last gpu_run_frontend_pchs(); bit k is set if shared header k can't be used.
 uint32_t gpu_frontend_bad_pchs();
 
 struct FrontendOptions {
     bool unsigned_char = false;
     bool assembler = false; // the files are assembly, where a line that starts with # may be a comment
+    bool short_wchar = false;
 };
 void gpu_frontend_set_options(const FrontendOptions& o);
 

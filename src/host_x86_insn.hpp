@@ -61,6 +61,7 @@ struct Fix {                           // a field to fill in once the symbols ar
     bool    sign = false;              // sign-extended to 64 bits
     uint8_t relax = 0;                 // the linker may rewrite the instruction: 1 GOTPCRELX, 2 REX_GOTPCRELX
     Val     val;
+    uint8_t raw = 0;                   // the relocation type, if .reloc gives it
 };
 
 struct Code {

@@ -84,6 +84,9 @@ enum CompileFlags : uint32_t {
     CF_KERNEL_MODEL  = 1u << 0, // -mcmodel=kernel / -fno-PIE: direct RIP-rel PC32 (no GOTPCREL)
     CF_NO_SSE        = 1u << 1, // -mno-sse / -mno-sse2: never save XMM regs in variadic prologues!
     CF_UNSIGNED_CHAR = 1u << 2, // -funsigned-char: plain `char` is unsigned
+    CF_SHORT_WCHAR   = 1u << 3, // -fshort-wchar: wchar_t is unsigned short
+    CF_IMPLICIT_FUNC = 1u << 5, // a function can be called without a declaration, as in C89
+    CF_KERNEL_PIC    = 1u << 4, // -fpic with CF_KERNEL_MODEL: symbols are addressed relative to the code, still without a GOT
 };
 
 // ============================================================
@@ -352,6 +355,7 @@ enum TokFlags : uint16_t {
     TF_LDOUBLE  = 1 << 4,
     TF_WIDE     = 1 << 5,
     TF_HEX      = 1 << 6,
+    TF_WCHAR16  = 1 << 7,  // L"..." or L'...' with -fshort-wchar
 };
 
 // ============================================================

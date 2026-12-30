@@ -362,6 +362,8 @@ struct HostVfsBuilder {
     std::vector<std::string> inc_dir_names; // the inc_dirs as spelled
     int                      num_quote_dirs = 0; // the first of the inc_dirs, which only #include "x" searches
     std::vector<std::string> display_names; // by file id, see set_display_name()
+    struct Unnamed { int32_t target, from; VfsIncReq rq; };
+    std::vector<Unnamed> unnamed; // headers whose includer has no name yet
     std::vector<std::string> option_errors; // of -D, -U and -include
     std::string              predefs_sig;   // the predefines without the time
     std::string predefs;
@@ -696,6 +698,7 @@ struct HostVfsBuilder {
     }
 
     LangOpts lang; // set before build_host()
+    std::vector<std::pair<std::string, std::string>> prefix_maps; // -fmacro-prefix-map=OLD=NEW, for __FILE__; set before build_host()
 
     // Scans a file that has `rd` bytes and room for two more, and rewrites it if it has to be.
     void prepare_source(RawByteVec& buf, size_t& rd, std::vector<VfsIncReq>& incs) const {
@@ -1284,11 +1287,26 @@ struct HostVfsBuilder {
         if (rq.is_quoted && !rq.is_next) {
             const std::string dir(paths_buf.data() + files[from].dir_off, files[from].dir_len);
             if (rq.rel[0] == '/') { d = rq.rel; return; }
-            if (norm_path(dir + "/" + rq.rel) == path) { d = by.substr(0, by.rfind('/') + 1) + rq.rel; return; }
+            if (by.empty()) { // loaded with its whole directory, before anything that includes it
+                if (norm_path(dir + "/" + rq.rel) == path) { unnamed.push_back({target, from, rq}); return; }
+            } else if (norm_path(dir + "/" + rq.rel) == path) { d = by.substr(0, by.rfind('/') + 1) + rq.rel; return; }
         }
         const int k = files[target].include_dir_id;
         if (k >= 0 && (size_t)k < inc_dir_names.size() && norm_path(inc_dirs[(size_t)k] + "/" + rq.rel) == path) d = inc_dir_names[(size_t)k] + "/" + rq.rel;
         else d = path;
+    }
+
+    void name_the_rest() {
+        for (bool more = true; more && !unnamed.empty();) {
+            more = false;
+            std::vector<Unnamed> list;
+            list.swap(unnamed); // set_display_name() puts back what still has to wait
+            for (const Unnamed& u : list) {
+                set_display_name(u.target, u.from, u.rq);
+                more |= !display_names[(size_t)u.target].empty();
+            }
+        }
+        unnamed.clear();
     }
 
     // Looks on disk for a header the GPU could not find, because its name is not in a plain #include.
@@ -1547,6 +1565,7 @@ struct HostVfsBuilder {
         inc_dirs.clear();
         inc_dir_names.clear();
         display_names.clear();
+        unnamed.clear();
         option_errors.clear();
         auto add_dir = [&](const std::string& d) {
             std::string name = d;
@@ -1673,12 +1692,21 @@ struct HostVfsBuilder {
             built_htab[slot].file_id  = (int32_t)i;
         }
 
+        name_the_rest();
         // The GPU finds a file by its slot in the table, so path_hash is free to say where its name is.
         for (size_t i = 0; i < files.size(); i++) {
             const bool named = i < display_names.size() && !display_names[i].empty();
-            if (!named) { files[i].path_hash = ((uint64_t)files[i].path_off << 32) | files[i].path_len; continue; }
-            files[i].path_hash = ((uint64_t)paths_buf.size() << 32) | (uint32_t)display_names[i].size();
-            paths_buf += display_names[i];
+            const std::string name = named ? display_names[i] : paths_buf.substr(files[i].path_off, files[i].path_len);
+            std::string shown = name;
+            for (size_t m = prefix_maps.size(); m-- > 0;) { // the last one that fits counts, as in gcc
+                const std::string& from = prefix_maps[m].first;
+                if (name.compare(0, from.size(), from) == 0) { shown = prefix_maps[m].second + name.substr(from.size()); break; }
+            }
+            files[i].path_hash = ((uint64_t)paths_buf.size() << 32) | (uint32_t)shown.size();
+            paths_buf += shown;
+            paths_buf += '\0';
+            paths_buf += name; // dependencies and messages name the file itself
+            paths_buf += '\0';
         }
 
         built_inc_off.resize(inc_dirs.size());

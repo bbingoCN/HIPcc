@@ -2186,6 +2186,33 @@ __device__ __noinline__ void pp_iter_subst_hash_ni(
 
 // Inline fast copy: ALWAYS 4-byte aligned destination stores + __funnelshift_r for ALL relative alignments (0,1,2,3)!
 // Uses __restrict__ + __ldg so ptxas pipelines multiple LDGs in flight -> 3x-5x faster on ITF_NRSEG / PpSpanSkip / PpCallCache!
+// Whether two characters that come from different tokens would be read as one token when they touch.
+__device__ __forceinline__ bool pp_chars_join(char a, char b) {
+    const bool name = is_ident_cont_ch((unsigned char)a);
+    if (is_ident_cont_ch((unsigned char)b)) return name || (a == '.' && is_digit_ch((unsigned char)b));
+    switch (b) {
+        case '=': return a == '+' || a == '-' || a == '*' || a == '/' || a == '%' || a == '&' || a == '|' || a == '^' || a == '<' || a == '>' || a == '=' || a == '!';
+        case '+': case '-': return a == b || a == 'e' || a == 'E' || a == 'p' || a == 'P'; // 0xE+1 is one (bad) number
+        case '&': case '|': case '<': case '#': return a == b;
+        case '>': return a == '>' || a == '-' || a == ':' || a == '%';
+        case ':': return a == '<' || a == '%';
+        case '%': return a == '<';
+        case '/': case '*': return a == '/';
+        case '.': return a == '.' || (name && a <= '9') || a == 'x' || a == 'X';
+        case '"': case '\'': return name;
+        default: return false;
+    }
+}
+template <class Out> __device__ __forceinline__ void pp_keep_apart(Out& out, char next) {
+    if (out.len > 0u && out.len <= out.cap && pp_chars_join(out.buf[out.len - 1u], next)) out.putc(PP_SEP);
+}
+// In front of an argument that is still to be expanded
+template <class Out> __device__ __forceinline__ void pp_keep_apart_unknown(Out& out) {
+    if (out.len == 0u || out.len > out.cap) return;
+    const unsigned char a = (unsigned char)out.buf[out.len - 1u];
+    if (a > ' ' && a != '(' && a != ')' && a != ',' && a != ';' && a != '[' && a != ']' && a != '{' && a != '}') out.putc(PP_SEP);
+}
+
 __device__ __forceinline__ void pp_out_puts_fast(PpOutBuf& out, const char* __restrict__ s, uint32_t len) {
     char* __restrict__ ob = out.buf;
     uint32_t oc = out.cap;
@@ -2597,7 +2624,9 @@ __device__ __noinline__ bool pp_iter_dispatch_obj_ni(
     uint32_t m_def_id = st.macros[mid].def_id;
     const VfsMacroDef& m = sh.defs[m_def_id];
     if (m.num_params >= 0) {
-        return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, eff_hs, eff_hs_len, alias_hs_mark, pushed);
+        // The `(` stands behind the alias, so the expansion of the alias is over: its name can be used again
+        // in the arguments, as in `#define ROUND ROUND_` and ROUND(ROUND(x)).
+        return pp_iter_dispatch_func_ni(ctx, stk, sp, out, cur_line, i, j, next_sk_s, mid, f.hs, f.hs_len, alias_hs_mark, pushed);
     }
 
     if (m.flags & VMD_EMPTY) { scr.restore(alias_hs_mark); out.putc(PP_SEP); i = j; return true; }
@@ -2995,12 +3024,13 @@ __device__ __forceinline__ void pp_expand_iter(
             bool pushed = false;
             while (s < nseg) {
                 VfsNrSeg sg = segs[s++];
-                if (sg.lit_len) pp_out_puts_fast(out, body + sg.lit_off, sg.lit_len);
+                if (sg.lit_len) { if (s > 1u) pp_keep_apart(out, body[sg.lit_off]); pp_out_puts_fast(out, body + sg.lit_off, sg.lit_len); }
                 int pidx = sg.param_idx;
                 if (pidx >= 0 && pidx < f.u.nrseg.nargs) {
                     if (f.u.nrseg.p_st[pidx] == 1) {
-                        if (f.u.nrseg.p_len[pidx]) pp_out_puts_fast(out, f.u.nrseg.arg_buf + f.u.nrseg.p_off[pidx], f.u.nrseg.p_len[pidx]);
+                        if (f.u.nrseg.p_len[pidx]) { pp_keep_apart(out, f.u.nrseg.arg_buf[f.u.nrseg.p_off[pidx]]); pp_out_puts_fast(out, f.u.nrseg.arg_buf + f.u.nrseg.p_off[pidx], f.u.nrseg.p_len[pidx]); }
                     } else if (f.u.nrseg.p_st[pidx] == 2) {
+                        pp_keep_apart_unknown(out);
                         pp_out_puts_fast(out, out.buf + f.u.nrseg.p_off[pidx], f.u.nrseg.p_len[pidx]);
                     } else {
                         uint32_t aoff = f.u.nrseg.arg_off[pidx];
@@ -3011,11 +3041,13 @@ __device__ __forceinline__ void pp_expand_iter(
                         if (al == 0) {
                             f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = 0; f.u.nrseg.p_st[pidx] = 1;
                         } else if (!(IF_EXPR && ctx.mut_bloom) && !pp_slice_needs_expand_fast(a, al, st, bloom, ctx.gbloom, ctx.deps, hmask)) {
+                            pp_keep_apart(out, *a);
                             pp_out_puts_fast(out, a, al);
                             f.u.nrseg.p_off[pidx] = aoff; f.u.nrseg.p_len[pidx] = al; f.u.nrseg.p_st[pidx] = 1;
                         } else if (sp + 1 >= ctx.stk_max) {
                             ctx.too_big = true;
                         } else {
+                            pp_keep_apart_unknown(out);
                             f.i = s; f.out = out;
                             f.u.nrseg.cur_pidx = (uint8_t)pidx;
                             f.u.nrseg.arg_s0   = out.len;
@@ -3045,6 +3077,7 @@ __device__ __forceinline__ void pp_expand_iter(
             bool pushed = false;
             bool lhs_empty = false;           // the operand in front of a ## has no tokens
             uint32_t paste_at = 0u;           // where ## has joined two tokens, to check them
+            if (i > 0u && i < blen && !prev_was_paste && body[i] != '#') pp_keep_apart(out, body[i]); // behind an argument that was expanded
 
             while (true) {
                 if (paste_at && out.len > paste_at) {
@@ -3241,6 +3274,7 @@ __device__ __forceinline__ void pp_expand_iter(
                             if (!after_paste) lhs_empty = true;
                             paste_at = 0u;
                         } else {
+                            if (!after_paste) pp_keep_apart_unknown(out);
                             if (paste_adj) {
                                 const char* a = f.u.subst.arg_buf + f.u.subst.arg_off[pidx];
                                 uint32_t al = f.u.subst.arg_len[pidx];
@@ -3315,6 +3349,7 @@ __device__ __forceinline__ void pp_expand_iter(
                                 }
                             }
                         }
+                        if (!np && j < blen) pp_keep_apart(out, body[j]);
                     } else {
                         if (ol > oc) out.overflow = true;
                         out.len = ol;
@@ -4745,6 +4780,36 @@ __device__ __noinline__ int64_t pp_eval_if_expr_track_mut(
               !pp_eval_if_iterative(nullptr, &sh, exp_buf, pp_remove_paint(exp_buf, out.len), res, sh.unsigned_char);
     scr.restore(smark);
     return res;
+}
+
+// How many parentheses are open after this text, when `bal` are open before it. Extra closing ones don't
+// count. With `out_close_pos` it stops at the first line end where all are closed, and says where that is.
+__device__ __noinline__ int pp_scan_paren_bal(const char* s, uint32_t len, int bal, uint32_t* out_close_pos) {
+    if (out_close_pos) *out_close_pos = UINT32_MAX;
+    bool in_lcom = false, in_bcom = false, closed = false;
+    char quote = 0;
+    for (uint32_t p = 0; p < len; p++) {
+        const char ch = s[p];
+        if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
+        if (ch == '\n' && !quote) {
+            in_lcom = false;
+            if (closed && bal == 0 && out_close_pos) { *out_close_pos = p + 1; return 0; }
+            continue;
+        }
+        if (in_lcom) continue;
+        if (quote) {
+            if (ch == '\\' && p + 1 < len) p++;
+            else if (ch == quote) quote = 0;
+            continue;
+        }
+        if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; }
+        else if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; }
+        else if (ch == '"' || ch == '\'') quote = ch;
+        else if (ch == '(') bal++;
+        else if (ch == ')' && bal > 0 && --bal == 0) closed = true;
+    }
+    if (closed && bal == 0 && out_close_pos) *out_close_pos = len;
+    return bal;
 }
 
 __device__ __noinline__ void pp_strip_comments_and_splice(
@@ -6452,38 +6517,6 @@ __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t cont_leader = UINT32_MAX;
     uint32_t cont_bytes  = 0;
 
-    auto scan_paren_bal = [&](const char* s, uint32_t len, int bal, uint32_t& out_close_pos) -> int {
-        out_close_pos = UINT32_MAX;
-        bool in_lcom = false, in_bcom = false, in_str = false, in_chr = false;
-        for (uint32_t p = 0; p < len; p++) {
-            char ch = s[p];
-            if (in_lcom) { if (ch == '\n') in_lcom = false; continue; }
-            if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
-            if (in_str || in_chr) {
-                if (ch == '\\' && p + 1 < len) { p++; continue; }
-                if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
-                continue;
-            }
-            if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; continue; }
-            if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; continue; }
-            if (ch == '"') { in_str = true; continue; }
-            if (ch == '\'') { in_chr = true; continue; }
-            if (ch == '(') { bal++; }
-            else if (ch == ')') {
-                if (bal > 0) {
-                    bal--;
-                    if (bal == 0 && out_close_pos == UINT32_MAX) {
-                        uint32_t q = p + 1;
-                        while (q < len && s[q] != '\n') q++;
-                        if (q < len) q++;
-                        out_close_pos = q;
-                        return 0;
-                    }
-                }
-            }
-        }
-        return bal;
-    };
 
     auto emit_gap_with_cont = [&](const PpIncFrame& fr, uint32_t rel_s, uint32_t rel_e, uint32_t line_s, uint8_t gflags, uint32_t cur_did, bool before_cond_dir) {
         if (rel_e <= rel_s || (gflags & GAP_WS_ONLY)) return;
@@ -6491,7 +6524,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
         if (cont_pbal > 0 && fr.file_id == cont_fid && cont_leader < nchunks) {
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
             uint32_t close_rel = UINT32_MAX;
-            int nbal = scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
+            int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, &close_rel);
             if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
                 emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                 my_chunks[cont_leader].epoch = st.epoch;
@@ -6499,7 +6532,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
                 for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                 rel_s += close_rel;
                 cur_did = UINT32_MAX;
-                gflags = 0;
+                gflags = GAP_UNBAL_OPEN_PAREN; // what follows is not classified: look for another open call
                 if (rel_s >= rel_e) return;
                 // Fall through to emit remainder normally (and check if it opens a new unbalanced paren!)
             } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
@@ -6527,21 +6560,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                 // O(1) exact pbal from k_vfs_classify_gaps upper 4 bits (eliminates 5M+ clk scan_paren_bal on sqlite3.c!)
                 int b = (int)(gflags >> 4);
-                if (b == 0 || b >= 15) {
-                    uint32_t dummy_close = UINT32_MAX;
-                    b = scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, dummy_close);
-                    if (dummy_close != UINT32_MAX) {
-                        uint32_t pos = dummy_close;
-                        b = 0;
-                        while (pos < lc.src_len) {
-                            uint32_t sub_c = UINT32_MAX;
-                            b = scan_paren_bal(vfs.d_data + lc.src_off + pos, lc.src_len - pos, 0, sub_c);
-                            if (sub_c == UINT32_MAX) break;
-                            pos += sub_c;
-                            b = 0;
-                        }
-                    }
-                }
+                if (b == 0 || b >= 15) b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, nullptr);
                 if (b > 0) {
                     lc.flags  = (lc.flags & ~(CHK_RAW_COPY_SAFE | CHK_CACHEABLE)) | CHK_HAS_CONT;
                     lc.dir_id = UINT32_MAX;
@@ -6903,7 +6922,12 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (name_at) line_file[inc_sp - 1] = -2 - name_at;
             continue;
         }
-        if (dk == DIR_ERROR) { stop(PPE_ERROR, line_start_no, dir.global_start, dir.global_end - dir.global_start); break; }
+        if (dk == DIR_ERROR) { // the rest is still preprocessed, for -E and for further errors
+            if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
+            if (PpNote* n = sh.notes.add()) { set_note(*n, PPE_ERROR, line_start_no, dir.global_start, dir.global_end - dir.global_start); continue; }
+            stop(PPE_ERROR, line_start_no, dir.global_start, dir.global_end - dir.global_start);
+            break;
+        }
         if (dk == DIR_WARNING) {
             if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false; // each file shows it
             if (PpNote* n = sh.notes.add()) set_note(*n, PPN_WARNING, line_start_no, dir.global_start, dir.global_end - dir.global_start);
@@ -7942,38 +7966,6 @@ __device__ __noinline__ bool pp_try_resolve_computed_inc_fast(
 }
 
 // Outlined cold helper for unbalanced-paren continuation scan (keeps k_pp_skeleton_fast hot loop tiny!)
-__device__ __noinline__ int pp_scan_paren_bal(const char* s, uint32_t len, int bal, uint32_t& out_close_pos) {
-    out_close_pos = UINT32_MAX;
-    bool in_lcom = false, in_bcom = false, in_str = false, in_chr = false;
-    for (uint32_t p = 0; p < len; p++) {
-        char ch = s[p];
-        if (in_lcom) { if (ch == '\n') in_lcom = false; continue; }
-        if (in_bcom) { if (ch == '*' && p + 1 < len && s[p + 1] == '/') { in_bcom = false; p++; } continue; }
-        if (in_str || in_chr) {
-            if (ch == '\\' && p + 1 < len) { p++; continue; }
-            if ((in_str && ch == '"') || (in_chr && ch == '\'')) { in_str = false; in_chr = false; }
-            continue;
-        }
-        if (ch == '/' && p + 1 < len && s[p + 1] == '/') { in_lcom = true; p++; continue; }
-        if (ch == '/' && p + 1 < len && s[p + 1] == '*') { in_bcom = true; p++; continue; }
-        if (ch == '"') { in_str = true; continue; }
-        if (ch == '\'') { in_chr = true; continue; }
-        if (ch == '(') { bal++; }
-        else if (ch == ')') {
-            if (bal > 0) {
-                bal--;
-                if (bal == 0 && out_close_pos == UINT32_MAX) {
-                    uint32_t q = p + 1;
-                    while (q < len && s[q] != '\n') q++;
-                    if (q < len) q++;
-                    out_close_pos = q;
-                    return 0;
-                }
-            }
-        }
-    }
-    return bal;
-}
 
 // 32-lane warp-parallel dep verification for cached p1hdr headers!
 __device__ __forceinline__ bool pp_verify_deps_warp(
@@ -8306,14 +8298,14 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
             if (cont_pbal > 0 && fr.file_id == cont_fid && cont_leader < nchunks) {
                 if (rec_ok && inc_sp - 1 == rec_sp) rec_ok = false;
                 uint32_t close_rel = UINT32_MAX;
-                int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, close_rel);
+                int nbal = pp_scan_paren_bal(fdata + rel_s, rel_e - rel_s, cont_pbal, &close_rel);
                 if (close_rel != UINT32_MAX && cont_bytes + close_rel <= 49152u) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, close_rel, line_s, CHK_CONT_PREV, UINT32_MAX);
                     my_chunks[cont_leader].epoch = lst.epoch;
                     cont_pbal = 0; cont_fid = -1; cont_leader = UINT32_MAX; cont_bytes = 0;
                     for (uint32_t p = rel_s; p < rel_s + close_rel; p++) if (fdata[p] == '\n') line_s++;
                     rel_s += close_rel;
-                    cur_did = UINT32_MAX; gflags = 0;
+                    cur_did = UINT32_MAX; gflags = GAP_UNBAL_OPEN_PAREN; // what follows is not classified: look for another open call
                     if (rel_s >= rel_e) return;
                 } else if (close_rel == UINT32_MAX && cont_bytes + (rel_e - rel_s) <= 49152u) {
                     emit_chunk(fr.file_id, fr.data_off + rel_s, rel_e - rel_s, line_s, CHK_CONT_PREV, UINT32_MAX);
@@ -8342,19 +8334,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
                 PpChunk& lc = my_chunks[nchunks - 1];
                 if (lc.src_len > 0 && lc.src_len <= 49152u && !(lc.flags & (CHK_TMPL_BLOB | CHK_TU_END))) {
                     int b = (int)(gflags >> 4);
-                    if (b == 0 || b >= 15) {
-                        uint32_t dummy_close = UINT32_MAX;
-                        b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, dummy_close);
-                        if (dummy_close != UINT32_MAX) {
-                            uint32_t pos = dummy_close; b = 0;
-                            while (pos < lc.src_len) {
-                                uint32_t sub_c = UINT32_MAX;
-                                b = pp_scan_paren_bal(vfs.d_data + lc.src_off + pos, lc.src_len - pos, 0, sub_c);
-                                if (sub_c == UINT32_MAX) break;
-                                pos += sub_c; b = 0;
-                            }
-                        }
-                    }
+                    if (b == 0 || b >= 15) b = pp_scan_paren_bal(vfs.d_data + lc.src_off, lc.src_len, 0, nullptr);
                     if (b > 0) {
                         lc.flags  = (lc.flags & ~(CHK_RAW_COPY_SAFE | CHK_CACHEABLE)) | CHK_HAS_CONT;
                         lc.dir_id = UINT32_MAX;
@@ -11091,7 +11071,7 @@ struct GpuPpCache {
     uint32_t notes_cap = 256u;
     uint64_t stage_min = 0;
     // Diagnostics
-    bool unsigned_char = false, assembler = false;
+    bool unsigned_char = false, assembler = false, short_wchar = false;
     PpDevBuf file_err, notes, note_cnt, tmpl_seen, pch_seen, all_seen, exp_err, exp_cnt, big_cids, ctr_list, ctr_cids, ctr_base;
     std::vector<PpNote> tmpl_notes;   // of the -include files
     uint32_t tmpl_counter = 0;        // __COUNTER__ after the -include files, and after each shared header

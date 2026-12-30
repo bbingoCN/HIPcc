@@ -31,8 +31,12 @@ def run(*cmd):
 # ---- comparing objects: names instead of indices, and section + offset instead of local symbols ----
 def load(path):
     b = open(path, "rb").read()
-    shoff, (n, names_at) = struct.unpack_from("<Q", b, 40)[0], struct.unpack_from("<HH", b, 60)
-    sh = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + 64 * i) for i in range(n)]
+    if b[4] == 1:   # 32-bit
+        shoff, (n, names_at) = struct.unpack_from("<I", b, 32)[0], struct.unpack_from("<HH", b, 48)
+        sh = [struct.unpack_from("<10I", b, shoff + 40 * i) for i in range(n)]
+    else:
+        shoff, (n, names_at) = struct.unpack_from("<Q", b, 40)[0], struct.unpack_from("<HH", b, 60)
+        sh = [struct.unpack_from("<IIQQQQIIQQ", b, shoff + 64 * i) for i in range(n)]
     text = lambda o: b[o:b.index(b"\0", o)].decode("latin1")
     names, seen = [], {}
     for s in sh:
@@ -42,7 +46,9 @@ def load(path):
     syms = []
     for s in sh:
         if s[1] == 2:
-            syms = [(text(sh[s[6]][4] + y[0]), *y[1:]) for y in struct.iter_unpack("<IBBHQQ", b[s[4]:s[4] + s[5]])]
+            raw = b[s[4]:s[4] + s[5]]
+            fields = struct.iter_unpack("<IBBHQQ", raw) if b[4] == 2 else ((y[0], *y[3:], *y[1:3]) for y in struct.iter_unpack("<IIIBBH", raw))
+            syms = [(text(sh[s[6]][4] + y[0]), *y[1:]) for y in fields]
     out = {}
     for i, s in enumerate(sh):
         if s[1] in (0, 2, 3) or names[i] == ".note.gnu.property":
@@ -56,6 +62,8 @@ def load(path):
                     name, add = f"<{names[shn]}>", add + val
                 rel.append((off, info & 0xFFFFFFFF, name, add))
             out["relocations of " + names[s[7]]] = sorted(rel)
+        elif s[1] == 9:   # what is added is in the section
+            out["relocations of " + names[s[7]]] = sorted((off, info & 0xFF, syms[info >> 8][0] or f"<{names[syms[info >> 8][3]]}>") for off, info in struct.iter_unpack("<II", body))
         elif s[1] == 17:
             w = struct.unpack(f"<{len(body) // 4}I", body)
             out["group " + syms[s[7]][0]] = (w[0], sorted(names[x] for x in w[1:] if sh[x][1] != 4))
@@ -90,12 +98,13 @@ def compare(name, source):
         pre = TMP + "/pre.s"
         rc, log = run("gcc", "-E", source, "-o", pre)
         assert rc == 0, log
-    rc, log = run("as", "--64", "-I", os.path.dirname(source) or ".", pre, "-o", ref)
+    bits = ["--32", "-m32"] if name.startswith("m32") else ["--64", "-m64"]
+    rc, log = run("as", bits[0], "-I", os.path.dirname(source) or ".", pre, "-o", ref)
     if rc:
         return report(name, ["GNU as refuses the test: " + log[:300]])
     if os.path.exists(ours):
         os.remove(ours)
-    rc, log = run(HIP_CC, "-c", source, "-o", ours)
+    rc, log = run(HIP_CC, bits[1], "-c", source, "-o", ours)
     report(name, differences(ref, ours) if rc == 0 and os.path.exists(ours) else [f"exit code {rc}: {log.strip()[-300:]}"])
 
 

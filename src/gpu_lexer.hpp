@@ -833,12 +833,13 @@ __global__ void k_lex_classify_tokens(
     uint16_t* __restrict__ d_flags,
     uint32_t total_tokens,
     LexErrors errors,
-    bool unsigned_char)
+    bool unsigned_char, bool short_wchar)
 {
     uint32_t tid = blockIdx.x * blockDim.x + threadIdx.x;
     if (tid >= total_tokens) return;
 
     uint8_t k = d_kind[tid];
+    if (k == TK_STR && short_wchar && (d_flags[tid] & TF_WIDE) && src[d_off[tid]] == 'L') d_flags[tid] |= TF_WCHAR16;
     if (k != TK_IDENT && k != TK_INT && k != TK_CHAR) return;
 
     uint32_t off = d_off[tid];
@@ -872,7 +873,8 @@ __global__ void k_lex_classify_tokens(
         d_val[tid] = nv;
         if (nf != 0) d_flags[tid] = nf;
     } else {
-        const char prefix = (d_flags[tid] & TF_WIDE) ? s[0] : (char)0;
+        char prefix = (d_flags[tid] & TF_WIDE) ? s[0] : (char)0;
+        if (prefix == 'L' && short_wchar) { d_flags[tid] |= TF_WCHAR16; prefix = 'u'; }
         uint32_t i = prefix ? 2u : 1u;
         int64_t v = 0;
         // One that is not closed has been reported.
@@ -924,7 +926,7 @@ inline void run_gpu_data_parallel_lexer(
     TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     double& out_dfa_ms, double& out_tok_ms,
-    bool unsigned_char, std::vector<uint2>& out_errors)
+    bool unsigned_char, bool short_wchar, std::vector<uint2>& out_errors)
 {
     GpuLexCache& L = g_lex_cache;
     L.init_events();
@@ -1002,7 +1004,7 @@ inline void run_gpu_data_parallel_lexer(
                                                 ts.d_kind, ts.d_off, ts.d_len, ts.d_flags);
         if (tr_lex) hipEventRecord(el_e);
         uint32_t tgrid = (total_tokens + 255) / 256;
-        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, errors, unsigned_char);
+        k_lex_classify_tokens<<<tgrid, 256>>>(ts.d_src, ts.d_kind, ts.d_off, ts.d_len, ts.d_val, ts.d_flags, total_tokens, errors, unsigned_char, short_wchar);
     } else if (tr_lex) {
         hipEventRecord(el_e);
     }

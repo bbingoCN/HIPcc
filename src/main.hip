@@ -21,6 +21,8 @@
 #include <sys/wait.h>
 #include <errno.h>
 #include "gpu_linker.hpp"
+#include "host_options.hpp"
+#include "host_elf_text.hpp"
 
 static std::string resolve_builtin_inc() {
     if (const char* env_inc = getenv("HIP_CC_INCLUDE_DIR")) {
@@ -51,6 +53,7 @@ struct CliOpts {
     std::vector<std::string> force_includes;
     std::vector<std::string> dep_targets; // -MT and -MQ
     std::string dep_file;                 // -MF
+    std::vector<std::pair<std::string, std::string>> prefix_maps; // -fmacro-prefix-map
     LangOpts lang;
     std::string out_file;
     std::string out_dir;
@@ -59,6 +62,7 @@ struct CliOpts {
     uint32_t batch_size = 96;
     bool profile = false;
     bool compile_only = false;
+    bool asm_out = false;     // -S
     bool nostdinc = false;
     bool preprocess = false;  // -E
     std::vector<std::pair<std::string, bool>> asm_inputs; // assembly files, and whether to preprocess them
@@ -70,7 +74,10 @@ struct CliOpts {
     bool deps_user = false;   // -MMD or -MM: without system headers
     bool deps_phony = false;  // -MP
     bool show_help = false;
+    std::string answer;                // to a question such as --version: printed instead of compiling
     std::string error;
+    std::vector<std::string> warnings; // for options that hip-cc leaves out
+    bool warnings_are_errors = false;  // -Werror
     uint32_t compile_flags = CF_NONE;
 };
 
@@ -120,6 +127,7 @@ static void print_usage(FILE* fp) {
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
         "  -c                     Compile to .o object file(s) without linking\n"
+        "  -S                     Compile to assembly, with the code as bytes\n"
         "  --outdir <dir>         Write compiled .o files into <dir>\n"
         "  --emit-archive <a.a>   Write compiled objects directly to a GNU ar archive\n"
         "  -I<dir>, -isystem <d>  Add header search path\n"
@@ -161,12 +169,35 @@ static bool parse_std(const std::string& v, LangOpts& l) {
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     std::string lang; // of the files after -x
+    std::string c_error; // an option that is only a problem if there is a C file
+    // -Wp,-MMD,file and -Xpreprocessor hand over options to the preprocessor, where -MD and -MMD take a file name.
+    std::vector<std::string> split;
+    std::vector<char*> args;
+    for (int i = 0; i < argc; i++) {
+        if (strncmp(argv[i], "-Wp,", 4) == 0) {
+            std::vector<std::string> part{""};
+            for (const char* c = argv[i] + 4; *c; c++) if (*c == ',') part.emplace_back(); else part.back() += *c;
+            for (size_t k = 0; k < part.size(); k++) {
+                split.push_back(part[k]);
+                if ((part[k] == "-MD" || part[k] == "-MMD") && k + 1 < part.size()) { split.push_back("-MF"); split.push_back(part[++k]); }
+            }
+        } else if (strcmp(argv[i], "-Xpreprocessor") != 0) split.push_back(argv[i]);
+    }
+    for (auto& a : split) args.push_back(&a[0]);
+    argc = (int)args.size();
+    argv = args.data();
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
         if (a == "--client" || a == "--daemon" || a == "--daemon-stop") continue;
         if (a == "--daemon-sock" && i + 1 < argc) { i++; continue; }
         if (a == "-c") { opt.compile_only = true; }
+        else if (a == "-S") { opt.asm_out = true; }
+        else if (a == "--version") { opt.answer = "hip-cc (HIPcc) 13.3.0\n"; return false; }
+        else if (a == "-dumpversion" || a == "-dumpfullversion") { opt.answer = "13.3.0\n"; return false; }
+        else if (a == "-dumpmachine") { opt.answer = "x86_64-pc-linux-gnu\n"; return false; }
+        else if (a == "-print-file-name=include") { opt.answer = opt.builtin_inc + "\n"; return false; }
+        else if (a.rfind("-print-file-name=", 0) == 0) { opt.answer = a.substr(17) + "\n"; return false; } // as gcc does for a file it doesn't have
         else if (a == "-nostdinc") { opt.nostdinc = true; }
         else if (a == "-o" && i + 1 < argc) { opt.out_file = argv[++i]; }
         else if (a == "--outdir" && i + 1 < argc) { opt.out_dir = argv[++i]; }
@@ -212,6 +243,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         else if (a == "-mno-sse" || a == "-mno-sse2") { opt.compile_flags |= CF_NO_SSE; }
         else if (a == "-funsigned-char" || a == "-fno-signed-char") { opt.compile_flags |= CF_UNSIGNED_CHAR; }
         else if (a == "-fsigned-char" || a == "-fno-unsigned-char") { opt.compile_flags &= ~CF_UNSIGNED_CHAR; }
+        else if (a == "-fshort-wchar") { opt.compile_flags |= CF_SHORT_WCHAR; }
+        else if (a == "-fno-short-wchar") { opt.compile_flags &= ~CF_SHORT_WCHAR; }
         else if (a == "-ansi") { parse_std("c90", opt.lang); }
         else if (a.rfind("-std=", 0) == 0) {
             if (!parse_std(a.substr(5), opt.lang)) { opt.error = "unrecognized command-line option '" + a + "'"; return false; }
@@ -223,8 +256,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                  a == "-s" || a == "-nostdlib" || a == "-nostartfiles" || a == "-nodefaultlibs") {
             opt.link_args.push_back(a);
         }
-        else if (a == "-x" && i + 1 < argc) {
-            const std::string l = argv[++i];
+        else if (a.rfind("-x", 0) == 0 && (a.size() > 2 || i + 1 < argc)) {
+            const std::string l = a.size() > 2 ? a.substr(2) : argv[++i];
             if (l != "c" && l != "none" && l != "assembler" && l != "assembler-with-cpp") { opt.error = "language " + l + " not supported"; return false; }
             lang = l == "none" ? "" : l;
         }
@@ -236,8 +269,47 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
                 while (!line.empty() && (line.back() == '\r' || line.back() == '\n' || line.back() == ' ')) line.pop_back();
                 if (!line.empty()) opt.inputs.push_back(line);
             }
+        } else if (a.rfind("-Wa,", 0) == 0) {
+            // For the assembler. Scripts ask it for its version, and take the syntax to be that of GNU as from the answer.
+            if (a == "-Wa,--version" || a == "-Wa,-version") { opt.answer = "GNU assembler (HIPcc) 2.42\n"; return false; }
+            for (size_t p = 4, q; p < a.size(); p = q + 1) {
+                q = std::min(a.find(',', p), a.size());
+                const std::string w = a.substr(p, q - p);
+                if (w == "--32") { opt.lang.m32 = true; continue; }
+                if (w == "--64" || w == "--fatal-warnings" || w == "--no-warn" || w == "-W" || w == "--noexecstack" || w == "-O0" || w == "-O1" || w == "-O2" || w == "-Os" ||
+                    w == "-march=generic64" || w.rfind("-mx86-used-note=", 0) == 0 || w == "-mrelax-relocations=no" || w == "--strip-local-absolute") continue;
+                if (w.rfind("-g", 0) == 0) continue; // debug information, which hip-cc has none of
+                opt.error = "assembler option '" + w + "' is not supported";
+                return false;
+            }
+        } else if (a == "-Wno-implicit-function-declaration" || a == "-Wno-error=implicit-function-declaration" || a == "-Wno-implicit" || a == "-fpermissive") {
+            opt.compile_flags |= CF_IMPLICIT_FUNC; // an error otherwise, as in GCC 14
+        } else if (a.rfind("-fmacro-prefix-map=", 0) == 0 || a.rfind("-ffile-prefix-map=", 0) == 0) {
+            const std::string v = a.substr(a.find('=') + 1);
+            const size_t eq = v.rfind('=');
+            if (eq == std::string::npos) { opt.error = "'=' is missing in '" + a + "'"; return false; }
+            opt.prefix_maps.emplace_back(v.substr(0, eq), v.substr(eq + 1));
+        } else if (a.rfind("-f", 0) == 0 || a.rfind("-m", 0) == 0) {
+            if (a == "-m64" || a == "-m32" || a == "-m16") opt.lang.m32 = a != "-m64";
+            switch (classify_option(a)) {
+            case OptionKind::HARMLESS: break;
+            case OptionKind::UNPROTECTED: opt.warnings.push_back("'" + a + "' is not supported and has no effect"); break;
+            case OptionKind::UNSUPPORTED: if (c_error.empty()) c_error = "'" + a + "' is not supported"; break;
+            case OptionKind::UNKNOWN: opt.error = "unrecognized command-line option '" + a + "'"; return false;
+            }
+        } else if (a == "-pg" || a == "-p" || a == "--coverage") {
+            opt.error = "'" + a + "' is not supported";
+            return false;
+        } else if (a == "-Werror") {
+            opt.warnings_are_errors = true;
+        } else if (a == "--param" && i + 1 < argc) {
+            i++;
         } else if (a[0] == '-') {
-            // Accept standard GCC/Clang flags cleanly
+            // About warnings, optimization, debug information or gcc's own messages.
+            static const char* const ok[] = {"-W", "-O", "-g", "-w", "-pipe", "-pedantic", "-v", "-Q", "-save-temps", "--param=", "-ftime-report", "-undef", "-B", "--sysroot=/", "-nostdlibinc", "-C", "-H"};
+            bool known = false;
+            for (const char* o : ok) known |= a.rfind(o, 0) == 0;
+            if (!known) { opt.error = "unrecognized command-line option '" + a + "'"; return false; }
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so") || a.find(".so.") != std::string::npos) {
             opt.link_args.push_back(a);
         } else {
@@ -250,8 +322,23 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
             opt.inputs.push_back(a);
         }
     }
+    if (opt.inputs.empty()) opt.warnings.clear(); // they are about compiled code
+    else if (!c_error.empty()) { opt.error = c_error; return false; }
+    if (opt.warnings_are_errors && !opt.warnings.empty()) { opt.error = opt.warnings[0] + " [-Werror]"; return false; }
+    for (const auto& w : opt.warnings) fprintf(stderr, "hip-cc: warning: %s\n", w.c_str());
+    if (opt.lang.version < 199901) opt.compile_flags |= CF_IMPLICIT_FUNC;
+    if ((opt.compile_flags & CF_KERNEL_MODEL) && opt.lang.pic) opt.compile_flags |= CF_KERNEL_PIC;
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
+    opt.lang.short_wchar = (opt.compile_flags & CF_SHORT_WCHAR) != 0;
     return !opt.inputs.empty() || !opt.asm_inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
+}
+
+// What to print, and the exit code, when parse_cli_opts() says that there is nothing to compile.
+static int cli_answer(const CliOpts& opt) {
+    if (!opt.error.empty()) fprintf(stderr, "hip-cc: error: %s\n", opt.error.c_str());
+    else if (!opt.answer.empty()) fputs(opt.answer.c_str(), stdout);
+    else print_usage(opt.show_help ? stdout : stderr);
+    return opt.error.empty() && (opt.show_help || !opt.answer.empty()) ? 0 : 1;
 }
 
 // ============================================================
@@ -542,7 +629,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     vfs_b.system_dirs = opt.system_dirs;
     vfs_b.after_dirs  = opt.after_dirs;
     vfs_b.extra_files = extra;
-    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler});
+    vfs_b.prefix_maps = opt.prefix_maps;
+    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar});
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
     bool enable_pch = (opt.inputs.size() >= 16 && !opt.preprocess && !opt.deps_only && getenv("HIP_CC_NO_PCH") == nullptr);
@@ -568,8 +656,9 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         env_key.append(cwd); env_key.push_back('\0');
         env_key.append(std::to_string(opt.compile_flags)); env_key.push_back('\0');
         env_key.append(std::to_string(opt.lang.version));
-        for (int v : {(int)opt.lang.strict, (int)opt.lang.freestanding, (int)opt.lang.trigraphs, opt.lang.pic, opt.lang.pie}) env_key.push_back((char)('0' + v));
+        for (int v : {(int)opt.lang.strict, (int)opt.lang.freestanding, (int)opt.lang.trigraphs, opt.lang.pic, opt.lang.pie, (int)opt.lang.m32}) env_key.push_back((char)('0' + v));
         env_key.push_back(opt.nostdinc ? '1' : '0');
+        for (const auto& m : opt.prefix_maps) { env_key.append(m.first); env_key.push_back('='); env_key.append(m.second); env_key.push_back('\0'); }
         env_key.push_back('\0');
         env_key.append(opt.builtin_inc); env_key.push_back('\0');
         for (const auto& s : opt.inc_dirs) { env_key.append("I:"); env_key.append(s); env_key.push_back('\0'); }
@@ -934,7 +1023,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         HIP_CHECK(hipMemcpy(h_files.data(), vfs.d_files, sizeof(VfsFileEntry) * vfs.num_files, hipMemcpyDeviceToHost));
         HIP_CHECK(hipMemcpy(h_paths.data(), vfs.d_paths, vfs.paths_size, hipMemcpyDeviceToHost));
     };
-    auto vfs_file_name = [&](int32_t f) { load_names(); const uint64_t n = h_files[(size_t)f].path_hash; return std::string(h_paths.data() + (n >> 32), (uint32_t)n); };
+    auto vfs_file_name = [&](int32_t f) { load_names(); const uint64_t n = h_files[(size_t)f].path_hash; return std::string(h_paths.data() + (n >> 32) + (uint32_t)n + 1); }; // see HostVfsBuilder::prefix_maps
     auto vfs_file_dir  = [&](int32_t f) { load_names(); return h_files[(size_t)f].include_dir_id; };
 
     bool do_trace = (getenv("HIP_CC_TRACE") != nullptr);
@@ -1013,6 +1102,11 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             const std::string at = d.line ? d.file + ":" + std::to_string(d.line) : d.file;
             fprintf(stderr, "%s: %s: %s\n", at.c_str(), d.error ? "error" : "warning", d.text.c_str());
         }
+        if (any_bad && opt.preprocess && !opt.asm_text && !opt.deps_only) { // -E shows the text despite the errors, as gcc does
+            for (const auto& t : pp_text) preprocessed += t;
+            failed += (int)std::count(bad.begin(), bad.end(), true);
+            break;
+        }
         if (any_bad) { drop(bad); continue; }
 
         if (opt.deps) {
@@ -1022,6 +1116,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
                 for (int32_t f : inc[i]) {
                     const int32_t dir = vfs_file_dir(f);
                     if (f != h_tus[i].vfs_file_id && opt.deps_user && dir >= (int)(opt.quote_dirs.size() + opt.inc_dirs.size())) continue;
+                    if (opt.inputs[wave_order[members[i]]] == "-" && f == h_tus[i].vfs_file_id) continue; // standard input
                     names.push_back(vfs_file_name(f));
                 }
                 std::string obj = all_out_paths[members[i]], dep = opt.dep_file;
@@ -1054,7 +1149,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         gpu_run_backend(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id);
         if (obj_out.error.empty()) break;
-        fprintf(stderr, "hip-cc: error: %s: %s\n", all_rel_names[members[obj_out.error_tu]].c_str(), obj_out.error.c_str());
+        const std::string at = obj_out.error_off != UINT32_MAX ? gpu_frontend_location(vfs, ts, obj_out.error_off) : "";
+        fprintf(stderr, "%s: error: %s: %s\n", at.empty() ? "hip-cc" : at.c_str(), all_rel_names[members[obj_out.error_tu]].c_str(), obj_out.error.c_str());
         std::vector<bool> bad_obj(w_count, false);
         bad_obj[obj_out.error_tu] = true;
         drop(bad_obj);
@@ -1489,9 +1585,7 @@ static int run_daemon_server(const std::string& sock_path) {
         CliOpts opt;
         int rc = 1;
         if (!parse_cli_opts((int)rargc, cargv.data(), opt)) {
-            if (!opt.error.empty()) fprintf(stderr, "hip-cc: error: %s\n", opt.error.c_str());
-            else print_usage(opt.show_help ? stdout : stderr);
-            rc = opt.show_help ? 0 : 1;
+            rc = cli_answer(opt);
         } else {
             GpuLock lock;
             rc = run_compile_and_link(opt, &daemon);
@@ -1564,6 +1658,7 @@ static int run_assemble(const CliOpts& opt, DaemonState* daemon, const std::vect
             std::string err;
             x86as::Assembler as;
             as.include_dirs = opt.inc_dirs;
+            if (opt.lang.m32) as.start32();
             std::vector<uint8_t> obj;
             if (!opt.asm_inputs[i].second) {
                 std::ifstream f(path, std::ios::binary);
@@ -1625,7 +1720,42 @@ static int run_with_assembly(const CliOpts& opt, DaemonState* daemon) {
     return rc;
 }
 
+// -S: compiles to objects and writes each as assembly.
+static int run_to_assembly(const CliOpts& opt, DaemonState* daemon) {
+    if (!opt.asm_inputs.empty()) { fprintf(stderr, "hip-cc: error: -S takes only C files\n"); return 1; }
+    const std::string tmp = "/tmp/hip_cc_s_" + std::to_string(::getpid()) + "_" + std::to_string(as_seq.fetch_add(1));
+    CliOpts c = opt;
+    c.asm_out = false;
+    c.compile_only = true;
+    c.out_file.clear();
+    c.out_dir = tmp;
+    std::error_code ec;
+    std::filesystem::create_directories(tmp, ec);
+    // Prevent run_compile from calling _exit(0) before the text is written
+    const bool had_clean_exit = (getenv("HIP_CC_CLEAN_EXIT") != nullptr);
+    if (!daemon && !had_clean_exit) setenv("HIP_CC_CLEAN_EXIT", "1", 1);
+    x86as::mark_strings = true;
+    int rc = run_compile(c, daemon);
+    x86as::mark_strings = false;
+    std::unordered_map<std::string, int> stems;
+    for (const auto& p : c.inputs) stems[fast_stem(p)]++;
+    for (uint32_t i = 0; rc == 0 && i < c.inputs.size(); i++) {
+        std::string full, rel, text, err;
+        make_obj_names(c.inputs[i], tmp, i, stems[fast_stem(c.inputs[i])] > 1, full, rel);
+        std::ifstream f(full, std::ios::binary);
+        const std::string obj((std::istreambuf_iterator<char>(f)), std::istreambuf_iterator<char>());
+        const std::string out = !opt.out_file.empty() && c.inputs.size() == 1 ? opt.out_file
+                              : (opt.out_dir.empty() ? "" : opt.out_dir + "/") + rel.substr(0, rel.size() - 2) + ".s";
+        if (!elf_text::write(obj, c.inputs[i], text, err)) { fprintf(stderr, "hip-cc: error: %s: %s\n", c.inputs[i].c_str(), err.c_str()); rc = 1; }
+        else if (!write_text_file(out, text)) { fprintf(stderr, "hip-cc: error: can't write %s\n", out.c_str()); rc = 1; }
+    }
+    std::filesystem::remove_all(tmp, ec);
+    if (!daemon && !had_clean_exit) { unsetenv("HIP_CC_CLEAN_EXIT"); fflush(nullptr); _exit(rc); }
+    return rc;
+}
+
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+    if (opt.asm_out && !opt.preprocess && !opt.deps_only) return run_to_assembly(opt, daemon);
     if (!opt.asm_inputs.empty()) return run_with_assembly(opt, daemon);
     bool auto_link = !opt.compile_only && !opt.preprocess && !opt.deps_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o");
@@ -1697,11 +1827,7 @@ int main(int argc, char** argv) {
 
 
     CliOpts opt;
-    if (!parse_cli_opts(argc, argv, opt)) {
-        if (!opt.error.empty()) fprintf(stderr, "hip-cc: error: %s\n", opt.error.c_str());
-        else print_usage(opt.show_help ? stdout : stderr);
-        return opt.show_help ? 0 : 1;
-    }
+    if (!parse_cli_opts(argc, argv, opt)) return cli_answer(opt);
 
     new GpuLock; // never deleted: the GPU is in use until the process is gone
     return run_compile_and_link(opt, nullptr);

@@ -5,7 +5,7 @@ typedef unsigned long size_t;
 typedef long ptrdiff_t;
 #ifndef __wchar_t_defined
 #define __wchar_t_defined 1
-typedef int wchar_t;
+typedef __WCHAR_TYPE__ wchar_t;
 #endif
 typedef struct {
     long long __ll;

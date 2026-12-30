@@ -22,7 +22,7 @@ void gpu_run_frontend(
         if (FILE* f = fopen(path, "w")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
     }
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, g_pp_cache.unsigned_char, g_pp_cache.report.lex_err);
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
     if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
     run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
@@ -37,7 +37,7 @@ void gpu_run_frontend_pchs(
 {
     double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
     run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
-    run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, g_pp_cache.unsigned_char, g_pp_cache.report.lex_err);
+    run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
     // Each file that uses a shared header with an error or a #warning in it has to show that itself.
     const GpuPpCache::Report& R = g_pp_cache.report;
     uint32_t bad = 0;
@@ -82,7 +82,7 @@ void gpu_frontend_release_cache() {
 
 uint32_t gpu_frontend_bad_pchs() { return g_pp_cache.bad_pchs; }
 
-void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; }
+void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; }
 
 namespace {
 // Text and tables of the last run, read back for a message.
@@ -230,6 +230,20 @@ std::vector<std::vector<int32_t>> gpu_frontend_included_files(uint32_t num_tus) 
             if (((seen[(size_t)t * words + f / 32u] >> (f % 32u)) & 1u) && (int32_t)f != st[t].base_fid) out[t].push_back((int32_t)f);
     }
     return out;
+}
+
+std::string gpu_frontend_location(const GpuVfs& vfs, const TokenStreamSoA& ts, uint32_t src_off) {
+    GpuPpCache& C = g_pp_cache;
+    const uint32_t n = C.report.total_chunks;
+    std::vector<uint32_t> off(n + 1);
+    HIP_CHECK(hipMemcpy(off.data(), C.cout_off.ptr, sizeof(uint32_t) * (n + 1), hipMemcpyDeviceToHost));
+    const uint32_t c = (uint32_t)(std::upper_bound(off.begin(), off.end(), src_off) - off.begin());
+    if (c == 0 || c > n) return "";
+    PpChunk k;
+    HIP_CHECK(hipMemcpy(&k, (const PpChunk*)C.flat_chunks.ptr + (c - 1), sizeof(k), hipMemcpyDeviceToHost));
+    const ReportReader rd{vfs};
+    const std::string text = rd.bytes(ts.d_src + off[c - 1], src_off - off[c - 1]);
+    return rd.file(k.file_id) + ":" + std::to_string(k.line_start + std::count(text.begin(), text.end(), '\n'));
 }
 
 void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, TokenStreamSoA& ts,

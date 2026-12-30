@@ -12,7 +12,9 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
 | Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
+| Options | `host_options.hpp` | Which of GCC's `-f` and `-m` options have nothing to do here, give a warning or are refused |
 | Assembler | `host_x86_as.hpp`, `host_x86_insn.hpp`, `host_x86_table.inc`, `host_asm_emit.hpp` | Inline assembly, assembly outside functions, and `.s` and `.S` files. Runs on the host; `.S` files are preprocessed on the GPU |
+| `-S` | `host_elf_text.hpp` | Writes an object file as assembly |
 | Linker | `gpu_linker*`, `host_link_inputs.hpp` | Resolves symbols and lays out the program |
 
 `main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon.
@@ -20,7 +22,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 ## Things to know before changing it
 
 - **Tables grow.** Every table on the GPU has a fixed size at first. A full one never drops anything: the batch, or only the function, is compiled again with a larger one. `TuTable` in `gpu_types.hpp` lists them.
-- **Nothing fails silently.** What HIPcc can't compile has to become an error, never wrong code.
+- **Nothing fails silently.** What HIPcc can't compile has to become an error, never wrong code. That includes options: build systems try them out to learn what a compiler can do.
 - **Cores don't share caches.** While a kernel runs, a core that reads what another one has just written needs a fence on both sides. See `tu_sync_new()`.
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
 - **The stack is small.** Recursive code checks `gpu_stack_low()`.

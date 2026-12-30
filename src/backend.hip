@@ -4187,6 +4187,7 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         if (pdesc) pdesc->skel_ir_off = ir_off;
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
+        if (fj.error_code != 0) fj.code_off = fc.err_pos; // there is no code; see k_describe_func()
         if (d_trace) {
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
             if (kclk > atomicMax(&d_trace->max_kclk, kclk)) {
@@ -5286,8 +5287,8 @@ __global__ void k_find_failed_func(const FuncJob* d_jobs, uint32_t num_jobs, uin
     if (fj.func_flags & (16u | 64u)) return; // dead (live duplicates already copied its code), or assembled on the host
     if (fj.error_code != 0 || fj.code_len == 0u) atomicMin(d_first, j);
 }
-struct FailedFunc { uint32_t tu_id, tokens; int32_t error_code; char name[128]; };
-__global__ void k_describe_func(const FuncJob* d_jobs, const TuEnv* d_envs, const char* d_src, uint32_t jid, FailedFunc* d_out) {
+struct FailedFunc { uint32_t tu_id, tokens, src_off; int32_t error_code; char name[128]; };
+__global__ void k_describe_func(const FuncJob* d_jobs, const TuEnv* d_envs, const char* d_src, const uint32_t* d_tok_off, uint32_t jid, FailedFunc* d_out) {
     const FuncJob& fj = d_jobs[jid];
     const TuEnv& env = d_envs[fj.tu_id];
     const SymRec& s = env.syms[fj.sym_id];
@@ -5296,6 +5297,7 @@ __global__ void k_describe_func(const FuncJob* d_jobs, const TuEnv* d_envs, cons
     for (uint32_t i = 0; i < n; i++) d_out->name[i] = nm[i];
     d_out->name[n] = 0;
     d_out->tu_id = fj.tu_id; d_out->tokens = fj.tok_len; d_out->error_code = fj.error_code;
+    d_out->src_off = d_tok_off[fj.code_off > fj.body_start && fj.code_off <= fj.body_end ? fj.code_off : fj.body_start];
 }
 
 // The rest of the sentence "could not compile ...: ".
@@ -5344,6 +5346,7 @@ static bool report_bad_init(const std::vector<TuEnv>& envs, const char* d_src, c
         out.error = e.init_error_code != 0 ? std::string("the declaration at '") + text + "': " + error_text(e.init_error_code)
                                            : std::string("the initializer at '") + text + "' is not constant or does not fit the type of its object";
         out.error_tu = tu;
+        if (!(e.init_error_off & 0x40000000u)) out.error_off = e.init_error_off;
         return true;
     }
     return false;
@@ -6364,7 +6367,7 @@ static uint32_t run_backend_once(
         if (first != UINT32_MAX) {
             FailedFunc ff{}, *d_ff = nullptr;
             HIP_CHECK(hipMalloc(&d_ff, sizeof(ff)));
-            k_describe_func<<<1, 1>>>(d_jobs, d_envs, ts.d_src, first, d_ff);
+            k_describe_func<<<1, 1>>>(d_jobs, d_envs, ts.d_src, ts.d_off, first, d_ff);
             HIP_CHECK(hipMemcpy(&ff, d_ff, sizeof(ff), hipMemcpyDeviceToHost));
             hipFree(d_ff);
             if ((ff.error_code == ERR_TABLES || ff.error_code == -98) && scale.mul[TBL_FUNC] < TableScale::max_of(TBL_FUNC)) return 1u << TBL_FUNC;
@@ -6372,6 +6375,7 @@ static uint32_t run_backend_once(
             out.error = std::string("could not compile function '") + ff.name + "' (" + std::to_string(ff.tokens) + " tokens): " +
                         error_text(ff.error_code);
             out.error_tu = ff.tu_id;
+            out.error_off = ff.src_off;
             return 0u;
         }
     }

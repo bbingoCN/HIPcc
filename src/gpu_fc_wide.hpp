@@ -3,7 +3,7 @@
 // double, a 128-bit integer, a struct or a vector is its address in RAX. A computed one lives in a
 // stack slot of its own, so no x87 or vector register is live between two operations.
 
-    __device__ __forceinline__ void set_err(int32_t code) { if (err_code == 0) err_code = code; }
+    __device__ __forceinline__ void set_err(int32_t code) { if (err_code == 0) { err_code = code; err_pos = cur.pos; } }
     __device__ __forceinline__ const TypeRec& ty(uint32_t tid) const { return env->types[tid]; }
 
     // Whether an aggregate of one type can be copied to the other. Variants of a struct share its members.
@@ -642,6 +642,14 @@
             a.mov_mr64(RBP, fn_ptr_slot, RAX);
         }
 
+        if (ty_is_ms_abi(ft)) {
+            emit_ms_call(ft, base, nargs, direct_sym, fn_ptr_slot);
+            if (!any_arg_expr_alloc && frame_used > f_before_args) frame_used = f_before_args;
+            if (ret_agg) set_err(ERR_DECL_ATTR);
+            emit_extend_returned(rtid);
+            return {rtid, false, 0, 0};
+        }
+
         int gp = ret_mem ? 1 : 0, fp = 0;
         uint32_t stack_bytes = 0, max_align = 16;
         for (uint32_t i = 0; i < nargs; i++) {
@@ -704,6 +712,58 @@
             emit_extend_returned(rtid);
         }
         return {rtid, false, 0, 0};
+    }
+
+    // __attribute__((ms_abi)), the calling convention of UEFI and Windows: argument n is in register n of the
+    // first four or on the stack, behind 32 bytes that belong to the callee. A struct that doesn't fit a
+    // register is passed as the address of a copy.
+    __device__ __forceinline__ static bool ms_by_address(const TypeRec& t) {
+        return ty_is_agg(t) && t.size != 1u && t.size != 2u && t.size != 4u && t.size != 8u;
+    }
+    __device__ __noinline__ void emit_ms_call(const TypeRec& ft, uint32_t base, uint32_t nargs, int32_t direct_sym, int32_t fn_ptr_slot) {
+        static constexpr uint8_t GP[4] = {RCX, RDX, R8, R9};
+        const uint32_t stack_bytes = (32u + (nargs > 4u ? 8u * (nargs - 4u) : 0u) + 15u) & ~15u;
+        begin_aligned_call(stack_bytes, 16);
+        for (uint32_t i = 0; i < nargs; i++) {
+            const CallArg& as = sc->call_args[base + i];
+            const TypeRec& at = ty(as.tid);
+            if (at.kind == TY_F80 || at.kind == TY_F128 || at.kind == TY_VECTOR || (ty_is_wide(at) && !ty_is_agg(at)) || (ft.is_variadic && ty_is_float(at))) set_err(ERR_DECL_ATTR);
+            const uint8_t to = i < 4u ? GP[i] : (uint8_t)RAX;
+            if (ms_by_address(at)) a.lea(to, RBP, as.rbp_off, at.size ? at.size : 8u);
+            else if (i < 4u && ty_is_float(at)) { a.movsd_xm((uint8_t)i, RBP, as.rbp_off); continue; }
+            else a.mov_rm64(to, RBP, as.rbp_off);
+            if (i >= 4u) a.mov_mr64(RSP, (int32_t)(32u + 8u * (i - 4u)), RAX);
+        }
+        if (direct_sym >= 0) a.call_sym((uint32_t)direct_sym);
+        else { a.mov_rm64(R10, RBP, fn_ptr_slot); a.call_r64(R10); }
+        end_aligned_call(stack_bytes);
+    }
+    // What an ms_abi function keeps for its caller, and other functions don't: RSI, RDI and XMM6 to XMM15.
+    __device__ __noinline__ void ms_saved_registers(int32_t slot, bool restore) {
+        if (restore) { a.mov_rm64(RSI, RBP, slot); a.mov_rm64(RDI, RBP, slot + 8); }
+        else { a.mov_mr64(RBP, slot, RSI); a.mov_mr64(RBP, slot + 8, RDI); }
+        if (env->compile_flags & CF_NO_SSE) return;
+        a.lea(R11, RBP, slot + 16, 160u);
+        for (int x = 6; x < 16; x++) emit_op_rm(0, false, restore ? 0x0F28 : 0x0F29, (uint8_t)x, R11, (x - 6) * 16); // movaps
+    }
+    __device__ __noinline__ void bind_ms_params(const TypeRec& ft) {
+        static constexpr uint8_t GP[4] = {RCX, RDX, R8, R9};
+        if (ft.is_variadic || (ty_is_agg(ty(ret_tid)) && ty(ret_tid).size > 0)) set_err(ERR_DECL_ATTR);
+        for (uint32_t i = 0; i < ft.members_count && i < 4u; i++) {
+            const TypeRec& pt = ty(env->params[ft.members_start + i].type_id);
+            if (ty_is_float(pt)) a.movsd_mx(RBP, 16 + 8 * (int32_t)i, (uint8_t)i); else a.mov_mr64(RBP, 16 + 8 * (int32_t)i, GP[i]);
+        }
+        for (uint32_t i = 0; i < ft.members_count; i++) {
+            const FuncParamRec& pr = env->params[ft.members_start + i];
+            const TypeRec& pt = ty(pr.type_id);
+            if (pt.kind == TY_F80 || pt.kind == TY_F128 || pt.kind == TY_VECTOR || (ty_is_wide(pt) && !ty_is_agg(pt))) set_err(ERR_DECL_ATTR);
+            const uint32_t size = ty_is_agg(pt) ? (pt.size + 7u) & ~7u : 8u;
+            const int32_t slot = alloc_stack(size ? size : 8u, pt.align ? pt.align : 8);
+            if (ms_by_address(pt)) { a.mov_rm64(RAX, RBP, 16 + 8 * (int32_t)i); emit_store(pr.type_id, RBP, slot); }
+            else if (pt.size == 4 && !ty_is_agg(pt)) { a.mov_rm32(RAX, RBP, 16 + 8 * (int32_t)i); a.mov_mr32(RBP, slot, RAX); }
+            else { a.mov_rm64(RAX, RBP, 16 + 8 * (int32_t)i); a.mov_mr64(RBP, slot, RAX); }
+            if (pr.name_len > 0) add_local(pr.name_hash, pr.name_off, pr.name_len, pr.type_id, slot, 0);
+        }
     }
 
     // The callee leaves the upper bits of RAX undefined.

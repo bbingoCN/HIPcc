@@ -212,23 +212,39 @@ struct StaticEval {
                 }
             }
             if (sid < 0) sid = tu_find_sym(env, cur.ts->d_src, env.sym_hash, cur.tok_val(), cur.tok_str(), cur.tok_len());
-            if (sid < 0) return fail();
+            if (sid < 0) {
+                const LocalNames* ln = LocalNames::of(cur);
+                if (!ln || !is_func_name(cur.tok_val(), cur.tok_str(), cur.tok_len())) return fail();
+                cur.pos++;
+                return {TID_CHARPTR, false, true, REL_RODATA, tu_func_name(env, cur.ts->d_src, *ln->func_sym), 0, 0.0};
+            }
             const SymRec& s = env.syms[sid];
             if (s.kind == SYM_ENUMVAL) { cur.pos++; return integer(s.val, type_of_ct(ConstEval::ce_enum_ct(s.val, s.type_id))); }
             if (s.kind == SYM_FUNC && cur.kind(1) == TK_LPAREN) return delegate(); // a helper that returns a constant
             if ((s.kind != SYM_VAR && s.kind != SYM_FUNC) || s.is_tls) return fail(); // each thread has its own address
             cur.pos++;
-            uint32_t tid = s.type_id;
-            if (tid >= env.max_types) { // the type of a function is parsed on demand; its address is all that counts here
-                if (s.kind != SYM_FUNC) return fail();
-                tid = TID_VOID;
-            }
+            // The type of a function is parsed on demand, maybe by another core right now. Its address is all that counts here.
+            const uint32_t tid = s.kind == SYM_FUNC ? (uint32_t)TID_VOID : s.type_id;
+            if (tid >= env.max_types) return fail();
             return {tid, true, true, REL_SYM, (uint32_t)sid, 0, 0.0};
         }
         if (k == TK_LPAREN) {
             cur.pos++;
             StaticVal v = ternary(depth + 1);
             return cur.match(TK_RPAREN) ? v : fail();
+        }
+        if (k == TK_GENERIC || k == TK_BUILTIN_CHOOSE_EXPR) {
+            uint32_t s, e;
+            ExprTyper t{cur, env, ltabs, false};
+            if (!t.chosen_arg(depth + 1, s, e)) return fail();
+            const uint32_t after = t.cur.pos, end = cur.end;
+            cur.pos = s;
+            cur.end = e;
+            const StaticVal v = ternary(depth + 1);
+            if (cur.pos != e) failed = true;
+            cur.pos = after;
+            cur.end = end;
+            return v;
         }
         return delegate();
     }
@@ -563,6 +579,26 @@ struct StaticEval {
         return v;
     }
 };
+
+static __device__ __noinline__ bool has_constant_float(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, uint32_t s, uint32_t e, int64_t& out_val) {
+    uint32_t p = s;
+    while (p < e && __ldg(cur.kinds + p) != TK_FLOAT) p++;
+    if (p >= e) return false;
+    TokCursor c{cur.ts, s, e, cur.dscr};
+    StaticEval ev{c, env, ltabs, false};
+    const StaticVal v = ev.value(ev.ternary(0));
+    if (ev.failed || c.pos != e || v.has_sym || !ty_is_arith(ev.type(v.tid))) return false;
+    out_val = ev.convert(v, TID_I64).i;
+    return !ev.failed;
+}
+
+static __device__ __noinline__ int64_t eval_with_floats(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, bool& failed, uint8_t& ct) {
+    StaticEval ev{cur, env, ltabs, false};
+    const StaticVal v = ev.value(ev.ternary(0));
+    failed = ev.failed || v.has_sym || !ty_is_int(ev.type(v.tid));
+    ct = failed ? 0 : ConstEval::ce_type_ct(ev.type(v.tid));
+    return failed ? 0 : v.i;
+}
 
 static __device__ __noinline__ bool tu_known_constant(TokCursor cur, TuEnv& env, const LocalTypedefTable* ltabs, uint8_t stop, int64_t& out) {
     StaticEval ev{cur, env, ltabs, false};

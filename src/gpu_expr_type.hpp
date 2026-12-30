@@ -196,35 +196,150 @@ struct ExprTyper {
         return (sub.failed || sub.cur.pos != e) ? fail() : t;
     }
 
-    __device__ __noinline__ uint32_t choose_expr(int depth) {
-        cur.pos++;
-        if (!cur.match(TK_LPAREN)) return fail();
-        const int64_t c = eval_const_expr_lt(cur, env, ltabs, depth + 1);
-        if (!cur.match(TK_COMMA)) return fail();
-        const uint32_t s1 = cur.pos; skip_arg(); const uint32_t e1 = cur.pos;
-        if (!cur.match(TK_COMMA)) return fail();
-        const uint32_t s2 = cur.pos; skip_arg(); const uint32_t e2 = cur.pos;
-        cur.match(TK_RPAREN);
-        return c ? type_of_arg(s1, e1, depth) : type_of_arg(s2, e2, depth);
+    __device__ void skip_to_semicolon() {
+        while (cur.pos < cur.end && cur.kind() != TK_SEMI && cur.kind() != TK_RBRACE) {
+            const uint8_t k = cur.kind();
+            if (k == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            else if (k == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+            else if (k == TK_LBRACK) cur.skip_balanced(TK_LBRACK, TK_RBRACK);
+            else cur.pos++;
+        }
+        cur.match(TK_SEMI);
+    }
+    __device__ __noinline__ void skip_statement() {
+        if (gpu_stack_low(env.stack_bytes)) { atomicOr(&env.overflow, 1u << TBL_STACK); fail(); cur.pos = cur.end; return; }
+        const uint8_t k = cur.kind();
+        if (k == TK_LBRACE) { cur.skip_balanced(TK_LBRACE, TK_RBRACE); return; }
+        if (k == TK_IF || k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
+            cur.pos++;
+            cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+            skip_statement();
+            if (k == TK_IF && cur.match(TK_ELSE)) skip_statement();
+            return;
+        }
+        if (k == TK_DO) { cur.pos++; skip_statement(); } // up to the `while (...);`
+        skip_to_semicolon();
     }
 
-    __device__ __noinline__ uint32_t generic(int depth) {
+    // Declares the variables of a declaration, without their values.
+    __device__ __noinline__ void declare(LocalNames& ln, int depth) {
+        uint32_t base = UINT32_MAX;
+        uint16_t fl = 0, al = 0;
+        while (cur.kind() == TK_CONST || cur.kind() == TK_VOLATILE || cur.kind() == TK_REGISTER) cur.pos++;
+        if (!cur.match(TK_AUTO_TYPE)) {
+            const uint32_t from = cur.pos;
+            base = parse_type_specifiers(cur, env, fl, al, depth + 1, ltabs);
+            if ((fl & SF_TYPEDEF) || cur.pos == from) { fail(); return; }
+        }
+        while (!failed && cur.pos < cur.end && cur.kind() != TK_SEMI) {
+            uint32_t name = cur.pos, t = base;
+            if (base == UINT32_MAX) cur.pos++;
+            else {
+                name = UINT32_MAX;
+                t = parse_declarator(cur, env, base, name, false, depth + 1, ltabs);
+            }
+            while (cur.kind() == TK_ASM || cur.kind() == TK_ATTRIBUTE) { cur.pos++; cur.skip_balanced(TK_LPAREN, TK_RPAREN); }
+            if (name == UINT32_MAX || cur.ts->d_kind[name] != TK_IDENT) { fail(); return; }
+            // A variable can be used in its own initializer, but not to tell its type.
+            if (base != UINT32_MAX) ln.add_var(cur, name, t);
+            if (cur.match(TK_ASSIGN)) {
+                if (base == UINT32_MAX) { t = decay(assignment(depth + 1)); ln.add_var(cur, name, t); }
+                while (cur.pos < cur.end && cur.kind() != TK_COMMA && cur.kind() != TK_SEMI && cur.kind() != TK_RBRACE) {
+                    if (cur.kind() == TK_LPAREN) cur.skip_balanced(TK_LPAREN, TK_RPAREN);
+                    else if (cur.kind() == TK_LBRACE) cur.skip_balanced(TK_LBRACE, TK_RBRACE);
+                    else if (cur.kind() == TK_LBRACK) cur.skip_balanced(TK_LBRACK, TK_RBRACK);
+                    else cur.pos++;
+                }
+            } else if (base == UINT32_MAX) { fail(); return; }
+            if (!cur.match(TK_COMMA)) break;
+        }
+        cur.match(TK_SEMI);
+    }
+
+    // `{ ... }` of a statement expression: it has the type of its last statement. Its variables are added
+    // to those of the function, for as long as this takes.
+    __device__ __noinline__ uint32_t statement_expr(int depth) {
+        LocalNames* ln = LocalNames::of(cur);
+        if (!ln || gpu_stack_low(env.stack_bytes)) { if (ln) atomicOr(&env.overflow, 1u << TBL_STACK); return fail(); }
+        const uint32_t vars = *ln->num_locals, tags = ln->num_tags, block = ln->block_tags;
+        const LocalTypedefTable* const outer = ltabs;
+        const LocalTypedefTable own = ln->table();
+        ln->block_tags = ln->num_tags;
+        ltabs = &own;
+        uint32_t t = TID_VOID;
         cur.pos++;
-        if (!cur.match(TK_LPAREN)) return fail();
+        while (!failed && cur.pos < cur.end && cur.kind() != TK_RBRACE) {
+            const uint8_t k = cur.kind();
+            if (cur.match(TK_SEMI)) continue;
+            t = TID_VOID;
+            if (k == TK_IDENT && cur.kind(1) == TK_COLON) { cur.pos += 2; continue; } // a label
+            if (k == TK_AUTO_TYPE || k == TK_REGISTER || k == TK_STATIC || k == TK_EXTERN || is_type_start(cur, env, ltabs)) { declare(*ln, depth); continue; }
+            const uint32_t from = cur.pos;
+            skip_statement();
+            if (cur.pos == from) { fail(); break; }
+            if (cur.kind() != TK_RBRACE || cur.kinds[cur.pos - 1u] != TK_SEMI) continue;
+            const uint8_t starts[] = {TK_IF, TK_WHILE, TK_FOR, TK_SWITCH, TK_DO, TK_RETURN, TK_GOTO, TK_BREAK, TK_CONTINUE, TK_ASM, TK_CASE, TK_DEFAULT, TK_STATIC_ASSERT};
+            bool is_expr = true;
+            for (uint8_t x : starts) is_expr = is_expr && k != x;
+            if (!is_expr) continue;
+            const uint32_t after = cur.pos;
+            cur.pos = from;
+            t = decay(comma(depth + 1));
+            if (cur.pos + 1u != after) fail();
+            cur.pos = after;
+        }
+        if (!failed && !cur.match(TK_RBRACE)) fail();
+        ln->drop_vars(vars);
+        ln->num_tags = tags;
+        ln->block_tags = block;
+        ltabs = outer;
+        return t;
+    }
+
+    // The argument of __builtin_choose_expr or _Generic that counts, from s to e. The cursor moves past it all.
+    __device__ __noinline__ bool chosen_arg(int depth, uint32_t& s, uint32_t& e) {
+        const bool is_generic = cur.kind() == TK_GENERIC;
+        cur.pos++;
+        s = e = UINT32_MAX;
+        if (!cur.match(TK_LPAREN)) return false;
+        if (!is_generic) {
+            const int64_t c = eval_const_expr_lt(cur, env, ltabs, depth + 1);
+            if (!cur.match(TK_COMMA)) return false;
+            const uint32_t s1 = cur.pos; skip_arg(); const uint32_t e1 = cur.pos;
+            if (!cur.match(TK_COMMA)) return false;
+            const uint32_t s2 = cur.pos; skip_arg(); const uint32_t e2 = cur.pos;
+            cur.match(TK_RPAREN);
+            s = c ? s1 : s2;
+            e = c ? e1 : e2;
+            return true;
+        }
         const uint32_t control = decay(assignment(depth + 1));
-        uint32_t s = UINT32_MAX, e = UINT32_MAX;
         bool exact = false;
         while (!failed && cur.match(TK_COMMA)) {
             const bool is_default = cur.match(TK_DEFAULT);
             const uint32_t t = is_default ? TID_VOID : parse_type_name(cur, env, depth + 1, ltabs);
-            if (!cur.match(TK_COLON)) return fail();
+            if (!cur.match(TK_COLON)) return false;
             const uint32_t from = cur.pos;
             skip_arg();
             if (exact || (is_default ? s != UINT32_MAX : !ty_are_compatible(env, control, t))) continue;
             s = from; e = cur.pos; exact = !is_default;
         }
         cur.match(TK_RPAREN);
-        return (failed || s == UINT32_MAX) ? fail() : type_of_arg(s, e, depth);
+        return !failed && s != UINT32_MAX;
+    }
+    __device__ uint32_t choice(int depth) {
+        uint32_t s, e;
+        return chosen_arg(depth, s, e) ? type_of_arg(s, e, depth) : fail();
+    }
+
+    // The type of a function is parsed when it is first needed. Initializers that name the same function are
+    // compiled at the same time, so another core may have done that just now.
+    __device__ __noinline__ uint32_t function_type(uint32_t sid, int depth) {
+        const volatile uint32_t* tid = &env.syms[sid].type_id;
+        const uint32_t t = *tid;
+        if (t == UINT32_MAX) { parse_deferred_func(env, cur, sid, depth); return *tid; }
+        if (!env.single_threaded) __threadfence();
+        return t;
     }
 
     __device__ uint32_t builtin(uint32_t result) {
@@ -268,17 +383,20 @@ struct ExprTyper {
                 }
                 const int32_t sid = tu_find_sym(env, cur.src, env.sym_hash, h, name, len);
                 if (sid < 0 || env.syms[sid].kind == SYM_TYPEDEF) return fail();
-                if (env.syms[sid].type_id == UINT32_MAX) parse_deferred_func(env, cur, (uint32_t)sid, depth);
-                return env.syms[sid].type_id < env.max_types ? env.syms[sid].type_id : fail();
+                const uint32_t t = env.syms[sid].kind == SYM_FUNC ? function_type((uint32_t)sid, depth) : env.syms[sid].type_id;
+                return t < env.max_types ? t : fail();
             }
             case TK_LPAREN: {
-                if (cur.kind(1) == TK_LBRACE) return fail(); // ({ ... })
+                if (cur.kind(1) == TK_LBRACE) {
+                    cur.pos++;
+                    const uint32_t t = statement_expr(depth + 1);
+                    return cur.match(TK_RPAREN) ? t : fail();
+                }
                 cur.pos++;
                 const uint32_t t = comma(depth + 1);
                 return cur.match(TK_RPAREN) ? t : fail();
             }
-            case TK_GENERIC:             return generic(depth);
-            case TK_BUILTIN_CHOOSE_EXPR: return choose_expr(depth);
+            case TK_GENERIC: case TK_BUILTIN_CHOOSE_EXPR: return choice(depth);
             case TK_BUILTIN_EXPECT: case TK_BUILTIN_EXTRACT_RET: return builtin(TID_I64);
             case TK_BUILTIN_OFFSETOF: case TK_BUILTIN_OBJ_SIZE: case TK_BUILTIN_STRLEN: case TK_BUILTIN_BSWAP64: return builtin(TID_U64);
             case TK_BUILTIN_BSWAP32:     return builtin(TID_U32);
@@ -301,6 +419,13 @@ struct ExprTyper {
         }
     }
 };
+
+static __device__ __noinline__ uint32_t type_of_unary(TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, int depth) {
+    ExprTyper ty{cur, env, ltabs, false};
+    const uint32_t t = ty.unary(depth + 1);
+    cur.pos = ty.cur.pos;
+    return ty.failed ? UINT32_MAX : t;
+}
 
 // Type of the operand of sizeof or typeof at the cursor, up to its end: a type name or an expression.
 // UINT32_MAX if it can't be told.

@@ -85,6 +85,9 @@ struct TypeRec {
     uint32_t ptr_tid;        // cached pointer-to-this type ID (UINT32_MAX if none) for O(1) tu_make_ptr dedup!
 };
 
+// Of a TY_FUNC: declared with the attribute ms_abi.
+__device__ __forceinline__ bool ty_is_ms_abi(const TypeRec& t) { return t.kind == TY_FUNC && t.is_atomic; }
+
 // What `sizeof` gives. GNU C has it for functions and void, too.
 __device__ __forceinline__ uint32_t ty_sizeof(const TypeRec& t) { return (t.kind == TY_FUNC || t.kind == TY_VOID) ? 1u : t.size; }
 
@@ -174,6 +177,10 @@ struct CustomDataItem {
     uint8_t  pad[3];
 };
 
+// A function with __attribute__((error("..."))). No program defines it: a call is a mistake that the optimizer
+// has to prove impossible. HIPcc can't always do that, so a call that is left becomes a trap.
+static constexpr uint8_t SYM_NEVER_CALLED = 2;
+
 struct SymRec {
     uint64_t name_hash;
     uint32_t name_off;      // byte offset in d_src (or sym_name_buf if synthetic)
@@ -184,7 +191,7 @@ struct SymRec {
     uint8_t  section;       // SymSection (0..4 standard, >=5 custom)
     uint8_t  is_defined;
     uint8_t  is_referenced; // set if referenced in global initializer (keeps static inline alive!)
-    uint8_t  is_weak;       // __attribute__((weak)) -> STB_WEAK
+    uint8_t  is_weak;       // 1: __attribute__((weak)), or SYM_NEVER_CALLED
     uint8_t  is_alias;      // __attribute__((alias("...")))
     uint8_t  is_inline_asm; // small `static inline` function containing `asm` (inlined at call sites!)
     uint8_t  declared_static; // a declaration said `static`; GNU `extern inline` is LINK_STATIC without it
@@ -199,6 +206,7 @@ struct SymRec {
     uint32_t alias_len;
     uint32_t body_start;    // token range for small `static inline` asm helpers
     uint32_t body_end;
+    uint32_t code_len;      // of a function, set when the object is laid out
 };
 
 // ============================================================

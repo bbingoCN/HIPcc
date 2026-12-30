@@ -186,6 +186,8 @@ __device__ __forceinline__ void elf_resolve_reloc(
     }
 }
 
+static constexpr uint8_t ELF_CODE_PAD = 0xCC; // int3, between functions: nothing should run into it
+
 // Vectorized 128-bit / 32-bit block copy (handles arbitrary src/dst alignment safely!)
 __device__ __forceinline__ void elf_copy_block(
     uint8_t* __restrict__ dst, const uint8_t* __restrict__ src, uint32_t len)
@@ -375,6 +377,7 @@ static __global__ void k_elf_layout_tus(
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off;
                 fs.section    = SEC_TEXT;
+                fs.code_len   = clen;
                 fs.is_defined = 1;
             }
             // Exact text_off = max_{active}(my_off + clen) (handles code_len==0 bit-identically!)
@@ -426,6 +429,7 @@ static __global__ void k_elf_layout_tus(
                 SymRec& fs = env.syms[sym_id];
                 fs.val        = (int64_t)my_off;
                 fs.section    = fsec;
+                fs.code_len   = clen;
                 fs.is_defined = 1;
             }
             __syncthreads();
@@ -513,6 +517,7 @@ static __global__ void k_elf_layout_tus(
             if (tsid >= 0 && env.syms[tsid].is_defined) {
                 s.section    = env.syms[tsid].section;
                 s.val        = env.syms[tsid].val;
+                s.code_len   = env.syms[tsid].code_len;
                 s.is_defined = 1;
             } else {
                 s.is_defined = 0;
@@ -555,6 +560,7 @@ static __global__ void k_elf_layout_tus(
             if (tsid >= 0 && env.syms[tsid].is_defined) {
                 s.section    = env.syms[tsid].section;
                 s.val        = env.syms[tsid].val;
+                s.code_len   = env.syms[tsid].code_len;
                 s.is_defined = 1;
             }
         }
@@ -868,7 +874,7 @@ static __global__ void k_elf_emit_tus(
                 uint8_t is_def  = __ldg(&s.is_defined);
                 uint8_t is_weak = __ldg(&s.is_weak);
                 uint8_t sec     = __ldg(&s.section);
-                uint8_t bind = is_local ? 0u : (is_weak ? 2u : 1u);
+                uint8_t bind = is_local ? 0u : (is_weak == 1u ? 2u : 1u);
                 uint8_t stt  = s.is_tls ? 6u : is_def ? ((kind == SYM_FUNC) ? 2u : 1u) : 0u;
                 uint16_t shndx = ELF_SHN_UNDEF;
                 if (is_def) {
@@ -877,7 +883,7 @@ static __global__ void k_elf_emit_tus(
                 }
                 uint64_t st_val = is_def ? (uint64_t)s.val : 0ULL;
                 uint64_t st_sz  = (is_def && kind == SYM_VAR && s.type_id < env.num_types)
-                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) : 0ULL;
+                                  ? (uint64_t)__ldg(&env.types[s.type_id].size) : (is_def && kind == SYM_FUNC) ? (uint64_t)s.code_len : 0ULL;
 
                 elf_write_sym_64(esyms, eidx, name_idx, (uint8_t)((bind << 4) | stt), 0u, shndx, st_val, st_sz);
             }
@@ -901,6 +907,9 @@ static __global__ void k_elf_emit_tus(
 
             uint32_t base_sec_off = is_cust ? s_csec_off[fsec - SEC_FIRST_CUSTOM] : s_text_off;
             elf_copy_block(out + base_sec_off + fj.text_sec_off, d_code_arena + fj.code_off, fj.code_len);
+            const uint32_t fend = fj.text_sec_off + fj.code_len;
+            if (tid < 16u && fend + tid < ((fend + 15u) & ~15u) && (!is_cust || fend + tid < env.custom_secs[fsec - SEC_FIRST_CUSTOM].size))
+                out[base_sec_off + fend + tid] = ELF_CODE_PAD;
 
             uint32_t rcnt = fj.reloc_count;
             if (rcnt > 0u) {
@@ -1027,6 +1036,8 @@ static __global__ void k_elf_emit_funcs(
         // Coalesced 32-lane machine code copy into .text
         elf_copy_warp(out + eo.text_off + fj.text_sec_off,
                       d_code_arena + fj.code_off, fj.code_len, lane);
+        const uint32_t fend = fj.text_sec_off + fj.code_len;
+        if (fend + lane < ((fend + 15u) & ~15u)) out[eo.text_off + fend + lane] = ELF_CODE_PAD;
 
         // Coalesced 32-lane .rela.text emission (3x STG.E.64 per Rela!)
         uint32_t rcnt = fj.reloc_count;

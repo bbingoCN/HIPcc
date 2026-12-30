@@ -54,15 +54,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-HIPcc is experimental. Missing so far:
-
-- `_Complex` arithmetic and nested functions, which are errors
-- Shared libraries and linker scripts
-- Some assembler features: Intel syntax, 32-bit objects and debug lines, which are errors
-- `const` on a pointed-to type, which `_Generic` ignores
-- Warnings, and some errors: about one in four invalid programs compiles without a message
-
-Object files can differ between two runs in where strings and static data are placed. The code is the same.
+HIPcc is experimental.
 
 ## Tests
 

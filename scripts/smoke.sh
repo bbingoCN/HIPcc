@@ -99,6 +99,63 @@ export G="${HIP_CC:-./build/hip-cc}"
 got=$(seq 16 | xargs -P8 -I{} bash -c 'timeout 60 $G -c tests/smoke/calls.c -o build/smoke/parallel{}.o > /dev/null 2>&1; echo $?' | sort | uniq -c | xargs)
 if [ "$got" = "16 0" ]; then echo "PASS parallel"; else echo "FAIL parallel: exit codes (count, code) $got"; fail=1; fi
 
+# Options that change what the program does are done or refused, never ignored. A missing protection is a
+# warning, or an error with -Werror, which is how build systems find out what a compiler supports.
+d=build/smoke/options; mkdir -p $d; bad=
+echo 'int f(int a) { return a; }' > $d/a.c
+hipcc_() { timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" "$@" > $d/log 2>&1; }
+while IFS='|' read -r want msg args; do
+    hipcc_ $args -c $d/a.c -o $d/a.o; rc=$?
+    [ $rc -eq $want ] && { [ -z "$msg" ] || grep -qe "$msg" $d/log; } || { bad=1; echo "FAIL options: rc=$rc, $(tail -1 $d/log), for: $args"; }
+done <<'EOF'
+0||-O2 -g -Wall -Wextra -Wno-unused -Werror -fno-strict-aliasing -march=x86-64 -m64 -pipe -falign-loops=1 -fno-stack-protector -fcf-protection=none
+0||-Wp,-MMD,build/smoke/options/a.d -Wa,--fatal-warnings
+0|warning: .-fstack-protector-strong|-fstack-protector-strong
+1|-fstack-protector-strong|-Werror -fstack-protector-strong
+1|-ftrivial-auto-var-init|-Werror -ftrivial-auto-var-init=zero
+1|-mindirect-branch|-Werror -mindirect-branch=thunk-extern
+1|-m32|-m32
+1|-m16|-m16
+1|-fpack-struct|-fpack-struct
+1|-fsanitize|-fsanitize=address
+1|-pg|-pg
+1|-fpatchable|-fpatchable-function-entry=16,16
+1|-mcmodel|-mcmodel=large
+1|unrecognized|-fno-such-option
+1|unrecognized|-mno-such-option
+1|unrecognized|-no-such-option
+1|assembler option|-Wa,--no-such-option
+EOF
+mkdir -p $d/inc; echo '#include "b.h"' > $d/inc/a.h; echo '#include "c.h"' > $d/inc/b.h; echo 'int c;' > $d/inc/c.h; echo '#include "e.h"' > $d/inc/f.h; echo '#include "d.h"' > $d/inc/e.h; echo 'const char *d = __FILE__;' > $d/inc/d.h; printf '#include <a.h>\n#include <f.h>\n' > $d/m.c
+hipcc_ -I$d/inc -c $d/m.c -o $d/m.o -MMD; got=$(tr -d '\\\n' < $d/m.d | xargs -n1 | sort | xargs)
+[ "$got" = "$d/inc/a.h $d/inc/b.h $d/inc/c.h $d/inc/d.h $d/inc/e.h $d/inc/f.h $d/m.c $d/m.o:" ] || { bad=1; echo "FAIL options: names of headers: $got"; }
+hipcc_ -fmacro-prefix-map=$d/= -I$d/inc -c $d/m.c -o $d/m.o -MMD; grep -q "$d/inc/d.h" $d/m.d && [ "$(strings $d/m.o | grep d.h)" = inc/d.h ] || { bad=1; echo "FAIL options: -fmacro-prefix-map"; }
+grep -q '^build/smoke/options/a.o:.*a.c' $d/a.d || { bad=1; echo "FAIL options: -Wp,-MMD wrote no dependencies"; }
+printf '#include <stddef.h>\n_Static_assert(sizeof(wchar_t) == 2 && sizeof(L"ab") == 6 && sizeof(L\047a\047) == 2 && __WCHAR_MAX__ == 0xffff, "");\nwchar_t w[] = L"hi"; int main(void) { return w[1] != 0x69 || L"\\u20ac"[0] != 0x20ac; }\n' > $d/w.c
+hipcc_ -fshort-wchar $d/w.c -o $d/w && $d/w || { bad=1; echo "FAIL options: -fshort-wchar: $(tail -1 $d/log)"; }
+[ "$(echo 'int x = __GNUC__;' | timeout 12 "${HIP_CC:-./build/hip-cc}" -E -P -xc - | xargs)" = "int x = 13 ;" ] || { bad=1; echo "FAIL options: standard input"; }
+printf '#error no\nint after;\n' > $d/e.c; hipcc_ -E -P $d/e.c; rc=$?; [ $rc -eq 1 ] && grep -q 'error.*no' $d/log && grep -q 'int after' $d/log || { bad=1; echo "FAIL options: -E after an #error: rc=$rc"; }
+[ -z "$bad" ] && echo "PASS options" || fail=1
+
+# -S: the text assembles to the same program, and strings from inline asm are readable in it.
+d=build/smoke/asm_out; mkdir -p $d
+cat > $d/a.c <<'EOF'
+int printf(const char *, ...);
+struct s { char a; long b; int c; } v = { 1, 2, 3 };
+static const char *names[] = { "one", "two \"q\"", 0 };
+static int zeros[50];
+extern int sum(int, ...);
+int twice(int a) { return a * 2; }
+int main(void) {
+    __asm__("jmp 1f\n.ascii \"->OFFSET %c0 b\"\n1:" : : "i"(__builtin_offsetof(struct s, b)));
+    printf("%s %s %ld %d %d\n", names[0], names[1], v.b, zeros[49], twice(v.c));
+    return 0;
+}
+EOF
+C="${HIP_CC:-./build/hip-cc}"
+if timeout 12 $C -S $d/a.c -o $d/a.s > $d/log 2>&1 && grep -q '^[[:space:]]*\.ascii[[:space:]]*"->OFFSET 8 b"' $d/a.s && timeout 12 $C $d/a.s -o $d/a >> $d/log 2>&1 &&
+   [ "$($d/a)" = 'one two "q" 2 0 6' ]; then echo "PASS asm_out"; else echo "FAIL asm_out: $(tail -1 $d/log)"; fail=1; fi
+
 # What can't be compiled has to be an error. Each line is a part of the message and the code.
 d=build/smoke/rejected; mkdir -p $d; bad=
 while IFS='|' read -r msg code; do
@@ -109,6 +166,7 @@ done <<'EOF'
 _Complex|double f(double x) { _Complex double z = x; z = z * z; return __real__ z; }
 functions inside|int f(int a) { int g(int b) { return a + b; } return g(1); }
 not declared|int f(void) { return missing; }
+not declared|int f(void) { return missing(1); }
 not declared|int f(void) { return missing + 1; }
 builtin|int f(int a) { return __builtin_no_such_thing(a); }
 do not fit|struct s { int a; }; int f(struct s x) { return x + 1; }
@@ -165,6 +223,11 @@ not constant|int f(void); int g = f();
 not constant|static __thread int t; int *p = &t;
 _Complex|_Complex long double f(_Complex long double z) { return z; }
 not constant|int f(void); int g(void) { static int a = f(); return a; }
+an attribute|__attribute__((ms_abi)) int f(int a, ...) { return a; }
+an attribute|long f(long double (__attribute__((ms_abi)) *g)(long double)) { return g(1); }
+variable length|int n; int a[n];
+variable length|extern int n; static int a[3][n + 1]; int f(void) { return a[0][0]; }
+asm operand|int f(int a) { __asm__("nop" : : "N"(300)); return a; }
 EOF
 [ -z "$bad" ] && echo "PASS rejected" || fail=1
 

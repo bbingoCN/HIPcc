@@ -18,6 +18,22 @@
 // ============================================================
 namespace x86as {
 
+// With this set, a symbol with a name that starts with STRING_MARK stands on every .ascii string, for -S.
+inline bool mark_strings = false;
+constexpr char STRING_MARK = '\1';
+
+inline const char* reloc_name(uint32_t t) {
+    static const std::map<uint32_t, const char*> names = {
+        {1, "R_X86_64_64"}, {2, "R_X86_64_PC32"}, {4, "R_X86_64_PLT32"}, {9, "R_X86_64_GOTPCREL"},
+        {10, "R_X86_64_32"}, {11, "R_X86_64_32S"}, {12, "R_X86_64_16"}, {13, "R_X86_64_PC16"}, {14, "R_X86_64_8"},
+        {15, "R_X86_64_PC8"}, {24, "R_X86_64_PC64"}, {23, "R_X86_64_TPOFF32"}, {22, "R_X86_64_GOTTPOFF"},
+        {19, "R_X86_64_TLSGD"}, {20, "R_X86_64_TLSLD"}, {21, "R_X86_64_DTPOFF32"}, {41, "R_X86_64_GOTPCRELX"},
+        {42, "R_X86_64_REX_GOTPCRELX"}, {26, "R_X86_64_GOTPC32"}, {25, "R_X86_64_GOTOFF64"}, {32, "R_X86_64_SIZE32"}, {33, "R_X86_64_SIZE64"}};
+    auto it = names.find(t);
+    return it == names.end() ? nullptr : it->second;
+}
+
+
 enum : uint32_t { SHF_W = 1, SHF_A = 2, SHF_X = 4, SHF_M = 0x10, SHF_S = 0x20, SHF_INFO = 0x40, SHF_LINK_ORDER = 0x80, SHF_G = 0x200, SHF_T = 0x400, SHF_RETAIN = 0x200000, SHF_E = 0x80000000u };
 enum : uint32_t { SHT_PROGBITS = 1, SHT_SYMTAB = 2, SHT_STRTAB = 3, SHT_RELA = 4, SHT_NOTE = 7, SHT_NOBITS = 8, SHT_INIT_ARRAY = 14, SHT_FINI_ARRAY = 15, SHT_PREINIT_ARRAY = 16, SHT_GROUP = 17, SHT_X86_64_UNWIND = 0x70000001 };
 enum : uint8_t { STB_LOCAL = 0, STB_GLOBAL = 1, STB_WEAK = 2, STB_GNU_UNIQUE = 10, STT_NOTYPE = 0, STT_OBJECT = 1, STT_FUNC = 2, STT_SECTION = 3, STT_FILE = 4, STT_COMMON = 5, STT_TLS = 6, STT_GNU_IFUNC = 10 };
@@ -32,6 +48,8 @@ public:
     std::string error;                    // the first one, with the place
     std::vector<std::string> warnings;
     std::vector<std::string> include_dirs;
+    bool elf32 = false;                   // as --32: a 32-bit object. Call start32() first.
+    void start32() { elf32 = true; mode = 32; }
     std::string where;                    // for messages about text that has no file: "inline asm of function f"
 
     Assembler() {
@@ -55,7 +73,7 @@ public:
     // The `f.size` bytes at `at` are to become f.val; `end` is the position a relative value counts from.
     void add_fix(const Fix& f, uint32_t at, uint32_t end, bool branch = false) {
         Seg& s = cur();
-        s.fixes.push_back({f, (uint32_t)s.frags.size() - 1, at, (int32_t)(end - at), branch, mode, line, place_text()});
+        s.fixes.push_back({f, (uint32_t)s.frags.size() - 1, at, (int32_t)(end - at), branch, mode, line, place_text() + (where.empty() ? "" : "' of `" + where)});
     }
     void set_global(int sym, bool weak) { symbols[sym].bind = weak ? STB_WEAK : STB_GLOBAL; symbols[sym].explicit_bind = true; }
     void set_type(int sym, uint8_t type) { symbols[sym].type = type; }
@@ -1517,6 +1535,15 @@ private:
         for (const auto& p : split(rest)) {
             Scan k{p};
             std::string s;
+            if (mark_strings && width == 1) {
+                Scan c{p};
+                if (!read_string(c, s)) return false;
+                const int m = symbol(STRING_MARK + std::to_string(symbols.size()));
+                place(m);
+                symbols[m].size.c = (int64_t)s.size() + (zero ? 1 : 0);
+                symbols[m].has_size = !c.peek(); // not for several strings in a row
+                s.clear();
+            }
             do {
                 if (!read_string(k, s)) return false;
                 for (char c : s) { byte((uint8_t)c); for (int i = 1; i < width; i++) byte(0); }
@@ -1608,7 +1635,7 @@ private:
             {".ascii", 50}, {".asciz", 51}, {".string", 51}, {".string8", 51}, {".string16", 52}, {".string32", 53}, {".float", 54}, {".single", 54}, {".dc.s", 54}, {".double", 55}, {".dc.d", 55}, {".tfloat", 56}, {".uleb128", 57}, {".sleb128", 58}, {".incbin", 59}, {".base64", 90},
             {".macro", 60}, {".rept", 61}, {".irp", 61}, {".irpc", 61}, {".exitm", 62}, {".purgem", 63}, {".include", 64}, {".error", 65}, {".err", 65}, {".warning", 66}, {".print", 67}, {".end", 68}, {".abort", 65},
             {".code64", 70}, {".code32", 71}, {".code16", 72}, {".att_syntax", 73}, {".arch", 74}, {".noaltmacro", 74}, {".list", 74}, {".nolist", 74}, {".title", 74}, {".sbttl", 74}, {".eject", 74}, {".psize", 74}, {".version", 74},
-            {".comm", 80}, {".common", 80}, {".lcomm", 81}, {".ident", 82}, {".file", 83}, {".symver", 84}, {".extern", 85}, {".endm", 86}, {".endr", 86}};
+            {".comm", 80}, {".common", 80}, {".lcomm", 81}, {".ident", 82}, {".file", 83}, {".symver", 84}, {".extern", 85}, {".reloc", 87}, {".endm", 86}, {".endr", 86}};
         const auto it = ids.find(d);
         if (it == ids.end()) {
             if (d.substr(0, 5) == ".cfi_") return cfi(d, rest);
@@ -1841,6 +1868,15 @@ private:
                 const size_t at = v.find('@');
                 if (n.empty() || at == std::string::npos) return fail("bad `.symver'");
                 symvers.emplace_back(symbol(n), v);
+                return true;
+            }
+            case 87: { // .reloc ., type, symbol + n
+                const auto p = split(rest);
+                Fix f;
+                for (uint32_t t = 1; p.size() == 3 && t < 64; t++) if (const char* n = reloc_name(t)) if (p[1] == n) f.raw = (uint8_t)t;
+                if (!f.raw || p[0] != ".") return fail("`.reloc' is only supported as `.reloc ., type, symbol+n'");
+                if (!parse_value(p[2], f.val)) return false;
+                add_fix(f, pos(), pos());
                 return true;
             }
             case 85: return true; // every undefined symbol is external
@@ -2278,6 +2314,12 @@ private:
         Section& s = sections[section];
         Result r = resolve(f.val);
         if (!r.ok) return fail_at(text, "this expression can't be computed or left to the linker", ln);
+        if (f.raw) {
+            if (r.sub || r.sym < 0) return fail_at(text, "`.reloc' needs a symbol", ln);
+            symbols[r.sym].needed = true;
+            s.relocs.push_back({at, r.sym, -1, f.raw, r.c - (r.kind == Result::Place ? symbol_address(r.sym) : 0)});
+            return true;
+        }
         bool pcrel = f.pcrel;
         int64_t add = pcrel ? -(int64_t)end : 0;
         if (r.sub) { // x - place: relative to here if the place is in this section
@@ -2384,6 +2426,45 @@ private:
     struct Sym { uint32_t name; uint8_t info, other; uint16_t shndx; uint64_t value, size; };
     struct Rela { uint64_t off, info; int64_t add; };
 
+    template <class Name> bool write_elf32(std::vector<uint8_t>& obj, std::vector<Shdr>& sh, const std::vector<Sym>& syms, uint32_t first_global, uint32_t first_section_sym, size_t ngroups, std::string& shstr, std::string& str, Name name) {
+        struct Shdr32 { uint32_t name, type, flags, addr, off, size, link, info, align, entsize; };
+        struct Sym32 { uint32_t name, value, size; uint8_t info, other; uint16_t shndx; };
+        struct Rel32 { uint32_t off, info; };
+        static_assert(sizeof(Shdr32) == 40 && sizeof(Sym32) == 16 && sizeof(Rel32) == 8, "ELF32 layout");
+        if (ngroups) return fail_at("", "section groups are not supported in a 32-bit object");
+        obj.assign(52, 0);
+        auto add = [&](const void* p, size_t size, uint64_t align) { while (obj.size() & (align - 1)) obj.push_back(0); const uint64_t o = obj.size(); obj.insert(obj.end(), (const uint8_t*)p, (const uint8_t*)p + size); return o; };
+        uint32_t symtab = 1 + (uint32_t)sections.size();
+        for (const Section& s : sections) symtab += !s.relocs.empty();
+        for (const Section& s : sections) {
+            if (s.link >= 0) return fail_at("", "linked sections are not supported in a 32-bit object");
+            const uint64_t o = add(s.out.data(), s.out.size(), std::max<uint64_t>(1, std::min<uint64_t>(s.align, 4096)));
+            sh.push_back({name(shstr, s.name), s.type, s.flags, 0, o, s.size, 0, 0, s.align, s.entsize});
+        }
+        for (const Section& s : sections) if (!s.relocs.empty()) {
+            std::vector<Rel32> v;
+            for (const Reloc& r : s.relocs) v.push_back({(uint32_t)r.off, (r.sym >= 0 ? symbols[r.sym].elf : r.section >= 0 ? first_section_sym + (uint32_t)r.section : 0) << 8 | r.type});
+            sh.push_back({name(shstr, ".rel" + s.name), 9, SHF_INFO, 0, add(v.data(), v.size() * sizeof(Rel32), 4), v.size() * sizeof(Rel32), symtab, s.shndx, 4, sizeof(Rel32)});
+        }
+        std::vector<Sym32> sy;
+        for (const Sym& s : syms) sy.push_back({s.name, (uint32_t)s.value, (uint32_t)s.size, s.info, s.other, s.shndx});
+        sh.push_back({name(shstr, ".symtab"), SHT_SYMTAB, 0, 0, add(sy.data(), sy.size() * sizeof(Sym32), 4), sy.size() * sizeof(Sym32), symtab + 1, first_global, 4, sizeof(Sym32)});
+        sh.push_back({name(shstr, ".strtab"), SHT_STRTAB, 0, 0, add(str.data(), str.size(), 1), str.size(), 0, 0, 1, 0});
+        const uint32_t nm = name(shstr, ".shstrtab");
+        sh.push_back({nm, SHT_STRTAB, 0, 0, add(shstr.data(), shstr.size(), 1), shstr.size(), 0, 0, 1, 0});
+        std::vector<Shdr32> out;
+        for (const Shdr& s : sh) out.push_back({s.name, s.type, (uint32_t)s.flags, (uint32_t)s.addr, (uint32_t)s.off, (uint32_t)s.size, s.link, s.info, (uint32_t)s.align, (uint32_t)s.entsize});
+        const uint32_t shoff = (uint32_t)add(out.data(), out.size() * sizeof(Shdr32), 4);
+        uint8_t* h = obj.data();
+        const uint8_t ident[] = {0x7F, 'E', 'L', 'F', 1, 1, 1};
+        memcpy(h, ident, sizeof ident);
+        auto w16 = [&](int o, uint16_t v) { memcpy(h + o, &v, 2); };
+        w16(16, 1); w16(18, 3); h[20] = 1; // EM_386
+        memcpy(h + 32, &shoff, 4);
+        w16(40, 52); w16(46, 40); w16(48, (uint16_t)out.size()); w16(50, (uint16_t)(out.size() - 1));
+        return true;
+    }
+
     bool write_elf(std::vector<uint8_t>& obj) {
         for (const auto& v : symvers) { // name@VERSION
             const std::string base = v.second;
@@ -2418,6 +2499,17 @@ private:
         for (Section& s : sections) s.shndx = n++;
         if (n + sections.size() + 3 >= 0xFF00) return fail_at("", "too many sections");
         for (Section& s : sections) for (auto& g : groups) if (g.first == s.group) g.second.push_back(s.shndx);
+
+        if (elf32) {
+            // The object has no field for what is added to a symbol: it is where the relocation applies.
+            for (Section& s : sections) for (Reloc& r : s.relocs) {
+                static const struct { uint32_t from, to; int size; } types[] = {{REL_32, 1, 4}, {REL_32S, 1, 4}, {REL_PC32, 2, 4}, {REL_PLT32, 2, 4}, {REL_GOT32, 3, 4}, {REL_16, 20, 2}, {REL_PC16, 21, 2}, {REL_8, 22, 1}, {REL_PC8, 23, 1}};
+                int size = 0;
+                for (const auto& t : types) if (t.from == r.type) { r.type = t.to; size = t.size; break; }
+                if (!size) return fail_at("", std::string("a 32-bit object can't have a relocation of type ") + std::to_string(r.type));
+                store(s, r.off, (uint64_t)r.add, size);
+            }
+        }
 
         // Symbols: local ones first
         std::vector<Sym> local(1), global;
@@ -2478,6 +2570,7 @@ private:
         for (auto& g : signature) if ((int32_t)g < 0) g = symbols[~g].elf;
         local.insert(local.end(), global.begin(), global.end());
 
+        if (elf32) return write_elf32(obj, sh, local, first_global, first_section_sym, groups.size(), shstr, str, name);
         obj.assign(64, 0);
         auto add = [&](const void* p, size_t size, uint64_t align) { while (obj.size() & (align - 1)) obj.push_back(0); const uint64_t o = obj.size(); obj.insert(obj.end(), (const uint8_t*)p, (const uint8_t*)p + size); return o; };
         const uint32_t symtab = n + (uint32_t)std::count_if(sections.begin(), sections.end(), [](const Section& s) { return !s.relocs.empty(); });

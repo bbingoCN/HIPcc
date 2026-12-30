@@ -17,12 +17,14 @@ struct LangOpts {
     bool freestanding  = false;
     bool trigraphs     = false;
     bool unsigned_char = false;
+    bool short_wchar   = false;  // wchar_t is unsigned short
+    bool m32           = false;  // -m32 or -m16, which only assembly can be compiled with
     bool assembler     = false;  // assembly: $ is not a part of names
     int  pic           = 2;      // __PIC__ and
     int  pie           = 2;      // __PIE__: 0 (not defined), 1 or 2
     bool operator==(const LangOpts& o) const {
         return version == o.version && strict == o.strict && freestanding == o.freestanding && trigraphs == o.trigraphs &&
-               unsigned_char == o.unsigned_char && assembler == o.assembler && pic == o.pic && pie == o.pie;
+               unsigned_char == o.unsigned_char && short_wchar == o.short_wchar && m32 == o.m32 && assembler == o.assembler && pic == o.pic && pie == o.pie;
     }
 };
 
@@ -288,7 +290,6 @@ struct Predefines {
             "__builtin_LINE() __LINE__\n__builtin_FILE() __FILE__\n"
             "__STDC__ 1\n__STDC_UTF_16__ 1\n__STDC_UTF_32__ 1\n__STDC_IEC_559__ 1\n__STDC_ISO_10646__ 201706L\n"
             "__HIP_CC__ 1\n__VERSION__ \"13.3.0\"\n__GNUC__ 13\n__GNUC_MINOR__ 3\n__GNUC_PATCHLEVEL__ 0\n"
-            "__x86_64__ 1\n__x86_64 1\n__amd64__ 1\n__amd64 1\n__k8 1\n__k8__ 1\n__LP64__ 1\n_LP64 1\n"
             "__linux__ 1\n__linux 1\n__gnu_linux__ 1\n__unix__ 1\n__unix 1\n__ELF__ 1\n"
             "__MMX__ 1\n__SSE__ 1\n__SSE2__ 1\n__SSE_MATH__ 1\n__SSE2_MATH__ 1\n__FXSR__ 1\n"
             "__NO_INLINE__ 1\n__GCC_ASM_FLAG_OUTPUTS__ 1\n__GCC_HAVE_DWARF2_CFI_ASM 1\n__PRAGMA_REDEFINE_EXTNAME 1\n"
@@ -296,17 +297,17 @@ struct Predefines {
             "__GNUC_EXECUTION_CHARSET_NAME \"UTF-8\"\n__GNUC_WIDE_EXECUTION_CHARSET_NAME \"UTF-32LE\"\n"
             "__ORDER_LITTLE_ENDIAN__ 1234\n__ORDER_BIG_ENDIAN__ 4321\n__ORDER_PDP_ENDIAN__ 3412\n"
             "__BYTE_ORDER__ __ORDER_LITTLE_ENDIAN__\n__FLOAT_WORD_ORDER__ __ORDER_LITTLE_ENDIAN__\n__BIGGEST_ALIGNMENT__ 16\n"
-            "__SIZEOF_POINTER__ 8\n__SIZEOF_LONG__ 8\n__SIZEOF_LONG_LONG__ 8\n__SIZEOF_INT__ 4\n__SIZEOF_SHORT__ 2\n"
+            "__SIZEOF_LONG_LONG__ 8\n__SIZEOF_INT__ 4\n__SIZEOF_SHORT__ 2\n"
             "__SIZEOF_FLOAT__ 4\n__SIZEOF_DOUBLE__ 8\n__SIZEOF_LONG_DOUBLE__ 16\n__SIZEOF_FLOAT80__ 16\n__SIZEOF_INT128__ 16\n"
-            "__SIZEOF_SIZE_T__ 8\n__SIZEOF_PTRDIFF_T__ 8\n__SIZEOF_WCHAR_T__ 4\n__SIZEOF_WINT_T__ 4\n"
+            "__SIZEOF_SIZE_T__ 8\n__SIZEOF_PTRDIFF_T__ 8\n__SIZEOF_WINT_T__ 4\n"
             "__CHAR_BIT__ 8\n__SCHAR_WIDTH__ 8\n__SHRT_WIDTH__ 16\n__INT_WIDTH__ 32\n__LONG_WIDTH__ 64\n__LONG_LONG_WIDTH__ 64\n"
-            "__PTRDIFF_WIDTH__ 64\n__SIZE_WIDTH__ 64\n__WCHAR_WIDTH__ 32\n__WINT_WIDTH__ 32\n__SIG_ATOMIC_WIDTH__ 32\n"
+            "__PTRDIFF_WIDTH__ 64\n__SIZE_WIDTH__ 64\n__WINT_WIDTH__ 32\n__SIG_ATOMIC_WIDTH__ 32\n"
             "__INTMAX_WIDTH__ 64\n__INTPTR_WIDTH__ 64\n"
             "__SCHAR_MAX__ 0x7f\n__SHRT_MAX__ 0x7fff\n__INT_MAX__ 0x7fffffff\n__LONG_MAX__ 0x7fffffffffffffffL\n"
-            "__LONG_LONG_MAX__ 0x7fffffffffffffffLL\n__WCHAR_MAX__ 0x7fffffff\n__WCHAR_MIN__ (-__WCHAR_MAX__ - 1)\n"
+            "__LONG_LONG_MAX__ 0x7fffffffffffffffLL\n"
             "__WINT_MAX__ 0xffffffffU\n__WINT_MIN__ 0U\n__PTRDIFF_MAX__ 0x7fffffffffffffffL\n__SIZE_MAX__ 0xffffffffffffffffUL\n"
             "__SIG_ATOMIC_MAX__ 0x7fffffff\n__SIG_ATOMIC_MIN__ (-__SIG_ATOMIC_MAX__ - 1)\n"
-            "__SIZE_TYPE__ long unsigned int\n__PTRDIFF_TYPE__ long int\n__WCHAR_TYPE__ int\n__WINT_TYPE__ unsigned int\n"
+            "__SIZE_TYPE__ long unsigned int\n__PTRDIFF_TYPE__ long int\n__WINT_TYPE__ unsigned int\n"
             "__INTMAX_TYPE__ long int\n__UINTMAX_TYPE__ long unsigned int\n__INTPTR_TYPE__ long int\n__UINTPTR_TYPE__ long unsigned int\n"
             "__INTMAX_MAX__ 0x7fffffffffffffffL\n__UINTMAX_MAX__ 0xffffffffffffffffUL\n__INTPTR_MAX__ 0x7fffffffffffffffL\n"
             "__UINTPTR_MAX__ 0xffffffffffffffffUL\n__INTMAX_C(c) c ## L\n__UINTMAX_C(c) c ## UL\n"
@@ -356,7 +357,11 @@ struct Predefines {
         if (o.version) { snprintf(b, sizeof b, "__STDC_VERSION__ %ldL", o.version); add(b); }
         add(o.version >= 199901 ? "__GNUC_STDC_INLINE__ 1" : "__GNUC_GNU_INLINE__ 1");
         if (o.strict) add("__STRICT_ANSI__ 1"); else { add("linux 1"); add("unix 1"); }
+        add_all(o.m32 ? "__i386__ 1\n__i386 1\n__ILP32__ 1\n_ILP32 1\n__SIZEOF_POINTER__ 4\n__SIZEOF_LONG__ 4\n"
+                      : "__x86_64__ 1\n__x86_64 1\n__amd64__ 1\n__amd64 1\n__k8 1\n__k8__ 1\n__LP64__ 1\n_LP64 1\n__SIZEOF_POINTER__ 8\n__SIZEOF_LONG__ 8\n");
         if (o.unsigned_char) add("__CHAR_UNSIGNED__ 1");
+        add_all(o.short_wchar ? "__WCHAR_TYPE__ short unsigned int\n__SIZEOF_WCHAR_T__ 2\n__WCHAR_WIDTH__ 16\n__WCHAR_MAX__ 0xffff\n__WCHAR_MIN__ 0\n"
+                              : "__WCHAR_TYPE__ int\n__SIZEOF_WCHAR_T__ 4\n__WCHAR_WIDTH__ 32\n__WCHAR_MAX__ 0x7fffffff\n__WCHAR_MIN__ (-__WCHAR_MAX__ - 1)\n");
         if (o.pic) for (const char* m : {"__pic__", "__PIC__"}) add(std::string(m) + " " + std::to_string(o.pic));
         if (o.pie) for (const char* m : {"__pie__", "__PIE__"}) add(std::string(m) + " " + std::to_string(o.pie));
         add(kernel ? "__code_model_kernel__ 1" : "__code_model_small__ 1");
