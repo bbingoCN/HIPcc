@@ -376,8 +376,10 @@ struct VfsFileEntry {
     uint32_t guard_len;
 };
 // Stands for the value of a macro that is different for each unit, in the headers that they share. Text that
-// has it in it can't be shared, see gpu_find_unit_marks().
+// has it in it can't be shared, see gpu_find_unit_marks(). Nor can a header that tests the value: "#" makes
+// every #if with it an error, where a name alone would count as 0.
 #define UNIT_MARK "__hip_cc_per_unit__"
+#define UNIT_MARK_VALUE "# " UNIT_MARK
 static constexpr uint32_t VFS_OWN_DIRS_UNKNOWN = UINT32_MAX; // guard_len of a header that is shared between files with different ones
 
 

@@ -378,6 +378,7 @@ struct DaemonState {
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
+    std::set<std::string> exact_macros; // that -include headers mention: only commands that define these alike are merged
 
     void invalidate_vram_caches() {
         vfs_snap.invalidate();
@@ -536,6 +537,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 // Core Compilation Driver (works identically in Cold-Start AND Daemon Mode!)
 // ============================================================
 static constexpr int RC_MORE_HEADERS = -1000;
+static constexpr int RC_NOT_ALIKE = -1001; // these units can't be merged; DaemonState::exact_macros has more names now
 
 // Make rules for one file (-MD and its relatives).
 static std::string make_rule(const std::vector<std::string>& dep_targets, bool phony, const std::string& target, const std::vector<std::string>& files) {
@@ -731,6 +733,12 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             opt.force_includes, opt.nostdinc, opt.compile_flags,
             enable_pch ? &pch_plan : nullptr, max_pchs,
             daemon ? &daemon->vfs_cache : nullptr);
+        if (!vfs_b.macros_in_forced.empty()) {
+            if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] an -include header mentions %s, which not all files define alike\n", vfs_b.macros_in_forced.begin()->c_str());
+            daemon->exact_macros.insert(vfs_b.macros_in_forced.begin(), vfs_b.macros_in_forced.end());
+            if (out_dir_fd >= 0) ::close(out_dir_fd);
+            return RC_NOT_ALIKE;
+        }
         for (const auto& e : vfs_b.option_errors) fprintf(stderr, "hip-cc: error: %s\n", e.c_str());
         for (size_t i = 0; i < all_tu_fids.size(); i++)
             if (all_tu_fids[i] < 0) fprintf(stderr, "hip-cc: error: %s: No such file or directory\n", opt.inputs[i].c_str());
@@ -773,6 +781,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     }
     auto t1 = std::chrono::high_resolution_clock::now();
     tot.host_vfs_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+    if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] Files read (%.2fms)\n", tot.host_vfs_ms);
 
     std::vector<uint32_t> live; // the inputs that exist
     for (uint32_t i = 0; i < (uint32_t)all_tu_fids.size(); i++) if (all_tu_fids[i] >= 0) live.push_back(i);
@@ -1592,8 +1601,9 @@ struct DaemonRequest {
 
 static std::string macro_name(const std::string& define) { return define.substr(0, Predefines::name_len(define)); }
 
-// Commands with the same key can be merged, whatever their other -I directories and the values of their macros.
-static std::string merge_key(const DaemonRequest& r) {
+// Commands with the same key can be merged, whatever their other -I directories and their macros.
+// `exact`: macros that have to be the same, see DaemonState::exact_macros.
+static std::string merge_key(const DaemonRequest& r, const std::set<std::string>& exact) {
     const CliOpts& o = *r.opt;
     if (!o.compile_only || o.asm_out || o.preprocess || o.deps_only || o.profile || o.inputs.size() != 1 || !o.asm_inputs.empty() || !o.link_args.empty() ||
         !o.out_dir.empty() || !o.emit_archive.empty() || !o.units.empty() || o.out_file.empty() || o.inputs[0] == "-") return "";
@@ -1606,18 +1616,20 @@ static std::string merge_key(const DaemonRequest& r) {
     for (const auto* l : {&o.quote_dirs, &o.system_dirs, &o.after_dirs, &o.force_includes}) { add("|"); for (const auto& s : *l) add(s); }
     add(o.inc_dirs.empty() ? "" : o.inc_dirs[0]);
     std::set<std::string> names;
-    for (const auto& d : o.defines) {
-        const std::string n = macro_name(d);
-        if (d.rfind("-U", 0) == 0) add(d);
-        else if (d.compare(n.size(), 1, "(") == 0 || !names.insert(n).second) return ""; // has parameters, or is defined twice
+    for (const auto& d : std::set<std::string>(o.defines.begin(), o.defines.end())) { // the same option twice is fine
+        const bool undef = d.rfind("-U", 0) == 0;
+        const std::string n = macro_name(undef ? d.substr(2) : d);
+        const bool params = !undef && d.compare(n.size(), 1, "(") == 0;
+        if (undef || params || exact.count(n)) add(d);
+        if (!names.insert(n).second) return ""; // the order counts
     }
-    for (const auto& n : names) add(n);
+    if (!exact.count("__KERNEL__")) add(names.count("__KERNEL__") ? "k" : ""); // changes the predefined macros
     return k;
 }
 
 // Compiles files with different -I directories, macro values and outputs as one batch, and answers the requests
 // whose file compiled without a message.
-static void run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemon) {
+static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemon) {
     CliOpts all = *reqs[0]->opt;
     all.inputs.clear();
     all.out_file.clear();
@@ -1626,26 +1638,23 @@ static void run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daem
     all.deps = false;
     all.batch_size = 64;
     if (const char* e = getenv("HIP_CC_UNITS")) all.batch_size = std::max(1, atoi(e));
-    // The directories at the start that all have, and the macros that all give the same value, are shared.
+    // The directories at the start that all have, and the macros that all define alike, are shared.
     size_t common = all.inc_dirs.size();
-    std::map<std::string, std::string> values;
-    std::set<std::string> differ;
+    std::map<std::string, size_t> uses; // of a -D option
     for (const DaemonRequest* r : reqs) {
         const CliOpts& o = *r->opt;
         size_t k = 0;
         while (k < common && k < o.inc_dirs.size() && o.inc_dirs[k] == all.inc_dirs[k]) k++;
         common = k;
-        for (const auto& d : o.defines) {
-            const std::string n = macro_name(d);
-            const auto it = values.emplace(n, d).first;
-            if (d.rfind("-U", 0) != 0 && it->second != d) differ.insert(n);
-        }
+        for (const auto& d : std::set<std::string>(o.defines.begin(), o.defines.end())) uses[d]++;
     }
+    auto shared = [&](const std::string& d) { return uses[d] == reqs.size(); };
     all.inc_dirs.resize(common);
-    all.defines.erase(std::remove_if(all.defines.begin(), all.defines.end(), [&](const std::string& d) { return differ.count(macro_name(d)) != 0; }), all.defines.end());
+    all.defines.erase(std::remove_if(all.defines.begin(), all.defines.end(), [&](const std::string& d) { return !shared(d); }), all.defines.end());
     std::vector<DaemonRequest*> left = reqs;
     std::vector<std::pair<std::string, int32_t>> extra;
-    for (int rc = RC_MORE_HEADERS; rc == RC_MORE_HEADERS && left.size() > 1;) {
+    int rc = RC_MORE_HEADERS;
+    while (rc == RC_MORE_HEADERS && left.size() > 1) {
         CliOpts o = all;
         for (const DaemonRequest* r : left) {
             const CliOpts& c = *r->opt;
@@ -1653,8 +1662,7 @@ static void run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daem
             u.out_file = c.out_file; u.dep_file = c.dep_file; u.dep_targets = c.dep_targets;
             u.deps = c.deps; u.deps_user = c.deps_user; u.deps_phony = c.deps_phony;
             u.vfs.inc_dirs.assign(c.inc_dirs.begin() + (long)common, c.inc_dirs.end());
-            for (const auto& d : c.defines) if (differ.count(macro_name(d))) u.vfs.defines.push_back(d);
-            std::sort(u.vfs.defines.begin(), u.vfs.defines.end());
+            for (const auto& d : std::set<std::string>(c.defines.begin(), c.defines.end())) if (!shared(d)) u.vfs.defines.push_back(d);
             o.inputs.push_back(c.inputs[0]);
             o.units.push_back(std::move(u));
         }
@@ -1667,6 +1675,7 @@ static void run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daem
         rc = run_compile_once(o, &daemon, extra);
         left.erase(std::remove_if(left.begin(), left.end(), [](const DaemonRequest* r) { return r->fd < 0; }), left.end());
     }
+    return rc;
 }
 
 static int run_daemon_server(const std::string& sock_path) {
@@ -1761,9 +1770,16 @@ static int run_daemon_server(const std::string& sock_path) {
         return rc;
     };
 
+    auto lap = [t = std::chrono::steady_clock::now()]() mutable { // milliseconds since the last call
+        const auto now = std::chrono::steady_clock::now();
+        const double ms = std::chrono::duration<double, std::milli>(now - t).count();
+        t = now;
+        return ms;
+    };
     while (true) {
         std::vector<std::unique_ptr<DaemonRequest>> work;
         bool stop;
+        lap();
         {
             std::unique_lock<std::mutex> g(mtx);
             arrived.wait(g, [&] { return !queue.empty(); });
@@ -1776,9 +1792,11 @@ static int run_daemon_server(const std::string& sock_path) {
             while (!queue.empty()) { work.push_back(std::move(queue.front())); queue.pop_front(); }
             stop = stopping;
         }
+        const double wait_ms = lap();
         std::string out_s, err_s;
         // Merge what can be merged. What fails there is done again below, on its own.
         std::map<std::string, std::vector<DaemonRequest*>> groups;
+        auto add_to_group = [&](DaemonRequest* r) { if (const std::string key = merge_key(*r, daemon.exact_macros); !key.empty()) groups[key].push_back(r); };
         for (auto& r : work) {
             if (r->cmd != DCMD_COMPILE || !r->may_merge()) continue;
             run_for(*r, [&] {
@@ -1788,13 +1806,22 @@ static int run_daemon_server(const std::string& sock_path) {
                 if (parse_cli_opts((int)argv.size(), argv.data(), opt)) r->opt = std::make_unique<CliOpts>(std::move(opt));
                 return 0;
             }, out_s, err_s);
-            if (r->opt && out_s.empty() && err_s.empty()) if (const std::string key = merge_key(*r); !key.empty()) groups[key].push_back(r.get());
+            if (r->opt && out_s.empty() && err_s.empty()) add_to_group(r.get());
         }
-        for (auto& g : groups) {
-            if (g.second.size() < 2) continue;
-            run_for(*g.second[0], [&] { GpuLock lock; run_units(g.second, daemon); return 0; }, out_s, err_s);
+        const double parse_ms = lap();
+        size_t num_groups = 0;
+        while (!groups.empty()) {
+            const std::vector<DaemonRequest*> reqs = std::move(groups.begin()->second);
+            groups.erase(groups.begin());
+            if (reqs.size() < 2) continue;
+            const int rc = run_for(*reqs[0], [&] { GpuLock lock; return run_units(reqs, daemon); }, out_s, err_s);
             if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "%s", err_s.c_str());
+            if (rc == RC_NOT_ALIKE) for (DaemonRequest* r : reqs) add_to_group(r);
+            num_groups++;
         }
+        const double merged_ms = lap();
+        auto alone_lap = lap;
+        const size_t alone = (size_t)std::count_if(work.begin(), work.end(), [](const auto& r) { return r->fd >= 0 && r->cmd == DCMD_COMPILE; });
         for (auto& r : work) {
             if (r->fd < 0) continue; // answered
             if (r->cmd == DCMD_STOP) { r->answer(0, "", ""); continue; }
@@ -1806,8 +1833,11 @@ static int run_daemon_server(const std::string& sock_path) {
                 GpuLock lock;
                 return run_compile_and_link(opt, &daemon);
             }, out_s, err_s);
+            if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms alone: %s\n", alone_lap(), r->args.back().c_str());
             r->answer(rc, out_s, err_s);
         }
+        const double alone_ms = lap();
+        if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] waited %.0f ms for %zu commands, options %.0f ms, %zu groups %.0f ms, %zu alone %.0f ms\n", wait_ms, work.size(), parse_ms, num_groups, merged_ms, alone, alone_ms);
         if (stop) break;
     }
 

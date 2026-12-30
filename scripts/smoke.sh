@@ -123,7 +123,15 @@ for i in $(seq 40); do
     printf '#include "big.h"\n#include "own.h"\nint f%d(void){ return (NAME == %d) + (OWN == %d) + (sizeof(__FILE__) == sizeof("f%d.c")) + (__COUNTER__ == 0); }\n' $i $i $((i % 2 + 1)) $i > $d/f$i.c
     protos+="int f$i(void);"; main+="f$i()+"
 done
-echo "$protos ${main}0==160?0:1;}" > $d/main.c
+# Headers that test what is different: the value of a macro, whether there is one, and the same in an -include header
+printf '#include "big.h"\n#if NAME %% 3 == 0\nenum { THIRD = 1 };\n#else\nenum { THIRD = 0 };\n#endif\n#ifdef MAYBE\nenum { HAS = 1 };\n#else\nenum { HAS = 0 };\n#endif\n' > $d/tests.h
+printf '#if NAME == 2\nenum { SECOND = 1 };\n#else\nenum { SECOND = 0 };\n#endif\n' > $d/forced.h
+for i in $(seq 24); do
+    printf '#include "tests.h"\nint g%d(void){ return EQ(THIRD, %d) + EQ(HAS, %d); }\n' $i $((i % 3 == 0)) $((i % 2)) > $d/g$i.c
+    protos+="int g$i(void);"; main+="g$i()+"
+done
+for i in $(seq 4); do printf 'int h%d(void){ return SECOND == %d; }\n' $i $((i == 2)) > $d/h$i.c; protos+="int h$i(void);"; main+="h$i()+"; done
+echo "$protos ${main}0==212?0:1;}" > $d/main.c
 printf '#include "big.h"\nint broken(void) { return undeclared; }\n' > $d/broken.c
 printf '#include "big.h"\n#warning look here\nint warned(void) { return 0; }\n' > $d/warned.c
 client="$(dirname "${HIP_CC:-./build/hip-cc}")/hip-cc-client"; client=$(realpath "$client"); bad=
@@ -132,8 +140,10 @@ printf '#include "big.h"\nvoid bad_asm(void) { __asm__("no_such_instruction"); }
 export HIP_CC_DAEMON_SOCK=$d/sock; HIP_CC_UNITS=8 "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
 for i in $(seq 100); do [ -S $d/sock ] && break; sleep 0.05; done
 (cd $d && for i in $(seq 40); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/f$i.d -c f$i.c -o out/f$i.o > out/f$i.log 2>&1 & done
+ for i in $(seq 24); do m=; [ $((i % 2)) = 1 ] && m=-DMAYBE; timeout 20 "$client" -DNAME=$i $m "-DEQ(a,b)=((a) == (b))" -I$d/own1 -c g$i.c -o out/g$i.o > out/g$i.log 2>&1 & done
+ for i in $(seq 4); do timeout 20 "$client" -DNAME=$i $(for k in 1 2 3 4 5 6 7 8; do echo "-include own$((k % 2 + 1))/own.h"; done) -include forced.h -c h$i.c -o out/h$i.o > out/h$i.log 2>&1 & done
  for i in broken warned bad_asm; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
-(cd $d && timeout 20 "$client" main.c out/f*.o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/f*.log $d/link.log | head -3)"; }
+(cd $d && timeout 20 "$client" main.c out/[fgh]*.o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/[fgh]*.log $d/link.log | head -3)"; }
 for i in $(seq 40); do
     want="$d/own$((i % 2 + 1))/own.h big.h f$i.c out/f$i.o:"; got=$(tr -d '\\\n' < $d/out/f$i.d | xargs -n1 | LC_ALL=C sort | xargs)
     [ "$got" = "$want" ] || { bad=1; echo "FAIL merged: dependencies: $got, want $want"; break; }
@@ -142,7 +152,7 @@ done
 [ "$(cat $d/out/bad_asm.rc)" = 1 ] && grep -q 'no_such_instruction' $d/out/bad_asm.log && [ ! -e $d/out/bad_asm.o ] || { bad=1; echo "FAIL merged: the bad asm: $(cat $d/out/bad_asm.log)"; }
 [ "$(ls $d/out/f*.o | wc -l)" = 40 ] || { bad=1; echo "FAIL merged: $(ls $d/out/f*.o | wc -l) of 40 objects are there"; }
 [ "$(cat $d/out/warned.rc)" = 0 ] && grep -q 'warned.c:2.*look here' $d/out/warned.log || { bad=1; echo "FAIL merged: the warning: $(cat $d/out/warned.log)"; }
-[ -z "$(cat $d/out/f*.log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/f*.log | head -3)"; }
+[ -z "$(cat $d/out/[fgh]*.log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/[fgh]*.log | head -3)"; }
 "$client" --daemon-stop > /dev/null 2>&1; unset HIP_CC_DAEMON_SOCK
 [ -z "$bad" ] && echo "PASS merged" || fail=1
 

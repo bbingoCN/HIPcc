@@ -5,6 +5,7 @@
 #include <string_view>
 #include <vector>
 #include <map>
+#include <set>
 #include <unordered_map>
 #include <unordered_set>
 #include <queue>
@@ -360,7 +361,12 @@ struct DaemonVfsSnapshot {
 // What one file of a merged batch has for itself, see UnitOpts in main.hip.
 struct VfsUnit {
     std::vector<std::string> inc_dirs; // after the -I directories that all share
-    std::vector<std::string> defines;  // -D options, for names that all files define
+    std::vector<std::string> defines;  // -D options, sorted: those that not all files have
+    std::string names() const {        // of these macros
+        std::string r;
+        for (const auto& d : defines) r += d.substr(0, Predefines::name_len(d)) + '\n';
+        return r;
+    }
 };
 
 struct HostVfsBuilder {
@@ -370,6 +376,7 @@ struct HostVfsBuilder {
     std::vector<std::string> quote_dirs, system_dirs, after_dirs; // -iquote, -isystem, -idirafter
     std::vector<std::pair<std::string, int32_t>> extra_files;     // see find_unloaded()
     std::vector<VfsUnit> units; // one for each file, or none; set before build_host()
+    std::set<std::string> macros_in_forced; // set by build_host() when the units can't be merged, see own_macros_in_forced()
     // The inc_dirs [own_lo, own_hi) are those of the units. A unit has a range of them, here by file id.
     int own_lo = 0, own_hi = 0;
     std::unordered_map<int32_t, std::pair<int, int>> own_range;
@@ -1166,6 +1173,29 @@ struct HostVfsBuilder {
             ::closedir(d);
         }, 4);
     }
+    // The macros that only some units have, or that differ, and that the -include headers mention. These headers are
+    // compiled once for all units, before the macros of a unit are known.
+    std::set<std::string> own_macros_in_forced(const std::vector<int32_t>& force_fids) const {
+        std::set<std::string> found;
+        std::unordered_set<std::string> names;
+        for (const VfsUnit& u : units) for (const auto& d : u.defines) names.insert(d.substr(0, Predefines::name_len(d)));
+        std::unordered_set<int32_t> seen;
+        std::vector<int32_t> todo = force_fids;
+        while (!names.empty() && !todo.empty()) {
+            const int32_t f = todo.back(); todo.pop_back();
+            if (f < 0 || !seen.insert(f).second) continue;
+            const FilePayload& pl = payloads[(size_t)f];
+            const char* s = pl.ptr ? pl.ptr : pl.virt_bytes.data();
+            for (size_t i = 0; i < pl.len;) {
+                const size_t from = i;
+                while (i < pl.len && src_is_name(s[i])) i++;
+                if (i > from && names.count(std::string(s + from, i - from))) found.insert(std::string(s + from, i - from));
+                if (i == from) i++;
+            }
+            for (int32_t g : file_direct_incs[(size_t)f]) todo.push_back(g);
+        }
+        return found;
+    }
     // A unit is a file in memory that defines its macros and includes the C file.
     void add_unit_files(const std::vector<std::string>& tu_paths, const std::vector<std::pair<int, int>>& ranges, std::vector<int32_t>& ids) {
         std::unordered_map<int32_t, int> uses;
@@ -1470,10 +1500,17 @@ struct HostVfsBuilder {
         nodes[0].hdr = -1; nodes[0].parent = 0; nodes[0].bytes = 0;
         nodes[0].closure.assign((nf + 63u) / 64u, 0);
         add_closure(nodes[0], force_fids, false); // -include files come first and are shared separately
+        // Units share a header only with those that define the same macros, because it can ask whether there is one.
+        std::map<std::string, uint32_t> starts;
 
         for (uint32_t t = 0; t < nt; t++) {
             uint32_t cur = 0;
             if (tu_fids[t] < 0) continue;
+            if (!units.empty()) {
+                const auto [it, is_new] = starts.emplace(units[t].names(), (uint32_t)nodes.size());
+                if (is_new) { nodes.push_back(nodes[0]); nodes.back().kids.clear(); }
+                cur = it->second;
+            }
             for (int32_t h : file_leading_incs[tu_fids[t]]) {
                 // The file still includes the header itself, so its include guard has to skip it.
                 if (files[h].guard_hash == 0) break;
@@ -1502,7 +1539,7 @@ struct HostVfsBuilder {
             uint64_t best_gain = 0;
             for (uint32_t i = 1; i < (uint32_t)nodes.size(); i++) {
                 const Node& n = nodes[i];
-                if (n.tus.size() < 3 || n.bytes < min_bytes || n.bytes > max_bytes) continue;
+                if (n.hdr < 0 || n.tus.size() < 3 || n.bytes < min_bytes || n.bytes > max_bytes) continue;
                 uint64_t gain = 0;
                 for (uint32_t t : n.tus) if (n.bytes > tu_saved[t]) gain += n.bytes - tu_saved[t];
                 if (gain > best_gain) { best_gain = gain; best = i; }
@@ -1510,7 +1547,7 @@ struct HostVfsBuilder {
             if (best == 0 || best_gain < min_gain) break;
 
             std::vector<int32_t> seq;
-            for (uint32_t i = best; i != 0; i = nodes[i].parent) seq.push_back(nodes[i].hdr);
+            for (uint32_t i = best; nodes[i].hdr >= 0; i = nodes[i].parent) seq.push_back(nodes[i].hdr);
             std::reverse(seq.begin(), seq.end());
 
             const int8_t pid = (int8_t)plan.anchor_fids.size();
@@ -1522,6 +1559,18 @@ struct HostVfsBuilder {
                 cnt++;
             }
             std::string vsrc, names;
+            std::map<std::string, std::string> values; // what the units give their macros, if they agree
+            for (uint32_t t = 0; t < nt && !units.empty(); t++) {
+                if (plan.tu_pch_id[t] != pid) continue;
+                for (const auto& d : units[t].defines) {
+                    const std::string name = d.substr(0, Predefines::name_len(d));
+                    const auto it = values.emplace(name, d).first;
+                    if (it->second != d) it->second = name + "=" + UNIT_MARK_VALUE;
+                }
+            }
+            Predefines macros;
+            for (const auto& v : values) macros.apply(v.second);
+            vsrc = macros.source();
             for (int32_t h : seq) {
                 std::string path(paths_buf.c_str() + files[h].path_off, files[h].path_len);
                 vsrc += "#include \"" + path + "\"\n";
@@ -1705,7 +1754,6 @@ struct HostVfsBuilder {
             const std::string err = pre.apply(def);
             if (!err.empty()) option_errors.push_back(err);
         }
-        if (!units.empty()) for (const auto& d : units[0].defines) pre.apply(d.substr(0, Predefines::name_len(d)) + "=" + UNIT_MARK);
         predefs = pre.source();
         pre.undef("__TIME__");
         predefs_sig = pre.source();
@@ -1763,6 +1811,7 @@ struct HostVfsBuilder {
             if (display_names[(size_t)fid].empty()) display_names[(size_t)fid] = name;
             built_force_fids.push_back(fid);
         }
+        const std::vector<int32_t> forced = built_force_fids;
         if (built_force_fids.size() > 8) { // GpuVfs has room for 8, so one file includes them all
             std::string all;
             for (int32_t f : built_force_fids) all += "#include \"" + std::string(paths_buf.data() + files[f].path_off, files[f].path_len) + "\"\n";
@@ -1784,6 +1833,10 @@ struct HostVfsBuilder {
         }
 
         close_inc_dir_fds();
+        if (!units.empty()) {
+            macros_in_forced = own_macros_in_forced(forced);
+            if (!macros_in_forced.empty()) return tu_file_ids; // these units can't be merged
+        }
         for (size_t i = 0; i < units.size(); i++) if (c_files[i] >= 0) { // the unit's file starts with what the C file starts with
             file_leading_incs[(size_t)tu_file_ids[i]] = file_leading_incs[(size_t)c_files[i]];
             file_direct_incs[(size_t)tu_file_ids[i]] = {c_files[i]};
