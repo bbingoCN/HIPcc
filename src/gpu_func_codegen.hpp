@@ -2615,7 +2615,10 @@ struct FuncCompilerT {
                     if ((int)i < nargs && arg_s[i] < arg_e[i]) {
                         int64_t cv = 0;
                         uint32_t gsid = 0; int64_t gadd = 0;
-                        if (!ty_is_agg(pt) && is_range_const_bool(arg_s[i], arg_e[i], cv)) {
+                        if (!ty_is_agg(pt) && !ty_is_float(pt) && is_range_const_bool(arg_s[i], arg_e[i], cv)) {
+                            int64_t typed = cv;
+                            if (typed_const_value(arg_s[i], arg_e[i], typed)) cv = typed;
+                            cv = const_as_type(cv, pt);
                             a.mov_ri64(RAX, (uint64_t)cv);
                             emit_store(pr.type_id, RBP, pslot[i]);
                             pknown[i] = 1;
@@ -7344,7 +7347,13 @@ struct FuncCompilerT {
             else puts_i(tu_str_ptr(*env, cur.src, s.name_off), s.name_len);
         };
 
-        uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
+        const uint32_t seq = asm_seq++;
+        uint32_t uniq_id = func_sym_id * 1024u + seq;
+        // An asm goto that leaves something to do jumps to a place of its own first, see step 12.
+        bool detour = false;
+        for (int i = 0; i < n_ops && is_goto; i++) detour = detour || (ops[i].is_output && ops[i].kind != 1 && ops[i].kind != 2 && !ops[i].is_reg_var) || ops[i].kind == 9;
+        if (is_goto) for (int r = 0; r < 5; r++) detour = detour || csave_slot[r] != 0;
+        auto detour_id = [&](int i) { return 0x40000000u | (seq * (uint32_t)MAX_ASM_OPS + (uint32_t)i); }; // as label_id(), but no label of the program has it
         uint32_t long_off = UINT32_MAX; // place of a text that is too long for the buffer
         for (;;) {
         uint32_t ti = 0;
@@ -7432,7 +7441,7 @@ struct FuncCompilerT {
             if (op.kind == 6 || mod == 'l') {
                 // C goto label: .Lclbl_<func_sym_id>[_i<inline_id>]_<name>
                 put_cstr(".Lclbl_"); put_i64((int64_t)func_sym_id);
-                const uint32_t lid = label_id(fnv1a_hash(cur.src + op.lbl_off, op.lbl_len));
+                const uint32_t lid = detour ? detour_id(op_idx) : label_id(fnv1a_hash(cur.src + op.lbl_off, op.lbl_len));
                 if (lid > 0) { put_cstr("_i"); put_i64((int64_t)lid); }
                 putc_i('_');
                 puts_i(cur.src + op.lbl_off, op.lbl_len);
@@ -7793,13 +7802,15 @@ struct FuncCompilerT {
                 a.inline_asm(aoff, ipos, inputs);
             }
         }
+        uint32_t edge_of[MAX_ASM_OPS];
         for (int i = 0; i < n_ops; i++) {
             if (asm_syms >> i & 1u) a.asm_sym(ops[i].sym_id);
             if (ops[i].kind != 6 || !optimizing()) continue;
-            const uint32_t edge = a.asm_edge();
-            add_goto({ops[i].name_hash, tag_cur_off(ops[i].lbl_off), ops[i].lbl_len, edge, label_id(ops[i].name_hash)});
+            const uint32_t edge = edge_of[i] = a.asm_edge();
+            if (!detour) add_goto({ops[i].name_hash, tag_cur_off(ops[i].lbl_off), ops[i].lbl_len, edge, label_id(ops[i].name_hash)});
         }
 
+        auto after_asm = [&]() {
         // 8. Capture `=@cc*` flag outputs IMMEDIATELY (before any instruction can modify EFLAGS!)
         for (int i = 0; i < n_ops; i++) {
             const AsmOp& op = ops[i];
@@ -7829,7 +7840,7 @@ struct FuncCompilerT {
                 x87_store80(RAX);
             }
         }
-        for (; x87_left > 0u; x87_left--) x87_drop();
+        for (uint32_t k = 0; k < x87_left; k++) x87_drop();
 
         // 10. Restore callee-saved registers!
         for (int r = 0; r < 5; r++) {
@@ -7849,6 +7860,22 @@ struct FuncCompilerT {
                 a.mov_rm64(RCX, RBP, op.addr_slot);
                 emit_store(op.expr_tid, RCX, 0, op.addr_space);
             }
+        }
+        };
+        after_asm();
+
+        // 12. The same for each label that the asm can jump to, before going on there
+        if (detour) {
+            const uint32_t past = a.jmp_rel32();
+            for (int i = 0; i < n_ops; i++) {
+                if (ops[i].kind != 6) continue;
+                if (optimizing()) a.patch_branch(edge_of[i], a.pos);
+                a.clabel(tag_cur_off(ops[i].lbl_off), ops[i].lbl_len, detour_id(i));
+                after_asm();
+                const uint32_t jp = a.jmp_rel32();
+                add_goto({ops[i].name_hash, tag_cur_off(ops[i].lbl_off), ops[i].lbl_len, jp, label_id(ops[i].name_hash)});
+            }
+            a.patch_branch(past, a.pos);
         }
 
         cur = saved_cur;
