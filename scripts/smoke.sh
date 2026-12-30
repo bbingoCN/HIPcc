@@ -131,19 +131,36 @@ for i in $(seq 24); do
     protos+="int g$i(void);"; main+="g$i()+"
 done
 for i in $(seq 4); do printf 'int h%d(void){ return SECOND == %d; }\n' $i $((i == 2)) > $d/h$i.c; protos+="int h$i(void);"; main+="h$i()+"; done
-echo "$protos ${main}0==212?0:1;}" > $d/main.c
+# Assembly files are preprocessed together, too. Two of them have something to say.
+for i in $(seq 6); do
+    printf '#include "own.h"\n#ifdef __ASSEMBLER__\n.globl s%d\ns%d: mov $(NAME == %d && OWN == %d), %%eax\n ret # it'"'"'s a comment\n#endif\n.section .note.GNU-stack,"",@progbits\n' $i $i $i $((i % 2 + 1)) > $d/s$i.S
+    protos+="int s$i(void);"; main+="s$i()+"
+done
+printf '#include "own.h"\nmov %%eax, %%eax\nno_such_instruction\n' > $d/broken_as.S
+printf '#include "own.h"\n#warning look here\nnop\n' > $d/warned_as.S
+echo "$protos ${main}0==218?0:1;}" > $d/main.c
 printf '#include "big.h"\nint broken(void) { return undeclared; }\n' > $d/broken.c
 printf '#include "big.h"\n#warning look here\nint warned(void) { return 0; }\n' > $d/warned.c
 client="$(dirname "${HIP_CC:-./build/hip-cc}")/hip-cc-client"; client=$(realpath "$client"); bad=
 printf '#include "big.h"\nvoid bad_asm(void) { __asm__("no_such_instruction"); }\n' > $d/bad_asm.c
+# A header for both, in which a `$` is part of a name in C, but not in assembly
+printf '#define SEVEN 7\n#ifdef __ASSEMBLER__\n.macro seven\n mov $SEVEN, %%eax\n.endm\n#else\nstatic int seven(void) { int v; __asm__("mov $7, %%0" : "=r"(v)); return v; }\n#endif\n' > $d/both.h
+printf '#include "both.h"\nint in_c(void) { return seven() == 7; }\n' > $d/both_c.c
+printf '#include "both.h"\n.globl in_as\nin_as: seven\n ret\n.section .note.GNU-stack,"",@progbits\n' > $d/both_as.S
+echo 'int in_c(void), in_as(void); int main(void) { return !(in_c() && in_as() == 7); }' > $d/both_main.c
 # Small batches, so that some files are done when another one turns out to be broken
 export HIP_CC_DAEMON_SOCK=$d/sock; HIP_CC_UNITS=8 "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
 for i in $(seq 100); do [ -S $d/sock ] && break; sleep 0.05; done
 (cd $d && for i in $(seq 40); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/f$i.d -c f$i.c -o out/f$i.o > out/f$i.log 2>&1 & done
  for i in $(seq 24); do m=; [ $((i % 2)) = 1 ] && m=-DMAYBE; timeout 20 "$client" -DNAME=$i $m "-DEQ(a,b)=((a) == (b))" -I$d/own1 -c g$i.c -o out/g$i.o > out/g$i.log 2>&1 & done
  for i in $(seq 4); do timeout 20 "$client" -DNAME=$i $(for k in 1 2 3 4 5 6 7 8; do echo "-include own$((k % 2 + 1))/own.h"; done) -include forced.h -c h$i.c -o out/h$i.o > out/h$i.log 2>&1 & done
+ for i in $(seq 6); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/s$i.d -c s$i.S -o out/s$i.o > out/s$i.log 2>&1 & done
+ for i in broken_as warned_as; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.S -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done
  for i in broken warned bad_asm; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
-(cd $d && timeout 20 "$client" main.c out/[fgh]*.o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/[fgh]*.log $d/link.log | head -3)"; }
+(cd $d && timeout 20 "$client" main.c out/[fgh]*.o out/s[1-6].o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/[fghs]*.log $d/link.log | head -3)"; }
+[ "$(cat $d/out/broken_as.rc)" = 1 ] && grep -q 'broken_as.S:3.*no_such_instruction' $d/out/broken_as.log && [ ! -e $d/out/broken_as.o ] || { bad=1; echo "FAIL merged: the broken assembly: $(cat $d/out/broken_as.log)"; }
+[ "$(cat $d/out/warned_as.rc)" = 0 ] && grep -q 'warned_as.S:2.*look here' $d/out/warned_as.log && [ -s $d/out/warned_as.o ] || { bad=1; echo "FAIL merged: the assembly with a warning: $(cat $d/out/warned_as.log)"; }
+[ "$(tr -d '\\\n' < $d/out/s1.d | xargs -n1 | LC_ALL=C sort | xargs)" = "$d/own2/own.h out/s1.o: s1.S" ] || { bad=1; echo "FAIL merged: dependencies of assembly: $(cat $d/out/s1.d)"; }
 for i in $(seq 40); do
     want="$d/own$((i % 2 + 1))/own.h big.h f$i.c out/f$i.o:"; got=$(tr -d '\\\n' < $d/out/f$i.d | xargs -n1 | LC_ALL=C sort | xargs)
     [ "$got" = "$want" ] || { bad=1; echo "FAIL merged: dependencies: $got, want $want"; break; }
@@ -152,7 +169,13 @@ done
 [ "$(cat $d/out/bad_asm.rc)" = 1 ] && grep -q 'no_such_instruction' $d/out/bad_asm.log && [ ! -e $d/out/bad_asm.o ] || { bad=1; echo "FAIL merged: the bad asm: $(cat $d/out/bad_asm.log)"; }
 [ "$(ls $d/out/f*.o | wc -l)" = 40 ] || { bad=1; echo "FAIL merged: $(ls $d/out/f*.o | wc -l) of 40 objects are there"; }
 [ "$(cat $d/out/warned.rc)" = 0 ] && grep -q 'warned.c:2.*look here' $d/out/warned.log || { bad=1; echo "FAIL merged: the warning: $(cat $d/out/warned.log)"; }
-[ -z "$(cat $d/out/[fgh]*.log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/[fgh]*.log | head -3)"; }
+[ -z "$(cat $d/out/[fgh]*.log $d/out/s[1-6].log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/[fgh]*.log | head -3)"; }
+for order in "c.c as.S" "as.S c.c"; do
+    rm -f $d/out/both*; (cd $d; for f in $order $order; do timeout 20 "$client" -c both_$f -o out/both_${f%.*}.o; done; "$client" both_main.c out/both_c.o out/both_as.o -o both && ./both) > $d/both.log 2>&1 || { bad=1; echo "FAIL merged: a header for C and assembly, $order: $(tail -2 $d/both.log)"; }
+done
+# Trigraphs are only replaced with some of the options.
+printf '#define SHARP "?\077="\n' > $d/tri.h; printf '#include "tri.h"\nint main(void) { return sizeof(SHARP) - 1; }\n' > $d/tri.c
+for want in "gnu17 3" "c99 1" "gnu17 3"; do (cd $d; timeout 20 "$client" -std=${want% *} tri.c -o tri > tri.log 2>&1; ./tri; [ $? = ${want#* } ]) || { bad=1; echo "FAIL merged: trigraphs with -std=${want% *}"; }; done
 "$client" --daemon-stop > /dev/null 2>&1; unset HIP_CC_DAEMON_SOCK
 [ -z "$bad" ] && echo "PASS merged" || fail=1
 

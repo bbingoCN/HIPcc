@@ -560,6 +560,7 @@ static void write_all_parallel(const WriteJob& j, bool& err) {
 // Core Compilation Driver (works identically in Cold-Start AND Daemon Mode!)
 // ============================================================
 static constexpr int RC_MORE_HEADERS = -1000;
+static constexpr uint32_t RC_WITHOUT_DAEMON = 0x44495245u; // the client runs hip-cc itself, see client.c
 static constexpr int RC_NOT_ALIKE = -1001; // these units can't be merged; DaemonState::exact_macros has more names now
 
 // Make rules for one file (-MD and its relatives).
@@ -1613,15 +1614,18 @@ struct DaemonRequest {
         ::close(fd);
         fd = -1;
     }
-    // `-c` of one C file. The rest is up to merge_key().
+    // `-c` of one C or .S file. The rest is up to merge_key().
     bool may_merge() const {
         bool c = false;
         int files = 0;
         for (size_t i = 1; i < args.size(); i++) {
             c = c || args[i] == "-c";
-            files += has_suffix(args[i], ".c") && args[i][0] != '-';
+            files += (has_suffix(args[i], ".c") || has_suffix(args[i], ".S")) && args[i][0] != '-';
         }
         return c && files == 1;
+    }
+    bool is_assembly() const {
+        return std::any_of(args.begin() + 1, args.end(), [](const std::string& a) { return has_suffix(a, ".S") && a[0] != '-'; });
     }
 };
 
@@ -1631,12 +1635,12 @@ static std::string macro_name(const std::string& define) { return define.substr(
 // `exact`: macros that have to be the same, see DaemonState::exact_macros.
 static std::string merge_key(const DaemonRequest& r, const std::set<std::string>& exact) {
     const CliOpts& o = *r.opt;
-    if (!o.compile_only || o.asm_out || o.preprocess || o.deps_only || o.profile || o.inputs.size() != 1 || !o.asm_inputs.empty() || !o.link_args.empty() ||
-        !o.out_dir.empty() || !o.emit_archive.empty() || !o.units.empty() || o.out_file.empty() || o.inputs[0] == "-") return "";
+    if (!o.compile_only || o.asm_out || o.preprocess || o.deps_only || o.profile || o.inputs.size() + o.asm_inputs.size() != 1 || !o.link_args.empty() ||
+        !o.out_dir.empty() || !o.emit_archive.empty() || !o.units.empty() || o.out_file.empty() || (!o.inputs.empty() && o.inputs[0] == "-")) return "";
     std::string k = r.cwd;
     auto add = [&](const std::string& s) { k += '\0'; k += s; };
     for (const auto& e : r.envs) { add(e.first); add(e.second); }
-    add(std::to_string(o.compile_flags)); add(std::to_string(o.lang.version)); add(o.builtin_inc);
+    add(o.asm_inputs.empty() ? "C" : "S"); add(std::to_string(o.compile_flags)); add(std::to_string(o.lang.version)); add(o.builtin_inc);
     for (int v : {(int)o.lang.strict, (int)o.lang.freestanding, (int)o.lang.trigraphs, o.lang.pic, o.lang.pie, (int)o.lang.m32, (int)o.nostdinc}) add(std::to_string(v));
     for (const auto& m : o.prefix_maps) { add(m.first); add(m.second); }
     for (const auto* l : {&o.quote_dirs, &o.system_dirs, &o.after_dirs, &o.force_includes}) { add("|"); for (const auto& s : *l) add(s); }
@@ -1653,11 +1657,15 @@ static std::string merge_key(const DaemonRequest& r, const std::set<std::string>
     return k;
 }
 
+static bool assemble(const std::string& text, const std::string& path, const CliOpts& opt, const std::string& obj, std::vector<std::string>& messages);
+
 // Compiles files with different -I directories, macro values and outputs as one batch, and answers the requests
-// whose file compiled without a message.
+// whose file compiled without a message. .S files are only preprocessed by the GPU; the processor assembles them.
 static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemon) {
     CliOpts all = *reqs[0]->opt;
+    const bool assembly = !all.asm_inputs.empty();
     all.inputs.clear();
+    all.asm_inputs.clear();
     all.out_file.clear();
     all.dep_file.clear();
     all.dep_targets.clear();
@@ -1677,10 +1685,16 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
     auto shared = [&](const std::string& d) { return uses[d] == reqs.size(); };
     all.inc_dirs.resize(common);
     all.defines.erase(std::remove_if(all.defines.begin(), all.defines.end(), [&](const std::string& d) { return !shared(d); }), all.defines.end());
+    if (assembly) {
+        all.preprocess = all.lang.assembler = true;
+        all.no_markers = all.dump_macros = false;
+        all.defines.insert(all.defines.begin(), "__ASSEMBLER__");
+    }
     std::vector<DaemonRequest*> left = reqs;
     std::vector<std::pair<std::string, int32_t>> extra;
     int rc = RC_MORE_HEADERS;
-    while (rc == RC_MORE_HEADERS && left.size() > 1) {
+    while (rc == RC_MORE_HEADERS && left.size() > (assembly ? 0u : 1u)) {
+        std::vector<std::string> text(left.size());
         CliOpts o = all;
         for (const DaemonRequest* r : left) {
             const CliOpts& c = *r->opt;
@@ -1689,9 +1703,10 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             u.deps = c.deps; u.deps_user = c.deps_user; u.deps_phony = c.deps_phony;
             u.vfs.inc_dirs.assign(c.inc_dirs.begin() + (long)common, c.inc_dirs.end());
             for (const auto& d : std::set<std::string>(c.defines.begin(), c.defines.end())) if (!shared(d)) u.vfs.defines.push_back(d);
-            o.inputs.push_back(c.inputs[0]);
+            o.inputs.push_back(assembly ? c.asm_inputs[0].first : c.inputs[0]);
             o.units.push_back(std::move(u));
         }
+        if (assembly) o.asm_text = &text;
         o.unit_done = [&](uint32_t i, bool ok) { if (ok) left[i]->answer(0, "", ""); };
         if (getenv("HIP_CC_TRACE")) {
             fprintf(stderr, "[TRACE-UNITS]");
@@ -1699,6 +1714,11 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             fprintf(stderr, "\n");
         }
         rc = run_compile_once(o, &daemon, extra);
+        if (assembly && rc != RC_MORE_HEADERS) global_vfs_pool().parallel_for(left.size(), [&](size_t i) {
+            std::vector<std::string> messages;
+            const CliOpts& c = *left[i]->opt;
+            if (!text[i].empty() && assemble(text[i], c.asm_inputs[0].first, c, c.out_file, messages) && messages.empty()) left[i]->answer(0, "", "");
+        }, 1);
         left.erase(std::remove_if(left.begin(), left.end(), [](const DaemonRequest* r) { return r->fd < 0; }), left.end());
     }
     return rc;
@@ -1844,7 +1864,7 @@ static int run_daemon_server(const std::string& sock_path) {
         while (!groups.empty()) {
             const std::vector<DaemonRequest*> reqs = std::move(groups.begin()->second);
             groups.erase(groups.begin());
-            if (reqs.size() < 2) continue;
+            if (reqs.size() < 2 && !reqs[0]->is_assembly()) continue;
             const int rc = run_for(*reqs[0], [&] { GpuLock lock; return run_units(reqs, daemon); }, out_s, err_s);
             if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "%s", err_s.c_str());
             if (rc == RC_NOT_ALIKE) for (DaemonRequest* r : reqs) add_to_group(r);
@@ -1856,6 +1876,7 @@ static int run_daemon_server(const std::string& sock_path) {
         for (auto& r : work) {
             if (r->fd < 0) continue; // answered
             if (r->cmd == DCMD_STOP) { r->answer(0, "", ""); continue; }
+            if (r->is_assembly()) { r->answer((int)RC_WITHOUT_DAEMON, "", ""); continue; }
             std::vector<char*> cargv;
             for (auto& a : r->args) cargv.push_back(&a[0]);
             const int rc = run_for(*r, [&] {
@@ -1878,6 +1899,20 @@ static int run_daemon_server(const std::string& sock_path) {
 }
 
 static std::atomic<uint64_t> as_seq{0};
+
+// Assembles the text of a file. False if that fails, and the last message says why.
+static bool assemble(const std::string& text, const std::string& path, const CliOpts& opt, const std::string& obj, std::vector<std::string>& messages) {
+    x86as::Assembler as;
+    as.include_dirs = opt.inc_dirs;
+    if (opt.lang.m32) as.start32();
+    std::vector<uint8_t> out;
+    std::string err;
+    if (!(as.source(text, path) && as.finish(out))) err = as.error;
+    else if (!write_text_file(obj, std::string(out.begin(), out.end()))) err = obj + ": error: can't write this file";
+    messages.insert(messages.end(), as.warnings.begin(), as.warnings.end());
+    if (!err.empty()) messages.push_back(err);
+    return err.empty();
+}
 
 // Assembles the .s and .S files. The GPU preprocesses all .S files as one batch; assembling is up to host threads.
 static int run_assemble(const CliOpts& opt, DaemonState* daemon, const std::vector<std::string>& objs) {
@@ -1910,22 +1945,17 @@ static int run_assemble(const CliOpts& opt, DaemonState* daemon, const std::vect
     auto work = [&]() {
         for (size_t i; (i = next.fetch_add(1)) < n;) {
             const std::string& path = opt.asm_inputs[i].first;
-            std::string err;
-            x86as::Assembler as;
-            as.include_dirs = opt.inc_dirs;
-            if (opt.lang.m32) as.start32();
-            std::vector<uint8_t> obj;
+            std::vector<std::string> messages;
+            bool readable = true;
             if (!opt.asm_inputs[i].second) {
                 std::ifstream f(path, std::ios::binary);
-                if (!f) err = path + ": error: can't read this file";
+                readable = (bool)f;
+                if (!f) messages.push_back(path + ": error: can't read this file");
                 text[i].assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
             }
-            if (err.empty() && !(as.source(text[i], path) && as.finish(obj))) err = as.error;
-            if (err.empty() && !write_text_file(objs[i], std::string(obj.begin(), obj.end()))) err = objs[i] + ": error: can't write this file";
-            if (!err.empty()) { ok = false; ::unlink(objs[i].c_str()); }
+            if (!readable || !assemble(text[i], path, opt, objs[i], messages)) { ok = false; ::unlink(objs[i].c_str()); }
             std::lock_guard<std::mutex> g(msg);
-            for (const auto& w : as.warnings) fprintf(stderr, "%s\n", w.c_str());
-            if (!err.empty()) fprintf(stderr, "%s\n", err.c_str());
+            for (const auto& m : messages) fprintf(stderr, "%s\n", m.c_str());
         }
     };
     std::vector<std::thread> ths;

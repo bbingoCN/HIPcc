@@ -13,6 +13,7 @@
 #define DAEMON_MAGIC 0x47505543u /* "GPUC" */
 #define DCMD_COMPILE 1u
 #define DCMD_STOP    2u
+#define RC_WITHOUT_DAEMON 0x44495245u /* the answer to a .S file with a message: this process compiles it again and shows it */
 
 static const char *const ENV_KEYS[] = {
     "HIP_CC_TRACE",
@@ -159,6 +160,16 @@ static int resolve_daemon_exe(char *out, size_t out_sz) {
     return 1;
 }
 
+// Runs hip-cc in place of this process. Returns if there is none.
+static void run_directly(char **argv) {
+    static char exe[4096];
+    if (!resolve_daemon_exe(exe, sizeof(exe))) return;
+    argv[0] = exe;
+    execv(exe, argv);
+    fprintf(stderr, "hip-cc-client: cannot start %s\n", exe);
+    _exit(1);
+}
+
 int main(int argc, char **argv) {
     int stop_cmd = 0;
     const char *sock_path = NULL;
@@ -171,20 +182,18 @@ int main(int argc, char **argv) {
             sock_path = argv[++i];
         }
     }
-    // Standard input stays here, and the daemon's cached headers don't fit assembly: these go without it.
-    int direct = 0;
+    // Standard input stays here, and assembly, too, except for the usual `-c file.S`: the daemon preprocesses all of those that
+    // wait as one batch. Its cached headers don't fit assembly.
+    int direct = 0, assembly = 0, compile_only = 0;
     for (int i = 1; i < argc; i++) {
         size_t n = strlen(argv[i]);
-        if (strcmp(argv[i], "-") == 0 || (n > 2 && argv[i][0] != '-' && (strcmp(argv[i] + n - 2, ".s") == 0 || strcmp(argv[i] + n - 2, ".S") == 0)) ||
+        if (strcmp(argv[i], "-c") == 0) compile_only = 1;
+        if (n > 2 && argv[i][0] != '-' && strcmp(argv[i] + n - 2, ".S") == 0) assembly = 1;
+        if (strcmp(argv[i], "-") == 0 || (n > 2 && argv[i][0] != '-' && strcmp(argv[i] + n - 2, ".s") == 0) ||
             strncmp(argv[i], "assembler", 9) == 0 || strncmp(argv[i], "-xassembler", 11) == 0) direct = 1;
     }
-    char direct_exe[4096];
-    if (direct && !stop_cmd && resolve_daemon_exe(direct_exe, sizeof(direct_exe))) {
-        argv[0] = direct_exe;
-        execv(direct_exe, argv);
-        fprintf(stderr, "hip-cc-client: cannot start %s\n", direct_exe);
-        _exit(1);
-    }
+    if (assembly && !compile_only) direct = 1;
+    if (direct && !stop_cmd) run_directly(argv);
     if (!sock_path) {
         const char *env_s = getenv("HIP_CC_DAEMON_SOCK");
         if (env_s && env_s[0]) {
@@ -289,5 +298,6 @@ int main(int argc, char **argv) {
         _exit(1);
     }
     close(fd);
+    if (rc_u == RC_WITHOUT_DAEMON) run_directly(argv);
     _exit((int)(int32_t)rc_u);
 }

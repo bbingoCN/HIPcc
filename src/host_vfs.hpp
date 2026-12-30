@@ -723,6 +723,13 @@ struct HostVfsBuilder {
     LangOpts lang; // set before build_host()
     std::vector<std::pair<std::string, std::string>> prefix_maps; // -fmacro-prefix-map=OLD=NEW, for __FILE__; set before build_host()
 
+    // The daemon keeps files as prepare_source() left them, which depends on these options.
+    std::string cache_key(const std::string& path) const {
+        std::string k = path;
+        if (lang.assembler || lang.trigraphs) { k += '\0'; k += lang.assembler ? 'S' : 'C'; k += lang.trigraphs ? '?' : ' '; }
+        return k;
+    }
+
     // Scans a file that has `rd` bytes and room for two more, and rewrites it if it has to be.
     void prepare_source(RawByteVec& buf, size_t& rd, std::vector<VfsIncReq>& incs) const {
         if (lang.assembler) std::replace(buf.data(), buf.data() + rd, '$', ASM_DOLLAR);
@@ -916,7 +923,7 @@ struct HostVfsBuilder {
 
         if (daemon_cache) {
             // Fast 100%-sound positive cache check FIRST (avoids wasted negative-map lookup on cache hits!)
-            auto cf = daemon_cache->find_file(np);
+            auto cf = daemon_cache->find_file(cache_key(np));
             if (cf) {
                 struct stat st{};
                 int sr = (dir_fd >= 0 && rel_name) ? ::fstatat(dir_fd, rel_name, &st, 0) : ::stat(np.c_str(), &st);
@@ -991,7 +998,7 @@ struct HostVfsBuilder {
             cf->g_name = std::move(g_name);
             cf->guard_checked = detect_guard;
             cf->incs = std::move(incs);
-            daemon_cache->put_file(np, cf);
+            daemon_cache->put_file(cache_key(np), cf);
             rf.cached = std::move(cf);
         } else {
             rf.data = std::move(buf);
