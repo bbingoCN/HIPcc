@@ -15,10 +15,15 @@ GCC `-O2` vs HIPcc daemon, compile time without linking:
 | zstd 1.5.6 | 32 | 7,268 ms | **73 ms** | 99× |
 | mbedTLS 2.28.9 | 96 | 1,758 ms | **121 ms** | 14× |
 | SQLite 3.47.2 | 2 | 23,459 ms | **131 ms** | 179× |
+| tmux 3.8a | 157 | 4,964 ms | **466 ms** | 11× |
+| curl 8.24.0 | 238 | 4,601 ms | **1,392 ms** | 3.3× |
+| waytator 1.8.0 | 101 | 6,699 ms | **1,975 ms** | 3.4× |
 
 Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 5600G using all 12 threads. The daemon was already warm.
 
-HIPcc optimizes far less than `-O2`, so the programs it produces run slower than GCC's. All five give the same test output as their GCC builds.
+curl and waytator gain less because they include large headers and need several calls with different options. Each call has a fixed cost, and a single file's headers can't be spread over the GPU as well as many files can.
+
+HIPcc optimizes far less than `-O2`, so the programs it produces run slower than GCC's. All of them pass the same tests as their GCC builds.
 
 ## Install
 
@@ -64,7 +69,8 @@ Object files can differ between two runs in where strings and static data are pl
 ```bash
 make test
 ./scripts/fetch_benchmarks.sh && make test-real   # compares five real projects with GCC
-./scripts/bench_projects.sh                      # the table above
+./scripts/bench_projects.sh                      # the first five in the table above
+./scripts/bench_program.py                       # any program, from its own compile commands
 ```
 
 [How it works](docs/architecture.md)
