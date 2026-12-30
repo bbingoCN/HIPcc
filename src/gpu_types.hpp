@@ -230,7 +230,7 @@ struct DeclHotCache {
 // TuEnv::overflow or counts past its cap; the host then reruns the batch with a
 // larger table (see tu_full_tables), so nothing is dropped silently.
 enum TuTable : uint32_t {
-    TBL_TYPES, TBL_FIELDS, TBL_PARAMS, TBL_SYMS, TBL_RODATA, TBL_DATA, TBL_DRELOCS, TBL_SYNTH, TBL_JOBS, TBL_IR, TBL_CODE, TBL_RELOCS, TBL_STACK, TBL_FUNC, TBL_DECLS, TBL_COUNT
+    TBL_TYPES, TBL_FIELDS, TBL_PARAMS, TBL_SYMS, TBL_RODATA, TBL_DATA, TBL_DRELOCS, TBL_SYNTH, TBL_ASM, TBL_JOBS, TBL_IR, TBL_CODE, TBL_RELOCS, TBL_STACK, TBL_FUNC, TBL_DECLS, TBL_COUNT
 };
 
 struct TuEnv {
@@ -321,6 +321,7 @@ inline uint32_t tu_full_tables(const TuEnv& e) {
     if (e.num_syms        > e.max_syms)        m |= 1u << TBL_SYMS;
     if (e.num_data_relocs > e.max_data_relocs) m |= 1u << TBL_DRELOCS;
     if (e.synth_used      > e.synth_cap)       m |= 1u << TBL_SYNTH;
+    if (e.asm_text_used   > e.asm_text_cap)    m |= 1u << TBL_ASM;
     if (e.num_cdata_items > e.max_cdata_items) m |= 1u << TBL_SYMS;
     return m;
 }
@@ -906,6 +907,21 @@ __device__ inline uint32_t tu_alloc_asm_text(TuEnv& env, uint32_t bytes) {
                                        : atomicAdd(&env.asm_text_used, bytes);
     if (off + bytes > env.asm_text_cap) return UINT32_MAX;
     return off;
+}
+
+// Notes the text of an asm outside of functions, which ends in a newline. When all entries are taken,
+// it is moved to the end of the last one: they are assembled in one piece anyway.
+__device__ inline void tu_add_top_asm(TuEnv& env, uint32_t off, uint32_t len) {
+    constexpr uint32_t MAX = sizeof(env.top_asm_offs) / sizeof(env.top_asm_offs[0]);
+    env.has_real_asm = 1;
+    if (env.num_top_asms < MAX) {
+        env.top_asm_offs[env.num_top_asms] = off;
+        env.top_asm_lens[env.num_top_asms++] = len;
+        return;
+    }
+    const uint32_t to = env.top_asm_offs[MAX - 1u] + env.top_asm_lens[MAX - 1u];
+    for (uint32_t i = 0; i < len; i++) env.asm_text[to + i] = env.asm_text[off + i];
+    env.top_asm_lens[MAX - 1u] += len;
 }
 
 __device__ inline uint32_t tu_alloc_synth(TuEnv& env, uint32_t bytes) {

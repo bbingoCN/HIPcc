@@ -12,7 +12,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
 | Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
-| Inline assembly | `host_mini_x86_asm.hpp`, `host_asm_emit.hpp` | Runs on the host |
+| Assembler | `host_x86_as.hpp`, `host_x86_insn.hpp`, `host_x86_table.inc`, `host_asm_emit.hpp` | Inline assembly, assembly outside functions, and `.s` and `.S` files. Runs on the host; `.S` files are preprocessed on the GPU |
 | Linker | `gpu_linker*`, `host_link_inputs.hpp` | Resolves symbols and lays out the program |
 
 `main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon.

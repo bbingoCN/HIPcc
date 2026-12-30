@@ -5,9 +5,9 @@
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
 ld="${HIP_LD:-./build/hip-ld}"
-declare -A want=([ret]=42 [calls]=55 [macros]=100 [hello]=0 [sections]=46 [braced_strings]=0 [big_tables]=0 [nested_logic]=0 [main_noreturn]=0 [bitfield_init]=0 [int_literals]=0 [big_struct]=0 [nested_structs]=0 [macro_self]=0 [bitfield_types]=0 [postfix_ops]=0 [cond_types]=0 [shadowed_names]=0 [known_values]=0 [big_function]=0 [vla]=0 [split_goto]=0 [gnu_inline]=0 [call_abi]=0 [wide_numbers]=0 [cleanup_scopes]=0 [thread_local]=0 [constructors]=0 [vector_types]=0 [asm_operands]=0 [builtin_calls]=0 [computed_goto]=0 [unusual_valid]=0 [aligned_locals]=0 [sse_builtins]=0)
+declare -A want=([ret]=42 [calls]=55 [macros]=100 [hello]=0 [sections]=46 [braced_strings]=0 [big_tables]=0 [nested_logic]=0 [main_noreturn]=0 [bitfield_init]=0 [int_literals]=0 [big_struct]=0 [nested_structs]=0 [macro_self]=0 [bitfield_types]=0 [postfix_ops]=0 [cond_types]=0 [shadowed_names]=0 [known_values]=0 [big_function]=0 [vla]=0 [split_goto]=0 [gnu_inline]=0 [call_abi]=0 [wide_numbers]=0 [cleanup_scopes]=0 [thread_local]=0 [constructors]=0 [vector_types]=0 [asm_operands]=0 [builtin_calls]=0 [computed_goto]=0 [unusual_valid]=0 [aligned_locals]=0 [sse_builtins]=0 [asm_file_scope]=0)
 mkdir -p build/smoke; fail=0
-for t in ret calls macros hello sections braced_strings big_tables nested_logic main_noreturn bitfield_init int_literals big_struct nested_structs macro_self bitfield_types postfix_ops cond_types shadowed_names known_values big_function call_abi wide_numbers cleanup_scopes thread_local constructors vector_types asm_operands builtin_calls computed_goto unusual_valid aligned_locals sse_builtins vla gnu_inline split_goto; do
+for t in ret calls macros hello sections braced_strings big_tables nested_logic main_noreturn bitfield_init int_literals big_struct nested_structs macro_self bitfield_types postfix_ops cond_types shadowed_names known_values big_function call_abi wide_numbers cleanup_scopes thread_local constructors vector_types asm_operands builtin_calls computed_goto unusual_valid aligned_locals sse_builtins vla gnu_inline split_goto asm_file_scope; do
     rm -f "build/smoke/$t"
     timeout "${SMOKE_TIMEOUT:-12}" "${HIP_CC:-./build/hip-cc}" "tests/smoke/$t.c" -lm -o "build/smoke/$t" > "build/smoke/$t.log" 2>&1; rc=$?
     if [ $rc -ne 0 ] || [ ! -x "build/smoke/$t" ]; then echo "FAIL $t: compiler rc=$rc"; tail -4 "build/smoke/$t.log"; fail=1; continue; fi
@@ -117,6 +117,14 @@ do not fit|struct s { int a; }; int g(int); int f(struct s x) { return g(x); }
 do not fit|int f(int a) { return *a; }
 do not fit|int f(float a) { return _Generic(a, int: 1, long: 2); }
 asm operand|int f(int a) { __asm__("nop" : "+y"(a)); return a; }
+asm operand|int f(int a) { __asm__("nop" : : : "no_such_register"); return a; }
+function .f|int f(int a) { __asm__("mov %1, %0" : "=r"(a)); return a; }
+no such instruction: .fnord|int f(int a) { __asm__("fnord %0" : "+r"(a)); return a; }
+in function .f|int f(int a) { __asm__("fnord %0" : "+r"(a)); return a; }
+directive .\.fnord|__asm__(".fnord 1"); int x;
+mismatch for .addq|long f(long a) { __asm__("addq $0x80000000, %0" : "+r"(a)); return a; }
+return to the section|int f(void) { __asm__(".data"); return 0; }
+which is not defined|__asm__(".globl other; .set other, nowhere"); int x;
 vector|typedef int v __attribute__((vector_size(24))); v f(v a) { return a; }
 label|int f(void) { goto nowhere; return 0; }
 label|int f(int a) { static void *t[] = { &&x, &&y }; goto *t[a]; x: return 1; }

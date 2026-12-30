@@ -120,6 +120,10 @@ __host__ __device__ __forceinline__ uint32_t dev_strlen(const char* s) {
     return n;
 }
 
+// Stands for $ while assembly is preprocessed: there, $NAME is an operand with the macro NAME, but the
+// tables below and in the preprocessor count $ as a letter. gpu_run_preprocess_only() turns it back.
+static constexpr char ASM_DOLLAR = '\x04';
+
 __host__ __device__ __forceinline__ bool is_ident_start_ch(unsigned char c) {
     return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_' || c == '$';
 }

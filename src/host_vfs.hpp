@@ -699,6 +699,7 @@ struct HostVfsBuilder {
 
     // Scans a file that has `rd` bytes and room for two more, and rewrites it if it has to be.
     void prepare_source(RawByteVec& buf, size_t& rd, std::vector<VfsIncReq>& incs) const {
+        if (lang.assembler) std::replace(buf.data(), buf.data() + rd, '$', ASM_DOLLAR);
         if (scan_source_avx2(buf.data(), rd, incs, lang.trigraphs)) {
             const std::string text = SourceRewriter{buf.data(), rd, lang.trigraphs, {}, 0}.run();
             rd = text.size();

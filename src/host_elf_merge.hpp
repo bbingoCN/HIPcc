@@ -125,9 +125,68 @@ struct ParsedElf {
         if (i >= nsh || sh[i].sh_name >= shstr_sz) return "";
         return shstr + sh[i].sh_name;
     }
+    std::vector<const char*> names; // instead of strtab, if not empty
     const char* sym_name(uint32_t i) const {
+        if (i < names.size()) return names[i];
         if (i >= nsyms || syms[i].st_name >= strtab_sz) return "";
         return strtab + syms[i].st_name;
+    }
+};
+
+// What the asm of a file says about symbols that its compiled code defines or uses
+struct AsmSymbols {
+    struct Attribute { std::string name; bool global, weak; uint8_t visibility; };
+    struct Alias { std::string name, target; int64_t offset; bool global, weak; };
+    struct Version { std::string name, version; };
+    std::vector<Attribute>   attributes;
+    std::vector<Alias>       aliases;
+    std::vector<Version>     versions;
+    std::vector<std::string> warnings;
+    std::string              error;
+
+    // Applies it to the symbols of the compiled code. `syms` and the strings here have to outlive `elf`.
+    bool apply(ParsedElf& elf, std::vector<Elf64_Sym>& syms) {
+        if (attributes.empty() && aliases.empty() && versions.empty()) return true;
+        syms.assign(elf.syms, elf.syms + elf.nsyms);
+        std::vector<const char*> names(elf.nsyms);
+        std::unordered_map<std::string_view, uint32_t> ids;
+        for (uint32_t i = 0; i < elf.nsyms; i++) {
+            names[i] = elf.sym_name(i);
+            if (names[i][0]) ids[names[i]] = i;
+        }
+        auto defined = [&](const std::string& n) { auto it = ids.find(n); return it != ids.end() && syms[it->second].st_shndx != M_SHN_UNDEF ? (int64_t)it->second : -1; };
+        auto bind = [](Elf64_Sym& s, uint8_t b) { s.st_info = (uint8_t)(b << 4 | (s.st_info & 0xf)); };
+        for (const Alias& a : aliases) {
+            const int64_t t = defined(a.target);
+            if (t < 0) { if (!a.global && !ids.count(a.name)) continue; error = "`" + a.name + "' is set to `" + a.target + "', which is not defined in this file"; return false; }
+            if (defined(a.name) >= 0) { error = "symbol `" + a.name + "' is already defined"; return false; }
+            Elf64_Sym s = syms[(size_t)t];
+            s.st_value += (uint64_t)a.offset;
+            bind(s, a.weak ? M_STB_WEAK : a.global ? M_STB_GLOBAL : M_STB_LOCAL);
+            auto it = ids.find(a.name);
+            if (it != ids.end()) syms[it->second] = s;
+            else { ids[a.name] = (uint32_t)syms.size(); syms.push_back(s); names.push_back(a.name.c_str()); }
+        }
+        for (const Attribute& a : attributes) {
+            auto it = ids.find(a.name);
+            if (it == ids.end()) continue;
+            Elf64_Sym& s = syms[it->second];
+            if (a.weak) bind(s, M_STB_WEAK);
+            else if (a.global && s.st_info >> 4 == M_STB_LOCAL) bind(s, M_STB_GLOBAL);
+            if (a.visibility) s.st_other = a.visibility;
+        }
+        for (const Version& v : versions) {
+            auto it = ids.find(v.name);
+            if (it == ids.end()) continue;
+            if (syms[it->second].st_shndx == M_SHN_UNDEF) { names[it->second] = v.version.c_str(); continue; }
+            Elf64_Sym s = syms[it->second];
+            syms.push_back(s);
+            names.push_back(v.version.c_str());
+        }
+        elf.syms = syms.data();
+        elf.nsyms = (uint32_t)syms.size();
+        elf.names = std::move(names);
+        return true;
     }
 };
 
@@ -217,10 +276,12 @@ static inline uint64_t align_up64(uint64_t v, uint64_t al) {
 static inline bool merge_elf64_objs(
     const uint8_t* a_buf, size_t a_sz,
     const uint8_t* b_buf, size_t b_sz,
-    std::vector<uint8_t>& out)
+    std::vector<uint8_t>& out, AsmSymbols& info)
 {
     ParsedElf A, B;
+    std::vector<Elf64_Sym> a_syms;
     if (!A.parse(a_buf, a_sz) || !B.parse(b_buf, b_sz)) return false;
+    if (!info.apply(A, a_syms)) return false;
 
     std::vector<MergedSec> msecs;
     msecs.reserve(A.nsh + B.nsh);

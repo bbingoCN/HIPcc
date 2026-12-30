@@ -17,11 +17,12 @@ struct LangOpts {
     bool freestanding  = false;
     bool trigraphs     = false;
     bool unsigned_char = false;
+    bool assembler     = false;  // assembly: $ is not a part of names
     int  pic           = 2;      // __PIC__ and
     int  pie           = 2;      // __PIE__: 0 (not defined), 1 or 2
     bool operator==(const LangOpts& o) const {
         return version == o.version && strict == o.strict && freestanding == o.freestanding && trigraphs == o.trigraphs &&
-               unsigned_char == o.unsigned_char && pic == o.pic && pie == o.pie;
+               unsigned_char == o.unsigned_char && assembler == o.assembler && pic == o.pic && pie == o.pie;
     }
 };
 

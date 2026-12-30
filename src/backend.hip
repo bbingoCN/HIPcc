@@ -10,7 +10,9 @@
 #include <hipcub/hipcub.hpp>
 #include <chrono>
 #include <memory>
-#include <unordered_set>
+#include <atomic>
+#include <mutex>
+#include <thread>
 
 // Fused Raw-Job Compaction + Per-TU Exact-Range `d_sym_map` Init + BFS Root Seeding!
 // Eliminates 114MB full-cap hipMemset(d_sym_map), wasted d_sort_keys/vals writes,
@@ -255,7 +257,7 @@ __global__ void k_clone_pch_envs(
         dst.synth_used      = ssz;
         dst.num_custom_secs = ncs;
         dst.num_cdata_items = ncd;
-        dst.asm_text_used   = asz;
+        dst.asm_text_used   = src.asm_text_used; // more than its room if the shared header alone doesn't fit
         dst.num_top_asms    = src.num_top_asms;
         for (uint32_t i = 0; i < src.num_top_asms && i < 64u; i++) {
             dst.top_asm_offs[i] = src.top_asm_offs[i];
@@ -4613,18 +4615,17 @@ __device__ __forceinline__ void mini_sym_name_slice(
     len = s.name_len;
 }
 
-// Fast 1-block check for whether ANY TU in wave needs Mini-GAS (1) or Full-GAS (2)
+// Counts the files of the wave that contain asm
 // Eliminates 945KB h_envs_post D2H on non-kernel builds (FFmpeg, SQLite, zlib, single_c99)!
 __global__ void k_check_real_asm(
     const TuEnv* __restrict__ d_envs,
     uint32_t num_tus,
-    uint32_t* __restrict__ d_flags) // [0]=mini_cnt, [1]=full_cnt
+    uint32_t* __restrict__ d_flags)
 {
     uint32_t tu = blockIdx.x * blockDim.x + threadIdx.x;
     if (tu >= num_tus) return;
     uint32_t h = d_envs[tu].has_real_asm;
-    if (h == 1u) atomicAdd(d_flags + 0, 1u);
-    else if (h == 2u) atomicAdd(d_flags + 1, 1u);
+    if (h == 1u) atomicAdd(d_flags, 1u);
 }
 
 // Block-Parallel Coalesced Mini-GAS Count (one block of 256 threads per file)
@@ -4977,7 +4978,7 @@ void gpu_release_backend_pool() {
 }
 
 static const char* const TU_TABLE_NAMES[TBL_COUNT] = {
-    "types", "struct fields", "parameters", "symbols", "read-only data", "data", "data relocations", "generated names", "functions", "IR operations", "bytes of code", "relocations", "nested code levels", "entries of a function", "function declarations"
+    "types", "struct fields", "parameters", "symbols", "read-only data", "data", "data relocations", "generated names", "asm text", "functions", "IR operations", "bytes of code", "relocations", "nested code levels", "entries of a function", "function declarations"
 };
 
 // Capacity multiplier per TuTable, raised for the tables that turned out too small.
@@ -5079,7 +5080,7 @@ static uint32_t build_multi_pch_once(
     const uint32_t P_DATA   = scale.mul[TBL_DATA] * (small_pch ? (64 * 1024) : (256 * 1024));
     const uint32_t P_DRELOC = scale.mul[TBL_DRELOCS] * (small_pch ? 2048  : 8192);
     const uint32_t P_SYNTH  = scale.mul[TBL_SYNTH] * (small_pch ? (16 * 1024) : (64 * 1024));
-    const uint32_t P_ASMTXT = small_pch ? (16 * 1024) : (64 * 1024);
+    const uint32_t P_ASMTXT = scale.mul[TBL_ASM] * (small_pch ? (16 * 1024) : (64 * 1024));
     const uint32_t P_JOBS   = scale.mul[TBL_JOBS] * (small_pch ? 4096  : (wide_pch ? 20480 : 24576));
 
     auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
@@ -5400,7 +5401,7 @@ static uint32_t run_backend_once(
     const uint32_t MAX_DATA_TU    = scale.mul[TBL_DATA] * (single_giant ? (8 * 1024 * 1024) : (wide_heavy ? (512 * 1024) : (640 * 1024)));
     const uint32_t MAX_DRELOC_TU  = scale.mul[TBL_DRELOCS] * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
     const uint32_t MAX_SYNTH_TU   = scale.mul[TBL_SYNTH] * (single_giant ? (1024 * 1024) : (64 * 1024));
-    const uint32_t MAX_ASM_TXT_TU = (compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024);
+    const uint32_t MAX_ASM_TXT_TU = scale.mul[TBL_ASM] * ((compile_flags & CF_KERNEL_MODEL) ? (wide_heavy ? (256 * 1024) : (512 * 1024)) : (16 * 1024));
     const uint32_t MAX_JOBS_TU    = scale.mul[TBL_JOBS] * (wide_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
 
     TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
@@ -6375,7 +6376,7 @@ static uint32_t run_backend_once(
         }
     }
 
-    // Fast 8-byte GPU check for Mini-GAS (1) / Full-GAS (2): skips 945KB h_envs_post D2H on non-kernel builds!
+    // Fast 8-byte GPU check for files with asm: skips 945KB h_envs_post D2H on non-kernel builds!
     auto tm_t0 = std::chrono::high_resolution_clock::now();
     HIP_CHECK(hipMemsetAsync(d_bumps + 20, 0, sizeof(uint32_t) * 2));
     k_check_real_asm<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus, d_bumps + 20);
@@ -6384,13 +6385,11 @@ static uint32_t run_backend_once(
 
     std::vector<TuEnv> h_envs_post;
     std::vector<uint32_t> mini_tus;
-    std::vector<uint32_t> full_asm_tus;
-    if (h_asm_cnts[0] > 0u || h_asm_cnts[1] > 0u) {
+    if (h_asm_cnts[0] > 0u) {
         h_envs_post.resize(num_tus);
         HIP_CHECK(hipMemcpy(h_envs_post.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
         for (uint32_t t = 0; t < num_tus; t++) {
             if (h_envs_post[t].has_real_asm == 1u) mini_tus.push_back(t);
-            else if (h_envs_post[t].has_real_asm == 2u) full_asm_tus.push_back(t);
         }
     }
 
@@ -6447,86 +6446,10 @@ static uint32_t run_backend_once(
             HIP_CHECK(hipStreamSynchronize(0));
         }
     }
-    if (tr && (!mini_tus.empty() || !full_asm_tus.empty())) {
+    if (tr && !mini_tus.empty()) {
         double mpack_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tm_t0).count();
-        fprintf(stderr, "[TRACE] MiniPack done (%.2fms mini=%zu full=%zu)\n", mpack_ms, mini_tus.size(), full_asm_tus.size());
+        fprintf(stderr, "[TRACE] MiniPack done (%.2fms mini=%zu)\n", mpack_ms, mini_tus.size());
         fflush(stderr);
-    }
-
-    // Rare Full-TU GAS fallback ONLY for the <1% TUs with arbitrary non-EXPORT_SYMBOL file-scope asm(...)!
-    // Lazily copies pch_ts.d_src ONLY if full_asm_tus is non-empty!
-    std::vector<host_asm::TuAsmInput> full_asm_inputs;
-    std::shared_ptr<std::vector<char>> lazy_pch_src;
-    if (!full_asm_tus.empty()) {
-        if (pch && pch->pch_ts.src_size > 0 && pch->pch_ts.d_src) {
-            lazy_pch_src = std::make_shared<std::vector<char>>(pch->pch_ts.src_size + 16);
-            HIP_CHECK(hipMemcpy(lazy_pch_src->data(), pch->pch_ts.d_src, pch->pch_ts.src_size, hipMemcpyDeviceToHost));
-        }
-        std::vector<TuDesc> h_tus_post(num_tus);
-        HIP_CHECK(hipMemcpy(h_tus_post.data(), d_tus, sizeof(TuDesc) * num_tus, hipMemcpyDeviceToHost));
-        full_asm_inputs.resize(full_asm_tus.size());
-        for (size_t ai = 0; ai < full_asm_tus.size(); ai++) {
-            uint32_t t = full_asm_tus[ai];
-            const TuEnv& e = h_envs_post[t];
-            const TuDesc& td = h_tus_post[t];
-            host_asm::TuAsmInput& inp = full_asm_inputs[ai];
-            inp.tu_id = t;
-            inp.compile_flags = e.compile_flags;
-            inp.pp_off = td.pp_off;
-            inp.pch_src = lazy_pch_src ? lazy_pch_src.get() : nullptr;
-            inp.src_slice.resize(td.pp_len + 16);
-            if (td.pp_len > 0) HIP_CHECK(hipMemcpy(inp.src_slice.data(), ts.d_src + td.pp_off, td.pp_len, hipMemcpyDeviceToHost));
-            inp.bss_size = e.bss_size;
-            inp.data_align = e.data_align;
-
-            uint32_t nsyms = (e.num_syms <= e.max_syms) ? e.num_syms : e.max_syms;
-            inp.syms.resize(nsyms);
-            if (nsyms > 0) HIP_CHECK(hipMemcpy(inp.syms.data(), e.syms, sizeof(SymRec) * nsyms, hipMemcpyDeviceToHost));
-            uint32_t rsz = (e.rodata_size <= e.rodata_cap) ? e.rodata_size : e.rodata_cap;
-            inp.rodata.resize(rsz);
-            if (rsz > 0) HIP_CHECK(hipMemcpy(inp.rodata.data(), e.rodata, rsz, hipMemcpyDeviceToHost));
-            uint32_t dsz = (e.data_size <= e.data_cap) ? e.data_size : e.data_cap;
-            inp.data.resize(dsz);
-            if (dsz > 0) HIP_CHECK(hipMemcpy(inp.data.data(), e.data, dsz, hipMemcpyDeviceToHost));
-            uint32_t ndr = (e.num_data_relocs <= e.max_data_relocs) ? e.num_data_relocs : e.max_data_relocs;
-            inp.data_relocs.resize(ndr);
-            if (ndr > 0) HIP_CHECK(hipMemcpy(inp.data_relocs.data(), e.data_relocs, sizeof(RelocRec) * ndr, hipMemcpyDeviceToHost));
-            uint32_t ssz = (e.synth_used <= e.synth_cap) ? e.synth_used : e.synth_cap;
-            inp.synth_names.resize(ssz);
-            if (ssz > 0) HIP_CHECK(hipMemcpy(inp.synth_names.data(), e.synth_names, ssz, hipMemcpyDeviceToHost));
-            uint32_t ncs = (e.num_custom_secs <= e.max_custom_secs) ? e.num_custom_secs : e.max_custom_secs;
-            inp.custom_secs.resize(ncs);
-            if (ncs > 0) HIP_CHECK(hipMemcpy(inp.custom_secs.data(), e.custom_secs, sizeof(CustomSecRec) * ncs, hipMemcpyDeviceToHost));
-            uint32_t ncd = (e.num_cdata_items <= e.max_cdata_items) ? e.num_cdata_items : e.max_cdata_items;
-            inp.cdata_items.resize(ncd);
-            if (ncd > 0) HIP_CHECK(hipMemcpy(inp.cdata_items.data(), e.cdata_items, sizeof(CustomDataItem) * ncd, hipMemcpyDeviceToHost));
-            uint32_t asz = (e.asm_text_used <= e.asm_text_cap) ? e.asm_text_used : e.asm_text_cap;
-            inp.asm_text.resize(asz);
-            if (asz > 0) HIP_CHECK(hipMemcpy(inp.asm_text.data(), e.asm_text, asz, hipMemcpyDeviceToHost));
-            for (uint32_t k = 0; k < e.num_top_asms && k < 64; k++) inp.top_asms.push_back({e.top_asm_offs[k], e.top_asm_lens[k]});
-
-            inp.jobs.resize(td.func_count);
-            inp.metas.resize(td.func_count);
-            inp.func_op_offs.resize(td.func_count);
-            if (td.func_count > 0) {
-                HIP_CHECK(hipMemcpy(inp.jobs.data(), d_jobs + td.func_start, sizeof(FuncJob) * td.func_count, hipMemcpyDeviceToHost));
-                HIP_CHECK(hipMemcpy(inp.metas.data(), d_meta + td.func_start, sizeof(IrFuncMeta) * td.func_count, hipMemcpyDeviceToHost));
-            }
-            uint32_t total_fops = 0;
-            for (uint32_t j = 0; j < td.func_count; j++) {
-                inp.func_op_offs[j] = total_fops;
-                total_fops += inp.metas[j].ir_len;
-            }
-            inp.all_ops.resize(total_fops);
-            for (uint32_t j = 0; j < td.func_count; j++) {
-                uint32_t ir_n = inp.metas[j].ir_len;
-                if (ir_n > 0) {
-                    HIP_CHECK(hipMemcpy(inp.all_ops.data() + inp.func_op_offs[j],
-                                          d_ir_arena + inp.metas[j].ir_off,
-                                          sizeof(IrOp) * ir_n, hipMemcpyDeviceToHost));
-                }
-            }
-        }
     }
 
     // ========================================================
@@ -6611,20 +6534,17 @@ static uint32_t run_backend_once(
         code_sum += h_elf_out[i].text_size;
     }
 
-    // If any TU needs Mini-GAS or Full-TU GAS, attach a wave-overlapped async finalizer!
-    // Uses Hybrid In-Process x86-64 Mini-GAS Assembler (zero /usr/bin/as for ~65% of TUs / ~80% of funcs!)
-    // + True LPT Scheduling (heaviest remaining /usr/bin/as jobs start at t=0!) + fast openat/archive I/O!
-    if (!mini_pack.tus.empty() || !full_asm_inputs.empty()) {
+    // Files with asm still need the functions that contain it: host threads assemble those and merge them
+    // with the object from the GPU while the next wave runs.
+    if (!mini_pack.tus.empty()) {
         struct WaveFinalizeState {
             uint32_t num_tus;
             const uint8_t* pinned_ptr = nullptr;
             std::vector<uint8_t> owned_elf_buf;
             std::vector<uint32_t> tu_off;
             std::vector<uint32_t> tu_size;
-            std::vector<uint8_t> tu_mode; // 0=pure GPU, 1=mini-GAS+merge, 2=full GAS
+            std::vector<uint8_t> has_asm;
             host_asm::MiniGasWavePack mini_pack;
-            std::vector<host_asm::TuAsmInput> full_inputs;
-            std::shared_ptr<std::vector<char>> lazy_pch_src;
         };
         auto st = std::make_shared<WaveFinalizeState>();
         st->num_tus = num_tus;
@@ -6632,17 +6552,13 @@ static uint32_t run_backend_once(
         else st->owned_elf_buf = std::move(out.elf_buf);
         st->tu_off  = out.tu_off;
         st->tu_size = out.tu_size;
-        st->tu_mode.assign(num_tus, 0);
-        for (const auto& sl : mini_pack.tus) st->tu_mode[sl.tu_id] = 1;
-        for (const auto& fi : full_asm_inputs) st->tu_mode[fi.tu_id] = 2;
-        st->mini_pack    = std::move(mini_pack);
-        st->full_inputs  = std::move(full_asm_inputs);
-        st->lazy_pch_src = std::move(lazy_pch_src);
+        st->has_asm.assign(num_tus, 0);
+        for (const auto& sl : mini_pack.tus) st->has_asm[sl.tu_id] = 1;
+        st->mini_pack = std::move(mini_pack);
 
         out.async_finalize_and_write = [st](const OutputSink& sink, bool append_archive) -> bool {
             const uint8_t* base_elf = st->pinned_ptr ? st->pinned_ptr : st->owned_elf_buf.data();
             const bool to_archive = !sink.archive_path.empty();
-            const bool allow_inproc = (getenv("HIP_CC_NO_INPROC_ASM") == nullptr);
 
             std::vector<std::vector<uint8_t>> arch_owned;
             std::vector<const uint8_t*> arch_ptrs;
@@ -6679,11 +6595,10 @@ static uint32_t run_backend_once(
                 return true;
             };
 
-            // Fast LPT sort of Mini-GAS TUs (top_asm TUs FIRST, then heaviest func_cnt FIRST — ZERO pre-pass double-parsing!)
+            // The files with the most asm first, so that no thread is left with a big one at the end
             const bool do_trace = (getenv("HIP_CC_TRACE") != nullptr);
             auto tg_t0 = std::chrono::high_resolution_clock::now();
             size_t n_mini = st->mini_pack.tus.size();
-            size_t n_full = st->full_inputs.size();
             std::vector<size_t> mini_order(n_mini);
             for (size_t i = 0; i < n_mini; i++) mini_order[i] = i;
             std::sort(mini_order.begin(), mini_order.end(), [&](size_t a, size_t b) {
@@ -6697,15 +6612,16 @@ static uint32_t run_backend_once(
             std::vector<uint32_t> pure_tus;
             pure_tus.reserve(st->num_tus);
             for (uint32_t t = 0; t < st->num_tus; t++) {
-                if (st->tu_mode[t] == 0) pure_tus.push_back(t);
+                if (!st->has_asm[t]) pure_tus.push_back(t);
             }
             size_t n_pure = pure_tus.size();
-            size_t total_jobs = n_full + n_mini + n_pure;
+            size_t total_jobs = n_mini + n_pure;
             auto tg_t1 = std::chrono::high_resolution_clock::now();
 
             std::atomic<bool> ok{true};
-            std::atomic<size_t> stat_zero_as{0}, stat_hybrid{0}, stat_tot_fns{0}, stat_as_fns{0};
-            std::atomic<uint64_t> max_as_us{0}, max_inp_us{0};
+            std::atomic<size_t> stat_fns{0};
+            std::atomic<uint64_t> max_us{0};
+            std::mutex msg_lock;
             if (total_jobs > 0) {
                 std::atomic<size_t> next_idx{0};
                 unsigned nthr = std::thread::hardware_concurrency();
@@ -6715,142 +6631,41 @@ static uint32_t run_backend_once(
                 if (nthr > total_jobs) nthr = (unsigned)total_jobs;
                 std::vector<std::thread> workers;
                 workers.reserve(nthr);
-                const char* sp = st->mini_pack.strs.data();
-                const size_t ssz = st->mini_pack.strs.size();
                 for (unsigned th = 0; th < nthr; th++) {
                     workers.emplace_back([&]() {
-                        std::vector<uint8_t> inproc_obj, gas_obj, tmp_obj, merged_obj;
-                        std::vector<uint32_t> all_fns, inproc_fns, gas_fns, inproc_aliases, gas_aliases;
+                        std::vector<uint8_t> asm_obj, merged_obj;
                         while (true) {
                             size_t idx = next_idx.fetch_add(1);
                             if (idx >= total_jobs) break;
-                            if (idx < n_full) {
-                                const auto& fi = st->full_inputs[idx];
-                                const char* fake_src_base = fi.src_slice.data() - fi.pp_off;
-                                std::string gas = host_asm::serialize_tu_to_gas(fi, fake_src_base);
-                                gas_obj.clear();
-                                if (!host_asm::assemble_gas_to_obj(gas, fi.tu_id, gas_obj)) { ok = false; continue; }
-                                if (!emit_tu_bytes(fi.tu_id, gas_obj.data(), gas_obj.size(), &gas_obj)) ok = false;
-                            } else if (idx < n_full + n_mini) {
+                            if (idx < n_mini) {
                                 auto tj0 = do_trace ? std::chrono::high_resolution_clock::now() : std::chrono::high_resolution_clock::time_point{};
-                                const auto& sl = st->mini_pack.tus[mini_order[idx - n_full]];
-                                if (do_trace) stat_tot_fns.fetch_add(sl.func_cnt, std::memory_order_relaxed);
-
-                                bool need_inproc = false;
-                                bool need_gas = (sl.top_asm_len > 0);
-                                inproc_fns.clear();
-                                gas_fns.clear();
-                                inproc_aliases.clear();
-                                gas_aliases.clear();
-
-                                // Fast 1-pass optimistic in-process assembly (succeeds on 99.1% of TUs with ZERO double-parsing!)
-                                if (allow_inproc && sl.func_cnt > 0) {
-                                    all_fns.resize(sl.func_cnt);
-                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) all_fns[fi] = fi;
-                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) inproc_aliases.push_back(ai);
-                                    inproc_obj.clear();
-                                    if (host_asm::assemble_mini_funcs_inproc(
-                                            st->mini_pack, sl, all_fns, inproc_aliases, inproc_obj)) {
-                                        need_inproc = true;
-                                        if (do_trace) {
-                                            if (!need_gas) stat_zero_as.fetch_add(1, std::memory_order_relaxed);
-                                            else stat_hybrid.fetch_add(1, std::memory_order_relaxed);
-                                        }
-                                    } else {
-                                        // Rare fallback (<1% of TUs): split into inproc_fns vs gas_fns!
-                                        inproc_aliases.clear();
-                                        for (uint32_t fi = 0; fi < sl.func_cnt; fi++) {
-                                            const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
-                                            if (host_asm::can_assemble_mini_func_inproc(st->mini_pack, fd))
-                                                inproc_fns.push_back(fi);
-                                            else
-                                                gas_fns.push_back(fi);
-                                        }
-                                        need_inproc = !inproc_fns.empty();
-                                        need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
-                                        if (do_trace) {
-                                            stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
-                                            if (need_inproc && need_gas) stat_hybrid.fetch_add(1, std::memory_order_relaxed);
-                                        }
-                                        if (sl.alias_cnt > 0) {
-                                            if (!need_inproc) {
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                            } else {
-                                                std::unordered_set<std::string_view> inp_names;
-                                                for (uint32_t fi : inproc_fns) {
-                                                    const auto& fd = st->mini_pack.funcs[sl.func_off + fi];
-                                                    if ((size_t)fd.name_off + fd.name_len <= ssz)
-                                                        inp_names.emplace(sp + fd.name_off, fd.name_len);
-                                                }
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) {
-                                                    const auto& ad = st->mini_pack.aliases[sl.alias_off + ai];
-                                                    std::string_view tgt = ((size_t)ad.tgt_off + ad.tgt_len <= ssz)
-                                                                               ? std::string_view(sp + ad.tgt_off, ad.tgt_len)
-                                                                               : std::string_view();
-                                                    if (inp_names.count(tgt)) inproc_aliases.push_back(ai);
-                                                    else gas_aliases.push_back(ai);
-                                                }
-                                            }
-                                        }
-                                        if (need_inproc) {
-                                            inproc_obj.clear();
-                                            if (!host_asm::assemble_mini_funcs_inproc(
-                                                    st->mini_pack, sl, inproc_fns, inproc_aliases, inproc_obj)) {
-                                                need_inproc = false;
-                                                need_gas = true;
-                                                gas_fns.clear();
-                                                for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
-                                                gas_aliases.clear();
-                                                for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                            }
-                                        }
-                                    }
-                                } else {
-                                    for (uint32_t fi = 0; fi < sl.func_cnt; fi++) gas_fns.push_back(fi);
-                                    for (uint32_t ai = 0; ai < sl.alias_cnt; ai++) gas_aliases.push_back(ai);
-                                    need_gas = (!gas_fns.empty() || sl.top_asm_len > 0);
-                                    if (do_trace) stat_as_fns.fetch_add(gas_fns.size(), std::memory_order_relaxed);
-                                }
-
-                                if (need_gas) {
-                                    std::string gas = host_asm::serialize_mini_subset_to_gas(
-                                        st->mini_pack, sl, gas_fns, gas_aliases, sl.top_asm_len > 0);
-                                    gas_obj.clear();
-                                    if (!host_asm::assemble_gas_to_obj(gas, sl.tu_id, gas_obj)) { ok = false; continue; }
-                                }
-
+                                const auto& sl = st->mini_pack.tus[mini_order[idx]];
+                                if (do_trace) stat_fns.fetch_add(sl.func_cnt, std::memory_order_relaxed);
+                                asm_obj.clear();
                                 merged_obj.clear();
-                                const uint8_t* cur_a = base_elf + st->tu_off[sl.tu_id];
-                                size_t cur_a_sz = st->tu_size[sl.tu_id];
-                                if (need_inproc && need_gas) {
-                                    tmp_obj.clear();
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), tmp_obj) ||
-                                        !host_elf::merge_elf64_objs(tmp_obj.data(), tmp_obj.size(), gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "hip-cc: ELF64 hybrid merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                } else if (need_inproc) {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, inproc_obj.data(), inproc_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "hip-cc: ELF64 inproc merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
-                                } else {
-                                    if (!host_elf::merge_elf64_objs(cur_a, cur_a_sz, gas_obj.data(), gas_obj.size(), merged_obj)) {
-                                        fprintf(stderr, "hip-cc: ELF64 gas merge failed on tu=%u\n", sl.tu_id);
-                                        ok = false; continue;
-                                    }
+                                host_elf::AsmSymbols syms;
+                                std::string error;
+                                bool good = host_asm::assemble_tu(st->mini_pack, sl, asm_obj, syms, error);
+                                if (good && !host_elf::merge_elf64_objs(base_elf + st->tu_off[sl.tu_id], st->tu_size[sl.tu_id], asm_obj.data(), asm_obj.size(), merged_obj, syms)) {
+                                    good = false;
+                                    error = "asm: " + (syms.error.empty() ? "its object can't be merged" : syms.error);
                                 }
-                                gas_obj.clear();
+                                if (!good || !syms.warnings.empty()) {
+                                    const std::string obj = sl.tu_id < sink.rel_names.size() ? sink.rel_names[sl.tu_id] : sl.tu_id < sink.paths.size() ? sink.paths[sl.tu_id] : std::string("?");
+                                    std::lock_guard<std::mutex> g(msg_lock);
+                                    for (const auto& w : syms.warnings) fprintf(stderr, "hip-cc: warning: %s: %s\n", obj.c_str(), w.c_str());
+                                    if (!good) fprintf(stderr, "hip-cc: error: %s: %s\n", obj.c_str(), error.c_str());
+                                }
+                                if (!good) { ok = false; continue; }
                                 if (!emit_tu_bytes(sl.tu_id, merged_obj.data(), merged_obj.size(), &merged_obj)) ok = false;
                                 if (do_trace) {
                                     uint64_t us = (uint64_t)std::chrono::duration_cast<std::chrono::microseconds>(
                                                       std::chrono::high_resolution_clock::now() - tj0).count();
-                                    auto& tgt = need_gas ? max_as_us : max_inp_us;
-                                    uint64_t prev = tgt.load(std::memory_order_relaxed);
-                                    while (us > prev && !tgt.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
+                                    uint64_t prev = max_us.load(std::memory_order_relaxed);
+                                    while (us > prev && !max_us.compare_exchange_weak(prev, us, std::memory_order_relaxed)) {}
                                 }
                             } else {
-                                uint32_t t = pure_tus[idx - n_full - n_mini];
+                                uint32_t t = pure_tus[idx - n_mini];
                                 if (!emit_tu_bytes(t, base_elf + st->tu_off[t], st->tu_size[t])) ok = false;
                             }
                         }
@@ -6869,11 +6684,8 @@ static uint32_t run_backend_once(
                 double cls_ms = std::chrono::duration<double, std::milli>(tg_t1 - tg_t0).count();
                 double wrk_ms = std::chrono::duration<double, std::milli>(tg_t2 - tg_t1).count();
                 double ar_ms  = std::chrono::duration<double, std::milli>(tg_t3 - tg_t2).count();
-                fprintf(stderr, "[TRACE-GAS] wave tus=%u pure=%zu mini=%zu(zero_as=%zu, hybrid=%zu, as_funcs=%zu/%zu) full=%zu\n",
-                        st->num_tus, n_pure, n_mini, stat_zero_as.load(), stat_hybrid.load(),
-                        stat_as_fns.load(), stat_tot_fns.load(), n_full);
-                fprintf(stderr, "[TRACE-GAS-TIME] cls=%.2fms workers=%.2fms(max_as=%.2fms, max_inp=%.2fms) ar=%.2fms\n",
-                        cls_ms, wrk_ms, max_as_us.load() / 1000.0, max_inp_us.load() / 1000.0, ar_ms);
+                fprintf(stderr, "[TRACE-ASM] wave tus=%u without=%zu with=%zu funcs=%zu\n", st->num_tus, n_pure, n_mini, stat_fns.load());
+                fprintf(stderr, "[TRACE-ASM-TIME] sort=%.2fms workers=%.2fms (longest file %.2fms) ar=%.2fms\n", cls_ms, wrk_ms, max_us.load() / 1000.0, ar_ms);
                 fflush(stderr);
             }
             return ret;

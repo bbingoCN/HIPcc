@@ -2,6 +2,7 @@
 #include "frontend_api.hpp"
 #include "host_gpu_lock.hpp"
 #include "host_vfs.hpp"
+#include "host_x86_as.hpp"
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -60,6 +61,8 @@ struct CliOpts {
     bool compile_only = false;
     bool nostdinc = false;
     bool preprocess = false;  // -E
+    std::vector<std::pair<std::string, bool>> asm_inputs; // assembly files, and whether to preprocess them
+    std::vector<std::string>* asm_text = nullptr; // with `preprocess`: the files are assembly, and their text goes here
     bool no_markers = false;  // -P
     bool dump_macros = false; // -dM
     bool deps = false;        // -MD, -MMD, -M or -MM
@@ -112,7 +115,7 @@ static inline void make_obj_names(
 
 static void print_usage(FILE* fp) {
     fprintf(fp,
-        "Usage: hip-cc [options] file1.c [file2.c ...] [@filelist.txt]\n"
+        "Usage: hip-cc [options] file1.c [file2.c file3.s file4.S ...] [@filelist.txt]\n"
         "\n"
         "Common options:\n"
         "  -o <file>              Output executable (or object file with -c)\n"
@@ -157,6 +160,7 @@ static bool parse_std(const std::string& v, LangOpts& l) {
 }
 
 static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+    std::string lang; // of the files after -x
     for (int i = 1; i < argc; i++) {
         std::string a = argv[i];
         if (a == "-h" || a == "--help") { opt.show_help = true; return false; }
@@ -221,7 +225,8 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         }
         else if (a == "-x" && i + 1 < argc) {
             const std::string l = argv[++i];
-            if (l != "c" && l != "none") { opt.error = "language " + l + " not supported"; return false; }
+            if (l != "c" && l != "none" && l != "assembler" && l != "assembler-with-cpp") { opt.error = "language " + l + " not supported"; return false; }
+            lang = l == "none" ? "" : l;
         }
         else if (a == "-") { opt.inputs.push_back(a); }
         else if (a.size() > 1 && a[0] == '@') {
@@ -236,13 +241,17 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
         } else if (has_suffix(a, ".o") || has_suffix(a, ".a") || has_suffix(a, ".so") || a.find(".so.") != std::string::npos) {
             opt.link_args.push_back(a);
         } else {
-            for (const char* suf : {".s", ".S", ".cc", ".cpp", ".cxx", ".C", ".m"})
+            if (lang.rfind("assembler", 0) == 0 || (lang.empty() && (has_suffix(a, ".s") || has_suffix(a, ".S")))) {
+                opt.asm_inputs.emplace_back(a, lang.empty() ? has_suffix(a, ".S") : lang != "assembler");
+                continue;
+            }
+            for (const char* suf : {".cc", ".cpp", ".cxx", ".C", ".m"})
                 if (has_suffix(a, suf)) { opt.error = a + ": not a C file"; return false; }
             opt.inputs.push_back(a);
         }
     }
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
-    return !opt.inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
+    return !opt.inputs.empty() || !opt.asm_inputs.empty() || (!opt.link_args.empty() && !opt.compile_only); // `hip-cc a.o b.o -o prog` only links
 }
 
 // ============================================================
@@ -533,7 +542,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     vfs_b.system_dirs = opt.system_dirs;
     vfs_b.after_dirs  = opt.after_dirs;
     vfs_b.extra_files = extra;
-    gpu_frontend_set_options({opt.lang.unsigned_char});
+    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler});
     GpuVfs vfs{};
     MultiPchPlan pch_plan;
     bool enable_pch = (opt.inputs.size() >= 16 && !opt.preprocess && !opt.deps_only && getenv("HIP_CC_NO_PCH") == nullptr);
@@ -1022,7 +1031,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             }
         }
         if (opt.preprocess || opt.deps_only) {
-            for (const std::string& t : pp_text) preprocessed += t;
+            for (uint32_t i = 0; i < pp_text.size(); i++) {
+                if (opt.asm_text) (*opt.asm_text)[wave_order[members[i]]] = std::move(pp_text[i]);
+                else preprocessed += pp_text[i];
+            }
             break;
         }
 
@@ -1161,7 +1173,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         struct stat st{};
         if (!opt.preprocess && !opt.deps_only && opt.emit_archive.empty() && ::stat(all_out_paths[pos].c_str(), &st) == 0 && S_ISREG(st.st_mode)) ::unlink(all_out_paths[pos].c_str());
     }
-    if ((opt.preprocess || opt.deps_only) && !opt.deps_only && !(failed && preprocessed.empty()))
+    if (opt.preprocess && !opt.asm_text && !opt.deps_only && !(failed && preprocessed.empty()))
         if (!write_text_file(opt.out_file.empty() ? "-" : opt.out_file, preprocessed)) failed++;
     if (out_dir_fd >= 0) ::close(out_dir_fd);
     tot.host_write_ms += async_wait_ms;
@@ -1516,7 +1528,105 @@ static int run_daemon_server(const std::string& sock_path) {
     _exit(0);
 }
 
+static std::atomic<uint64_t> as_seq{0};
+
+// Assembles the .s and .S files. The GPU preprocesses all .S files as one batch; assembling is up to host threads.
+static int run_assemble(const CliOpts& opt, DaemonState* daemon, const std::vector<std::string>& objs) {
+    const size_t n = opt.asm_inputs.size();
+    std::vector<std::string> text(n);
+    int rc = 0;
+    CliOpts pp = opt;
+    pp.asm_inputs.clear();
+    pp.inputs.clear();
+    pp.preprocess = true;
+    pp.lang.assembler = true;
+    pp.no_markers = pp.dump_macros = false;
+    pp.defines.insert(pp.defines.begin(), "__ASSEMBLER__");
+    std::vector<size_t> ids;
+    for (size_t i = 0; i < n; i++) if (opt.asm_inputs[i].second) { pp.inputs.push_back(opt.asm_inputs[i].first); ids.push_back(i); }
+    if (!ids.empty()) {
+        std::vector<std::string> out(ids.size());
+        pp.asm_text = &out;
+        if (pp.deps && ids.size() == 1) {
+            if (pp.dep_targets.empty()) pp.dep_targets.push_back(objs[ids[0]]);
+            if (pp.dep_file.empty()) pp.dep_file = (has_suffix(objs[ids[0]], ".o") ? objs[ids[0]].substr(0, objs[ids[0]].size() - 2) : objs[ids[0]]) + ".d";
+        }
+        rc = run_compile(pp, daemon);
+        for (size_t k = 0; k < ids.size(); k++) text[ids[k]] = std::move(out[k]);
+    }
+    if (rc) return rc;
+    std::mutex msg;
+    std::atomic<size_t> next{0};
+    std::atomic<bool> ok{true};
+    auto work = [&]() {
+        for (size_t i; (i = next.fetch_add(1)) < n;) {
+            const std::string& path = opt.asm_inputs[i].first;
+            std::string err;
+            x86as::Assembler as;
+            as.include_dirs = opt.inc_dirs;
+            std::vector<uint8_t> obj;
+            if (!opt.asm_inputs[i].second) {
+                std::ifstream f(path, std::ios::binary);
+                if (!f) err = path + ": error: can't read this file";
+                text[i].assign(std::istreambuf_iterator<char>(f), std::istreambuf_iterator<char>());
+            }
+            if (err.empty() && !(as.source(text[i], path) && as.finish(obj))) err = as.error;
+            if (err.empty() && !write_text_file(objs[i], std::string(obj.begin(), obj.end()))) err = objs[i] + ": error: can't write this file";
+            if (!err.empty()) { ok = false; ::unlink(objs[i].c_str()); }
+            std::lock_guard<std::mutex> g(msg);
+            for (const auto& w : as.warnings) fprintf(stderr, "%s\n", w.c_str());
+            if (!err.empty()) fprintf(stderr, "%s\n", err.c_str());
+        }
+    };
+    std::vector<std::thread> ths;
+    for (size_t t = 1; t < std::min<size_t>(n, std::max(1u, std::thread::hardware_concurrency())); t++) ths.emplace_back(work);
+    work();
+    for (auto& t : ths) t.join();
+    return ok ? 0 : 1;
+}
+
+static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon);
+
+// Assembly files first, then everything else with their objects as further link inputs.
+static int run_with_assembly(const CliOpts& opt, DaemonState* daemon) {
+    CliOpts rest = opt;
+    rest.asm_inputs.clear();
+    // Prevent run_compile from calling _exit(0) before the rest is done
+    const bool had_clean_exit = (getenv("HIP_CC_CLEAN_EXIT") != nullptr);
+    if (!daemon && !had_clean_exit) setenv("HIP_CC_CLEAN_EXIT", "1", 1);
+    int rc = 0;
+    if (opt.preprocess || opt.deps_only) { // only .S files have anything to show
+        rest.defines.insert(rest.defines.begin(), "__ASSEMBLER__");
+        rest.lang.assembler = true;
+        for (const auto& a : opt.asm_inputs) if (a.second) rest.inputs.push_back(a.first);
+        if (!rest.inputs.empty()) rc = run_compile(rest, daemon);
+    } else {
+        const bool link = !opt.compile_only && opt.out_dir.empty() && opt.emit_archive.empty() && !has_suffix(opt.out_file, ".o");
+        if (!opt.emit_archive.empty()) { fprintf(stderr, "hip-cc: error: --emit-archive doesn't take assembly files\n"); return 1; }
+        const std::string tmp = "/tmp/hip_cc_as_" + std::to_string(::getpid()) + "_" + std::to_string(as_seq.fetch_add(1));
+        if (link) std::filesystem::create_directories(tmp);
+        else if (!opt.out_dir.empty()) std::filesystem::create_directories(opt.out_dir);
+        std::unordered_map<std::string, int> stems;
+        for (const auto& a : opt.asm_inputs) stems[fast_stem(a.first)]++;
+        for (const auto& c : opt.inputs) stems[fast_stem(c)]++;
+        std::vector<std::string> objs;
+        for (size_t i = 0; i < opt.asm_inputs.size(); i++) {
+            std::string full, rel;
+            make_obj_names(opt.asm_inputs[i].first, link ? tmp : opt.out_dir, (uint32_t)i, stems[fast_stem(opt.asm_inputs[i].first)] > 1, full, rel);
+            objs.push_back(!link && opt.out_dir.empty() && !opt.out_file.empty() && opt.asm_inputs.size() + opt.inputs.size() == 1 ? opt.out_file : full);
+        }
+        rc = run_assemble(opt, daemon, objs);
+        if (link) rest.link_args.insert(rest.link_args.begin(), objs.begin(), objs.end());
+        if (rc == 0 && (link || !rest.inputs.empty())) rc = run_compile_and_link(rest, daemon);
+        std::error_code ec;
+        if (link) std::filesystem::remove_all(tmp, ec);
+    }
+    if (!daemon && !had_clean_exit) { unsetenv("HIP_CC_CLEAN_EXIT"); fflush(nullptr); _exit(rc); }
+    return rc;
+}
+
 static int run_compile_and_link(const CliOpts& opt, DaemonState* daemon) {
+    if (!opt.asm_inputs.empty()) return run_with_assembly(opt, daemon);
     bool auto_link = !opt.compile_only && !opt.preprocess && !opt.deps_only && opt.out_dir.empty() && opt.emit_archive.empty() &&
                      !has_suffix(opt.out_file, ".o");
     if (!auto_link) {
@@ -1577,6 +1687,9 @@ int main(int argc, char** argv) {
         const char* env_d = getenv("HIP_CC_DAEMON");
         if (env_d && env_d[0] && env_d[0] != '0') is_client = true;
     }
+
+    // Assembly is preprocessed by other rules, so the daemon's cached headers don't fit: without it.
+    if (is_client && !is_stop) for (int i = 1; i < argc; i++) if (has_suffix(argv[i], ".s") || has_suffix(argv[i], ".S") || !strncmp(argv[i], "assembler", 9)) is_client = false;
 
     if (is_stop)   return run_daemon_client(argc, argv, sock_path, true);
     if (is_client) return run_daemon_client(argc, argv, sock_path, false);

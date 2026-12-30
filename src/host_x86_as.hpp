@@ -66,6 +66,29 @@ public:
         enter(i, 0);
     }
     void align(uint64_t to) { add_align(to, -1, 1, 0, false); }
+    bool define_here(int sym) { return define_label(sym); }
+    int  current_section() const { return seg; }
+    int  current_mode() const { return mode; }
+
+    // ---- for asm that is only a part of a file ----
+    bool part_of_file = false; // `.set alias, function` may mean a symbol that another object of the file defines
+    bool uses_groups() const { return std::any_of(sections.begin(), sections.end(), [](const Section& s) { return !s.group.empty() || s.unique >= 0 || s.link >= 0; }); }
+    // What the text says about symbols it doesn't define: attribute(name, global, weak, visibility),
+    // alias(name, target, offset, global, weak) and version(name, name@VERSION). To be called after finish().
+    template <class A, class B, class C> void outside_symbols(A attribute, B alias, C version) {
+        for (size_t i = 0; i < symbols.size(); i++) {
+            const Symbol& s = symbols[i];
+            if (s.name.empty() || s.reg) continue;
+            const bool global = s.bind != STB_LOCAL, weak = s.bind == STB_WEAK;
+            if (s.def == Symbol::Undefined) { if (s.explicit_bind || s.vis) attribute(s.name, global, weak, s.vis); continue; }
+            if (s.def != Symbol::Equ) continue;
+            Val v;
+            v.sym = (int)i;
+            const Result r = resolve(v);
+            if (r.ok && !r.sub && r.kind == Result::Ext) alias(s.name, symbols[r.sym].name, r.c, global, weak);
+        }
+        for (const auto& v : symvers) if (symbols[v.first].def == Symbol::Undefined) version(symbols[v.first].name, symbols[v.first].version);
+    }
 
     // ---- text ----
     bool source(std::string_view text, std::string_view file = {}) {
@@ -102,6 +125,7 @@ private:
         enum Def : uint8_t { Undefined, Label, Equ, Common } def = Undefined;
         uint8_t  bind = STB_LOCAL, type = STT_NOTYPE, vis = 0;
         bool     explicit_bind = false, local = false, has_size = false, used = false, needed = false; // needed: a relocation names it
+        bool     section_name = false;         // the name of a section, which is a symbol of its own kind in the object
         bool     unsized_ref = false;          // was used before it was defined
         bool     reg = false;                  // stands for a register: `.set ptr, %rdi`, or for %rdi itself in `.if %rdi == %rdi`
         int32_t  seg = -1;                     // Label
@@ -210,7 +234,7 @@ private:
     bool fail(const std::string& m) { return fail_at(cur_text, m); }
     bool fail_at(const std::string& text, const std::string& m, int ln = -1) {
         if (error.empty()) {
-            error = location(ln < 0 ? line : ln) + "error: " + m;
+            error = location(ln < 0 ? line : ln) + (part_of_file ? "" : "error: ") + m;
             if (!text.empty() && m.find(text) == std::string::npos) {
                 std::string t = text.substr(0, 120);
                 for (char& c : t) if (c == '\t' || c == '\n') c = ' ';
@@ -219,7 +243,7 @@ private:
         }
         return false;
     }
-    void warn(const std::string& m) { if (warnings.size() < 100) warnings.push_back(location(line) + "warning: " + m); }
+    void warn(const std::string& m) { if (warnings.size() < 100) warnings.push_back(location(line) + (part_of_file ? "" : "warning: ") + m); }
 
     // ---- characters ----
     static bool space(char c) { return c == ' ' || c == '\t' || c == '\r' || c == '\f'; }
@@ -823,6 +847,18 @@ private:
     // Whether white space next to this character separates two arguments; next to an operator it doesn't.
     static bool word_char(char c) { return name_char(c) || c == '%' || c == '-' || c == '*' || c == '(' || c == '[' || c == '{' || c == '}' || c == '"' || c == '\'' || c == '\\' || c == '@' || c == '?'; }
 
+    static std::string tidy(std::string_view s) { // without the white space that separates nothing
+        std::string r;
+        s = trim(s);
+        for (size_t i = 0; i < s.size();) {
+            if (s[i] == '"') { const size_t e = skip_string(s, i); r += s.substr(i, e - i); i = e; continue; }
+            if (!space(s[i])) { r += s[i++]; continue; }
+            while (i < s.size() && space(s[i])) i++;
+            if (!r.empty() && word_char(r.back()) && word_char(s[i])) r += ' ';
+        }
+        return r;
+    }
+
     // One argument of a macro, .irp or .irpc. Every comma ends it, even one in parentheses.
     bool argument(Scan& k, std::string& out) {
         out.clear();
@@ -908,7 +944,7 @@ private:
                 i = next++;
                 if (i >= m.params.size()) return fail("too many arguments for macro `" + name + "'");
             }
-            if (m.params[i].vararg) { v = std::string(trim(k.s.substr(k.p))); k.p = k.s.size(); }
+            if (m.params[i].vararg) { v = tidy(k.s.substr(k.p)); k.p = k.s.size(); }
             else if (!argument(k, v)) return false;
             vals[i] = v;
             given[i] = !v.empty();
@@ -1133,7 +1169,7 @@ private:
         for (const auto& s : SEG) if (p == s.n) return put(in.seg, s.v);
         if (p == "lock") return put(in.lock, 0xF0);
         if (p == "rep" || p == "repe" || p == "repz" || p == "xrelease") return put(in.rep, 0xF3);
-        if (p == "repne" || p == "repnz" || p == "xacquire" || p == "bnd") return put(in.rep, 0xF2);
+        if (p == "repne" || p == "repnz" || p == "xacquire") return put(in.rep, 0xF2);
         if (p == "data16" || p == "data32") { const uint8_t v = mode_data_prefix(p, mode); return v ? put(in.data, v) : fail("`" + p + "' is not supported in " + std::to_string(mode) + "-bit mode"); }
         if (p == "addr32" || p == "addr16") return (p == "addr32") != (mode == 32) && !(p == "addr16" && mode != 32) ? put(in.addr, 0x67) : fail("`" + p + "' is not supported in " + std::to_string(mode) + "-bit mode");
         if (p.substr(0, 3) == "rex" && (p.size() == 3 || p[3] == '.' || p == "rex64")) {
@@ -1172,6 +1208,7 @@ private:
         }
         cur().after_data = false;
         if (mn.empty()) { // only prefixes, for the next statement
+            if (in.seg && in.seg != 0x3E && in.seg != 0x2E) return fail("missing instruction");
             if (in.vex || in.evex || in.disp8 || in.disp32 || in.load || in.store) return fail("missing instruction");
             for (uint8_t p : {in.seg, in.addr, in.data, in.rep, in.lock, in.rex}) if (p) byte(p);
             return any;
@@ -1295,8 +1332,8 @@ private:
         f.lead = cur().after_data; // one nop of its own after data, whose last bytes could be a prefix
         f.fill = explicit_fill ? fill : 0;
         f.mode = (uint8_t)mode;
-        next_frag();
         if (f.nops) cur().after_data = false;
+        next_frag(); // f is gone after this
     }
 
     // ---- sections ----
@@ -1334,7 +1371,7 @@ private:
         s.name = std::string(name);
         s.flags = flags == ~0u ? df : flags;
         s.type = type == ~0u ? dt : type;
-        s.entsize = entsize;
+        s.entsize = !entsize && s.type >= SHT_INIT_ARRAY && s.type <= SHT_PREINIT_ARRAY ? 8 : entsize;
         s.group = group;
         s.comdat = comdat;
         s.unique = unique;
@@ -1764,7 +1801,7 @@ private:
                 if (!read_name(k, n)) return fail("expected a symbol");
                 const int i = symbol(n);
                 if (al < 0 || (al & (al - 1))) return fail("the alignment has to be a power of 2");
-                if (!al) { al = 1; while (al < 16 && al < size) al <<= 1; if (id == 81 && size < 2) al = 1; }
+                if (!al) { al = 1; while (id == 81 ? al < 8 && al * 2 <= size : al < 16 && al < size) al <<= 1; } // .lcomm rounds down, .comm up
                 Symbol& s = symbols[i];
                 if (s.def != Symbol::Undefined && !(s.def == Symbol::Common && id == 80)) return fail("symbol `" + n + "' is already defined");
                 s.has_size = true;
@@ -1772,7 +1809,7 @@ private:
                 s.align = (uint64_t)al;
                 s.size = Val{};
                 s.size.c = size;
-                if (id == 81) { s.bind = STB_LOCAL; return place_common(i); }
+                if (id == 81 || s.local) { s.bind = STB_LOCAL; return place_common(i); }
                 s.def = Symbol::Common; // moved to .bss at the end if it is local
                 locals_known.push_back(i);
                 return true;
@@ -2106,7 +2143,17 @@ private:
             if (s.local) place_common(i); else if (s.bind == STB_LOCAL) s.bind = STB_GLOBAL;
         }
         for (Seg& g : segs) { Frag& f = g.frags.back(); f.len = (uint32_t)g.data.size() - f.start; }
-        for (Section& s : sections) std::stable_sort(s.segs.begin(), s.segs.end(), [&](int a, int b) { return segs[a].number < segs[b].number; });
+        for (Section& s : sections) {
+            std::stable_sort(s.segs.begin(), s.segs.end(), [&](int a, int b) { return segs[a].number < segs[b].number; });
+            // The name of a section stands for its beginning.
+            const auto it = names.find(s.name);
+            if (it == names.end() || symbols[it->second].def != Symbol::Undefined) continue;
+            Symbol& y = symbols[it->second];
+            y.def = Symbol::Label;
+            y.section_name = true;
+            y.seg = s.segs[0];
+            y.frag = y.off = 0;
+        }
         laid_out = true;
         // Jumps start short and only ever grow, so this ends unless a size depends on itself.
         for (int pass = 0;; pass++) {
@@ -2152,6 +2199,7 @@ private:
                             case Frag::Align: {
                                 n = (int64_t)((0 - (base + a)) & (f.to - 1));
                                 if (f.max && (uint64_t)n > f.max) n = 0;
+                                if (n % f.unit) bad("the space to fill is not a multiple of the fill value's size");
                                 break;
                             }
                             case Frag::Space: {
@@ -2307,9 +2355,7 @@ private:
                         case Frag::Align:
                             if (f.nops) put_nops(s.out, f.var, f.lead, f.mode);
                             else {
-                                const uint32_t odd = f.var % f.unit; // zeros up to the first whole unit
-                                s.out.insert(s.out.end(), odd, 0);
-                                for (uint32_t i = 0; i < f.var - odd; i++) s.out.push_back((uint8_t)(f.fill >> (8 * (i % f.unit))));
+                                for (uint32_t i = 0; i < f.var; i++) s.out.push_back((uint8_t)(f.fill >> (8 * (i % f.unit))));
                             }
                             break;
                         case Frag::Space: for (uint32_t i = 0; i < f.var; i++) s.out.push_back((uint8_t)((uint64_t)f.fill >> (8 * (i % f.unit)))); break;
@@ -2381,12 +2427,12 @@ private:
         std::vector<int> global_ids;
         for (size_t i = 0; i < symbols.size(); i++) {
             Symbol& s = symbols[i];
-            if (s.reg || (s.name.empty() && !s.needed)) continue;
+            if (s.reg || s.section_name || (s.name.empty() && !s.needed)) continue;
             Sym y{0, 0, s.vis, 0, 0, 0};
             uint8_t type = s.type, bind = s.bind;
             const Symbol* sized = &s;
             if (s.def == Symbol::Undefined) {
-                if (!s.needed && !s.explicit_bind && !s.vis) continue;
+                if (!s.needed && !s.vis && (!s.explicit_bind || bind == STB_WEAK)) continue;
                 if (bind == STB_LOCAL) bind = STB_GLOBAL;
             } else if (s.def == Symbol::Common) {
                 y.shndx = 0xFFF2;
@@ -2397,16 +2443,17 @@ private:
                 v.sym = (int)i;
                 const Result r = resolve(v);
                 if (!r.ok || r.sub || r.kind == Result::Ext) {
-                    if (r.ok && !r.sub && !s.needed && bind == STB_LOCAL) continue; // another name for a symbol from elsewhere, which the relocations use
+                    if (r.ok && !r.sub && (part_of_file || bind == STB_LOCAL)) continue; // another name for a symbol from elsewhere, which the relocations use
                     return fail_at("", "the value of symbol `" + s.name + "' is not known");
                 }
                 y.value = (uint64_t)r.c;
+                if (r.kind == Result::Place && sections[(size_t)r.base].flags & SHF_T) type = STT_TLS;
                 y.shndx = r.kind == Result::Abs ? 0xFFF1 : (uint16_t)sections[(size_t)r.base].shndx;
                 if (s.def == Symbol::Equ && s.op == O_NONE && s.a.sym >= 0 && s.a.sub < 0) { // an alias is like its target
                     const Symbol* t = &symbols[s.a.sym];
                     while (t->def == Symbol::Equ && t->op == O_NONE && t->a.sym >= 0 && t->a.sub < 0) t = &symbols[t->alias_of >= 0 && !symbols[t->alias_of].name.empty() && symbols[t->alias_of].type ? t->a.sym : t->a.sym];
                     if (!type) type = t->type;
-                    if (!s.has_size && s.a.c == 0) sized = t;
+                    if (!s.has_size) sized = t;
                 }
             }
             if (sized->has_size) {

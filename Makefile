@@ -37,6 +37,8 @@ test: all
 	./build/hip-cc -funsigned-char tests/kernel_features_test.c -o build/test_kernel_features && ./build/test_kernel_features
 	@echo "==> Running inline asm torture suite..."
 	./build/hip-cc tests/asm_torture.c -o build/test_asm_torture && ./build/test_asm_torture
+	@echo "==> Running assembler tests..."
+	./scripts/asm_test.py
 	@echo "==> Running regression programs..."
 	./scripts/smoke.sh
 	./scripts/regress.sh

@@ -34,6 +34,7 @@ uint32_t gpu_frontend_bad_pchs();
 
 struct FrontendOptions {
     bool unsigned_char = false;
+    bool assembler = false; // the files are assembly, where a line that starts with # may be a comment
 };
 void gpu_frontend_set_options(const FrontendOptions& o);
 

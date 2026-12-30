@@ -82,7 +82,7 @@ void gpu_frontend_release_cache() {
 
 uint32_t gpu_frontend_bad_pchs() { return g_pp_cache.bad_pchs; }
 
-void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; }
+void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; }
 
 namespace {
 // Text and tables of the last run, read back for a message.
@@ -286,26 +286,41 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
     };
     std::vector<int32_t>  cur_file(num_tus, INT32_MIN);
     std::vector<uint32_t> cur_line(num_tus, 1u);
+    // In assembly, line ends and spaces mean something. A chunk can begin inside a line, and what a macro
+    // expands to is set off with PP_SEP, which only has to become a space between two words there.
+    const bool as = C.assembler;
+    const std::string files = as ? rd.bytes(vfs.d_data, vfs.data_size) : std::string();
+    std::vector<uint8_t> own_end(num_tus, 0), sep(num_tus, 0); // the last line end was added to its chunk; a PP_SEP is due
+    auto word = [](char c) { return is_ident_cont_ch((unsigned char)c) || c == '.'; };
     for (uint32_t c = 0; c < n; c++) {
         const PpChunk& k = chunks[c];
         std::string& o = out[k.tu_id];
         if ((k.flags & CHK_TU_END) || off[c + 1] == off[c]) continue;
         uint32_t& line = cur_line[k.tu_id];
         const bool same = cur_file[k.tu_id] == k.file_id && !(k.flags & CHK_TMPL_BLOB);
-        if (!no_markers) {
+        const uint32_t so = k.src_off;
+        const bool inside = as && !(k.flags & CHK_TMPL_BLOB) && so >= 2u && so <= files.size() && files[so - 1] != '\0' && (files[so - 1] != '\n' || files[so - 2] == '\\');
+        if (inside && own_end[k.tu_id] && !o.empty()) o.back() = ' ';
+        if (!no_markers && !inside) {
             if (same && k.line_start >= line && k.line_start - line <= 8u) o.append(k.line_start - line, '\n');
             else o += "# " + std::to_string(k.line_start) + " \"" + name_of(k.file_id) + "\"\n";
         }
         cur_file[k.tu_id] = k.file_id;
         // The last line end of a chunk was added to it, unless it is needed to finish a line.
         uint32_t end = off[c + 1];
-        if (end - off[c] >= 2u && text[end - 1] == '\n' && text[end - 2] == '\n') end--;
+        const bool twice = end - off[c] >= 2u && text[end - 1] == '\n' && text[end - 2] == '\n';
+        if (twice) end--;
+        own_end[k.tu_id] = !twice && text[end - 1] == '\n';
         line = k.line_start;
         for (uint32_t i = off[c]; i < end; i++) {
             const char ch = text[i];
             if (ch == '\n') line++;
             if (no_markers && ch == '\n' && (o.empty() || o.back() == '\n')) continue; // -P leaves empty lines out
-            o += (ch == PP_PAINT || ch == PP_SEP) ? ' ' : ch;
+            if (!as) { o += (ch == PP_PAINT || ch == PP_SEP) ? ' ' : ch; continue; }
+            if (ch == PP_PAINT || ch == PP_SEP) { sep[k.tu_id] = 1; continue; }
+            if (sep[k.tu_id] && !o.empty() && word(o.back()) && word(ch)) o += ' ';
+            sep[k.tu_id] = 0;
+            o += ch == ASM_DOLLAR ? '$' : ch;
         }
     }
 }

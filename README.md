@@ -2,7 +2,7 @@
 
 Compile C programs using your AMD GPU.
 
-The whole compiler runs on the GPU, from preprocessing to the linked x86-64 program. It needs no other compiler or linker, only the C library with its headers. Inline assembly that HIPcc doesn't know goes to your system's `as`.
+The whole compiler runs on the GPU, from preprocessing to the linked x86-64 program. It needs no other compiler or linker, only the C library with its headers. It also assembles inline assembly and `.s` and `.S` files itself.
 
 ## Benchmarks
 
@@ -53,6 +53,7 @@ HIPcc is experimental. Missing so far:
 
 - `_Complex` arithmetic and nested functions, which are errors
 - Shared libraries and linker scripts
+- Some assembler features: Intel syntax, 32-bit objects and debug lines, which are errors
 - `const` on a pointed-to type, which `_Generic` ignores
 - Warnings, and some errors: about one in four invalid programs compiles without a message
 

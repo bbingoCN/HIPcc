@@ -6407,7 +6407,7 @@ struct FuncCompilerT {
         cur.pos = lp_save + 1;
         cur.end = asm_end;
 
-        // Helper: decode concatenated TK_STR tokens into dst[cap]
+        // Decodes concatenated TK_STR tokens into dst[cap]. Returns the full length, even if it didn't fit.
         auto decode_strs = [&](char* dst, uint32_t cap) -> uint32_t {
             uint32_t w = 0;
             while (cur.pos < cur.end && cur.kind() == TK_STR) {
@@ -6417,19 +6417,30 @@ struct FuncCompilerT {
                 uint32_t e = (l > 0) ? (l - 1) : 0;
                 while (i < e) {
                     int ch = (s[i] == '\\') ? (i++, decode_escape_char(s, i, e)) : (unsigned char)s[i++];
-                    if (w + 1 < cap) dst[w++] = (char)ch;
+                    if (w + 1 < cap) dst[w] = (char)ch;
+                    w++;
                 }
                 cur.pos++;
             }
-            if (cap > 0) dst[w] = '\0';
+            dst[(w < cap) ? w : cap - 1u] = '\0';
             return w;
         };
 
         // 1. Decode template string (also record token span so Pass 7 re-decodes after nested-asm operands!)
         char* tpl = sc->asm_tpl;
         uint32_t tpl_tok_s = cur.pos;
-        uint32_t tpl_len = decode_strs(tpl, 4095);
+        uint32_t tpl_cap = 4096;
+        uint32_t tpl_len = decode_strs(tpl, tpl_cap);
         uint32_t tpl_tok_e = cur.pos;
+        if (tpl_len >= tpl_cap) { // a long one goes next to the texts for the assembler
+            const uint32_t off = tu_alloc_asm_text(*env, tpl_len + 1u);
+            if (off != UINT32_MAX) {
+                tpl = env->asm_text + off;
+                tpl_cap = tpl_len + 1u;
+                cur.pos = tpl_tok_s;
+                decode_strs(tpl, tpl_cap);
+            } else tpl_len = tpl_cap - 1u; // the batch is run again with more room
+        }
 
         // Fast path: empty barrier `asm volatile("" ::: "memory")` or `OPTIMIZER_HIDE_VAR`
         bool all_ws = true;
@@ -6539,7 +6550,7 @@ struct FuncCompilerT {
             return;
         }
 
-        // Real inline assembly -> mark TU for hybrid GAS `.s` + `/usr/bin/as`!
+        // Real inline assembly: the host assembles this function
         atomicOr(&env->has_real_asm, 1u);
 
         struct AsmOp {
@@ -6601,6 +6612,7 @@ struct FuncCompilerT {
         auto parse_operand_list = [&](bool is_out) {
             while (cur.pos < cur.end && cur.kind() != TK_COLON) {
                 if (n_ops >= MAX_ASM_OPS) {
+                    set_err(ERR_ASM_OPERAND);
                     while (cur.pos < cur.end && cur.kind() != TK_COLON) cur.pos++;
                     break;
                 }
@@ -6625,7 +6637,8 @@ struct FuncCompilerT {
 
                 // Constraint string
                 char cstr[64];
-                uint32_t clen = decode_strs(cstr, 63);
+                uint32_t clen = decode_strs(cstr, 64);
+                if (clen > 63u) { set_err(ERR_ASM_OPERAND); clen = 63u; }
                 uint32_t ci = 0;
                 while (ci < clen && cstr[ci] != ',') {
                     char ch = cstr[ci++];
@@ -6703,6 +6716,7 @@ struct FuncCompilerT {
         };
 
         // 2. Parse : outputs : inputs : clobbers : goto_labels
+        const bool extended = cur.pos < cur.end && cur.kind() == TK_COLON;
         if (cur.match(TK_COLON)) {
             parse_operand_list(true);
             if (cur.match(TK_COLON)) {
@@ -6711,7 +6725,8 @@ struct FuncCompilerT {
                     // Clobbers
                     while (cur.pos < cur.end && cur.kind() != TK_COLON) {
                         char cl[32];
-                        uint32_t cll = decode_strs(cl, 31);
+                        uint32_t cll = decode_strs(cl, 32);
+                        if (cll > 31u) { set_err(ERR_ASM_OPERAND); cll = 31u; }
                         const char* r = (cll > 0 && cl[0] == '%') ? (cl + 1) : cl;
                         uint32_t rl = (cll > 0 && cl[0] == '%') ? (cll - 1) : cll;
                         if (dev_streq_cstr(r, rl, "rax") || dev_streq_cstr(r, rl, "eax") || dev_streq_cstr(r, rl, "ax") || dev_streq_cstr(r, rl, "al")) clobber_mask |= (1u << RAX);
@@ -6728,14 +6743,31 @@ struct FuncCompilerT {
                         else if (dev_streq_cstr(r, rl, "r13") || dev_streq_cstr(r, rl, "r13d")) clobber_mask |= (1u << R13);
                         else if (dev_streq_cstr(r, rl, "r14") || dev_streq_cstr(r, rl, "r14d")) clobber_mask |= (1u << R14);
                         else if (dev_streq_cstr(r, rl, "r15") || dev_streq_cstr(r, rl, "r15d")) clobber_mask |= (1u << R15);
-                        else if (rl >= 4 && r[0] == 'x' && r[1] == 'm' && r[2] == 'm') xmm_clobbers |= 1u << (((rl == 5) ? 10 + r[4] : r[3]) - '0');
+                        else if (rl >= 3 && rl <= 4 && r[0] == 'r' && (r[rl - 1] == 'b' || r[rl - 1] == 'w') && r[1] >= '0' && r[1] <= '9') { // r8b, r15w
+                            const int n = (rl == 3) ? r[1] - '0' : 10 * (r[1] - '0') + r[2] - '0';
+                            if (n >= 8 && n <= 15) clobber_mask |= 1u << n; else set_err(ERR_ASM_OPERAND);
+                        }
+                        else if (dev_streq_cstr(r, rl, "ah")) clobber_mask |= 1u << RAX;
+                        else if (dev_streq_cstr(r, rl, "ch")) clobber_mask |= 1u << RCX;
+                        else if (dev_streq_cstr(r, rl, "dh")) clobber_mask |= 1u << RDX;
+                        else if (dev_streq_cstr(r, rl, "bh")) clobber_mask |= 1u << RBX;
+                        else if (dev_streq_cstr(r, rl, "sil")) clobber_mask |= 1u << RSI;
+                        else if (dev_streq_cstr(r, rl, "dil")) clobber_mask |= 1u << RDI;
+                        else if (rl >= 4 && rl <= 5 && (r[0] == 'x' || r[0] == 'y' || r[0] == 'z') && r[1] == 'm' && r[2] == 'm') { // the vectors contain the XMM registers
+                            const int n = (rl == 4) ? r[3] - '0' : 10 * (r[3] - '0') + r[4] - '0';
+                            if (n >= 0 && n <= 31) xmm_clobbers |= 1u << n; else set_err(ERR_ASM_OPERAND);
+                        }
                         else if (dev_streq_cstr(r, rl, "st")) x87_clobbers |= 1u;
                         else if (rl == 5 && r[0] == 's' && r[1] == 't' && r[2] == '(') x87_clobbers |= 1u << (r[3] - '0');
+                        // Nothing here lives in the flags, the MMX and the mask registers, or in memory it could change, across an asm; %rsp is the asm's to restore.
+                        else if (!(dev_streq_cstr(r, rl, "memory") || dev_streq_cstr(r, rl, "cc") || dev_streq_cstr(r, rl, "flags") || dev_streq_cstr(r, rl, "fpsr") || dev_streq_cstr(r, rl, "fpcr") || dev_streq_cstr(r, rl, "dirflag") || dev_streq_cstr(r, rl, "redzone") ||
+                                   dev_streq_cstr(r, rl, "rsp") || dev_streq_cstr(r, rl, "esp") || dev_streq_cstr(r, rl, "sp") || (rl == 3 && r[0] == 'm' && r[1] == 'm') || (rl == 2 && r[0] == 'k'))) set_err(ERR_ASM_OPERAND);
                         if (!cur.match(TK_COMMA)) break;
                     }
                     if (cur.match(TK_COLON)) {
                         // Goto labels (`asm goto (... : : : : lbl1, lbl2)`)
-                        while (cur.pos < cur.end && n_ops < MAX_ASM_OPS) {
+                        while (cur.pos < cur.end) {
+                            if (n_ops >= MAX_ASM_OPS) { set_err(ERR_ASM_OPERAND); break; }
                             if (cur.kind() == TK_IDENT) {
                                 AsmOp& op = ops[n_ops++];
                                 memset(&op, 0, sizeof(op));
@@ -7029,7 +7061,8 @@ struct FuncCompilerT {
         // 7. Re-decode template (Pass 4 nested `asm` operands may have reused sc->asm_tpl!) and instantiate -> env.asm_text!
         cur.pos = tpl_tok_s;
         cur.end = tpl_tok_e;
-        tpl_len = decode_strs(tpl, 4095);
+        tpl_len = decode_strs(tpl, tpl_cap);
+        if (tpl_len >= tpl_cap) tpl_len = tpl_cap - 1u;
         for (int i = 0; i < n_ops; i++) {
             if ((ops[i].kind == 2 || ops[i].kind == 4) && ops[i].sym_id < env->num_syms) {
                 env->syms[ops[i].sym_id].is_referenced = 2;
@@ -7037,10 +7070,10 @@ struct FuncCompilerT {
         }
         char* inst = sc->asm_inst;
         uint32_t ipos = 0;
-        const uint32_t icap = 8190;
-        auto putc_i = [&](char c) { if (ipos < icap) inst[ipos++] = c; };
-        auto puts_i = [&](const char* s, uint32_t l) { for (uint32_t k = 0; k < l && ipos < icap; k++) inst[ipos++] = s[k]; };
-        auto put_cstr = [&](const char* s) { while (*s && ipos < icap) inst[ipos++] = *s++; };
+        uint32_t icap = sizeof(sc->asm_inst);
+        auto putc_i = [&](char c) { if (ipos < icap) inst[ipos] = c; ipos++; }; // counts what doesn't fit
+        auto puts_i = [&](const char* s, uint32_t l) { for (uint32_t k = 0; k < l; k++) putc_i(s[k]); };
+        auto put_cstr = [&](const char* s) { while (*s) putc_i(*s++); };
         auto put_i64 = [&](int64_t v) {
             if (v < 0) { putc_i('-'); v = -v; }
             char tmp[24]; int k = 0;
@@ -7068,6 +7101,8 @@ struct FuncCompilerT {
         };
 
         uint32_t uniq_id = func_sym_id * 1024u + (asm_seq++);
+        uint32_t long_off = UINT32_MAX; // place of a text that is too long for the buffer
+        for (;;) {
         uint32_t ti = 0;
         bool in_dialect = false;
         while (ti < tpl_len) {
@@ -7128,6 +7163,7 @@ struct FuncCompilerT {
             }
 
             if (op_idx < 0) {
+                if (extended) set_err(ERR_ASM_OPERAND); // without operands, a single % is only a character
                 putc_i('%'); if (mod) putc_i(mod);
                 continue;
             }
@@ -7184,6 +7220,14 @@ struct FuncCompilerT {
             }
         }
         putc_i('\n');
+        if (ipos <= icap) break;
+        // Once more, right into the texts for the assembler, now that the length is known
+        long_off = tu_alloc_asm_text(*env, ipos + 1u);
+        if (long_off == UINT32_MAX) { ipos = 0; break; } // the batch is run again with more room
+        inst = env->asm_text + long_off;
+        icap = ipos;
+        ipos = 0;
+        }
 
         // Tier-1 On-GPU Inline-ASM Encoder: encodes common 1-instruction kernel inline asm
         // directly into IR_RAW_BYTES with ZERO GAS! Complex/directive/label asm falls through cleanly to Mini-GAS!
@@ -7479,7 +7523,10 @@ struct FuncCompilerT {
         };
 
         uint8_t raw_b[16]; uint8_t raw_len = 0;
-        if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
+        if (long_off != UINT32_MAX) {
+            inst[ipos] = '\0';
+            a.inline_asm(long_off, ipos);
+        } else if (!is_goto && try_encode_simple_asm(inst, ipos, raw_b, raw_len)) {
             if (raw_len > 0) a.raw_bytes(raw_b, raw_len);
         } else {
             uint32_t aoff = tu_alloc_asm_text(*env, ipos + 1);

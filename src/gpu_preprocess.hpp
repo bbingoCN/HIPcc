@@ -426,6 +426,7 @@ struct PpVfsShared {
     const VfsNrSeg*      nr_segs;
     bool                 unsigned_char;
     PpNotes              notes;
+    bool                 assembler = false; // `# text' is a comment, and ## may join anything
 };
 
 // Enriched VFS Directive Entry (built ONCE in Pass 0!)
@@ -3047,7 +3048,7 @@ __device__ __forceinline__ void pp_expand_iter(
 
             while (true) {
                 if (paste_at && out.len > paste_at) {
-                    if (out.len <= out.cap && !pp_paste_ok_ni(out.buf, paste_at, out.len)) { ctx.fail(PPE_PASTE, f.cur_line, f.u.subst.def_id); return; }
+                    if (out.len <= out.cap && !ctx.sh->assembler && !pp_paste_ok_ni(out.buf, paste_at, out.len)) { ctx.fail(PPE_PASTE, f.cur_line, f.u.subst.def_id); return; }
                     paste_at = 0u;
                 }
                 if (i >= blen) {
@@ -6894,6 +6895,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             int32_t name_at = 0;
             uint32_t line = 0;
             if (!pp_parse_line_directive_ni(st, sh, vfs, fr.file_id, line_of(line_start_no), dir, scr, line, name_at)) {
+                if (sh.assembler) continue; // `# 7 rounds follow' is a comment, too
                 stop(PPE_LINE, line_start_no);
                 break;
             }
@@ -6907,6 +6909,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (PpNote* n = sh.notes.add()) set_note(*n, PPN_WARNING, line_start_no, dir.global_start, dir.global_end - dir.global_start);
             continue;
         }
+        if (dk == DIR_BAD && sh.assembler) continue;
         if (dk == DIR_BAD) { stop(PPE_DIRECTIVE, line_start_no, dir.global_start, dir.global_end - dir.global_start); break; }
         if (dk == DIR_PRAGMA_PACK) {
             uint32_t plen = dir.global_end - dir.global_start;
@@ -11088,7 +11091,7 @@ struct GpuPpCache {
     uint32_t notes_cap = 256u;
     uint64_t stage_min = 0;
     // Diagnostics
-    bool unsigned_char = false;
+    bool unsigned_char = false, assembler = false;
     PpDevBuf file_err, notes, note_cnt, tmpl_seen, pch_seen, all_seen, exp_err, exp_cnt, big_cids, ctr_list, ctr_cids, ctr_base;
     std::vector<PpNote> tmpl_notes;   // of the -include files
     uint32_t tmpl_counter = 0;        // __COUNTER__ after the -include files, and after each shared header
@@ -11566,7 +11569,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     // Build Template Snapshot (CLI -D predefs + -include forced headers ONCE!)
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
     uint32_t* d_tmpl_fids = nullptr;
-    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, C.unsigned_char, {}};
+    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, C.unsigned_char, {}, C.assembler};
     PpTuState*  d_tstate  = C.tmpl_state.ensure<PpTuState>(1);
     PpChunk*    d_tchunks = nullptr;
     HIP_CHECK(hipMalloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
@@ -11855,7 +11858,8 @@ inline bool run_gpu_preprocessor_once(
         (const IfBcInst*)C.if_bc.ptr,
         (const VfsNrSeg*)C.vmd_nr_segs.ptr,
         C.unsigned_char,
-        {}
+        {},
+        C.assembler
     };
 
     sh.notes = pp_start_notes(num_tus);
@@ -12360,7 +12364,8 @@ inline void run_gpu_pp_refresh_pch_states(
         (const IfBcInst*)C.if_bc.ptr,
         (const VfsNrSeg*)C.vmd_nr_segs.ptr,
         C.unsigned_char,
-        {}
+        {},
+        C.assembler
     };
 
     sh.notes = pp_start_notes(num_pchs);
