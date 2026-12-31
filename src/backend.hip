@@ -4872,6 +4872,9 @@ struct DevBuf {
             if (ptr) HIP_CHECK(hipFree(ptr));
             HIP_CHECK(hipMalloc(&ptr, bytes));
             cap = bytes;
+            // To find what is read before it is written: the leftovers of other programs that are there otherwise are often zeros.
+            static const bool poison = getenv("HIP_CC_POISON") != nullptr;
+            if (poison) HIP_CHECK(hipMemset(ptr, 0x5B, bytes));
         }
         return (T*)ptr;
     }

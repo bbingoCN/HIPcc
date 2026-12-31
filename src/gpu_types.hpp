@@ -374,10 +374,9 @@ inline void tu_table_needs(const TuEnv& e, float (&need)[TBL_COUNT]) {
 // ============================================================
 __device__ inline void tu_init_builtin_types(TuEnv& env) {
     auto set = [&](uint32_t id, uint8_t k, uint8_t u, uint32_t sz, uint16_t al, uint32_t base = 0) {
-        TypeRec& t = env.types[id];
-        t.kind = k; t.is_unsigned = u; t.is_variadic = 0; t.is_complete = (k != TY_VOID);
-        t.is_packed = 0; t.is_vla = 0; t.addr_space = 0; t.align = al; t.size = sz; t.base = base;
-        t.array_len = 0; t.members_start = 0; t.members_count = 0; t.ptr_tid = UINT32_MAX;
+        TypeRec t{};
+        t.kind = k; t.is_unsigned = u; t.is_complete = (k != TY_VOID); t.align = al; t.size = sz; t.base = base; t.ptr_tid = UINT32_MAX;
+        env.types[id] = t;
     };
     set(TID_VOID,    TY_VOID,  0, 0,  1);
     set(TID_BOOL,    TY_BOOL,  1, 1,  1);
