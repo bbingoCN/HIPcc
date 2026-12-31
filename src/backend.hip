@@ -333,6 +333,7 @@ __global__ __launch_bounds__(32, 10) void k_decl_prescan_giant(
     const uint32_t* __restrict__ d_giant_tus,
     uint32_t n_giant,
     PreDeclItem* __restrict__ d_pre_items,
+    uint32_t pre_cap,
     uint32_t* __restrict__ d_pre_cnts)
 {
     uint32_t g = blockIdx.x / GIANT_W;
@@ -348,10 +349,35 @@ __global__ __launch_bounds__(32, 10) void k_decl_prescan_giant(
     uint32_t ce = (w + 1u == GIANT_W) ? t_end : find_safe_tu_cut_warp(ts, t_start + (w + 1u) * step, t_start, t_end, lane);
     uint32_t cnt = 0u;
     if (cs < ce) {
-        PreDeclItem* my_out = d_pre_items + (size_t)(g * GIANT_W + w) * MAX_PRE_PER_CHUNK;
-        run_giant_tu_prescan_warp(ts, cs, ce, my_out, MAX_PRE_PER_CHUNK, cnt, lane);
+        PreDeclItem* my_out = d_pre_items + (size_t)(g * GIANT_W + w) * pre_cap;
+        run_giant_tu_prescan_warp(ts, cs, ce, my_out, pre_cap, cnt, lane);
     }
     if (lane == 0) d_pre_cnts[g * GIANT_W + w] = cnt;
+}
+
+// The lengths of all asm texts outside of functions in the large files, see measure_top_asm(). d_most: the most room in a file
+__global__ void k_top_asm_measure(TokenStreamSoA ts, uint32_t n_giant, PreDeclItem* __restrict__ d_pre_items, uint32_t pre_cap, const uint32_t* __restrict__ d_pre_cnts, uint32_t* __restrict__ d_room, uint32_t* __restrict__ d_most) {
+    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W;
+    if (g >= n_giant) return;
+    PreDeclItem* items = d_pre_items + (size_t)chunk * pre_cap;
+    uint32_t room = 0u;
+    for (uint32_t i = threadIdx.x; i < d_pre_cnts[chunk]; i += blockDim.x) if (items[i].meta >> 24 == PRE_TOP_ASM) room += measure_top_asm(ts, items[i]);
+    if (room) atomicMax(d_most, atomicAdd(&d_room[g], room) + room);
+}
+
+// Writes these texts to the places that k_decl_pass has given them.
+__global__ void k_top_asm_copy(TokenStreamSoA ts, const uint32_t* __restrict__ d_giant_tus, uint32_t n_giant, const PreDeclItem* __restrict__ d_pre_items, uint32_t pre_cap, const uint32_t* __restrict__ d_pre_cnts, const TuEnv* __restrict__ d_envs) {
+    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W;
+    if (g >= n_giant) return;
+    char* text = d_envs[d_giant_tus[g]].asm_text;
+    const PreDeclItem* items = d_pre_items + (size_t)chunk * pre_cap;
+    for (uint32_t i = threadIdx.x; i < d_pre_cnts[chunk]; i += blockDim.x) {
+        const PreDeclItem& it = items[i];
+        if (it.meta >> 24 != PRE_TOP_ASM || !(it.meta & TOP_ASM_COPY)) continue;
+        uint32_t w = it.extra;
+        for (uint32_t t = it.aux0; t < it.aux1; t++) w += decode_asm_str(ts, t, text + w);
+        text[w] = '\n';
+    }
 }
 
 // Persistent LPT work-stealing 32-Thread Warp-Cooperative Phase 3A Decl Pass!
@@ -378,7 +404,7 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
     uint32_t* __restrict__ d_def_init_cnt = nullptr,
     uint32_t max_def_inits = 0,
     const int32_t* __restrict__ d_tu_giant_idx = nullptr,
-    const PreDeclItem* __restrict__ d_pre_items = nullptr,
+    PreDeclItem* __restrict__ d_pre_items = nullptr,
     const uint32_t* __restrict__ d_pre_cnts = nullptr)
 {
     __shared__ DeclHotCache s_hot;
@@ -406,7 +432,7 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
             cnt = init_jobs;
         }
         int32_t gidx = (d_tu_giant_idx && d_pre_items && d_pre_cnts) ? d_tu_giant_idx[tu] : -1;
-        const PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * MAX_PRE_PER_CHUNK) : nullptr;
+        PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * pre_per_chunk(num_tus)) : nullptr;
         const uint32_t*    my_pc  = (gidx >= 0) ? (d_pre_cnts  + (size_t)gidx * GIANT_W) : nullptr;
         uint32_t stats3a[3] = {0u, 0u, 0u};
         run_tu_decl_pass_dev_warp(
@@ -415,7 +441,7 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
             d_deferred, d_deferred_cnt, max_deferred,
             d_def_structs, d_def_struct_cnt, max_def_structs,
             d_def_inits, d_def_init_cnt, max_def_inits,
-            d_trace ? stats3a : nullptr, my_pre, my_pc);
+            d_trace ? stats3a : nullptr, my_pre, my_pc, pre_per_chunk(num_tus));
         if (lane == 0) {
             d_envs[tu].hot_cache = nullptr;
             d_tu_func_counts[tu] = cnt;
@@ -4230,6 +4256,26 @@ __device__ __forceinline__ uint32_t* data_owners(const TuEnv& env, uint32_t* d_o
     return d_owners + (size_t)(env.data - d_data) / 4u;
 }
 
+// Marks the names in asm outside of functions, before k_post_ir_seed. A generated file can have megabytes of it, so
+// `per_file` blocks share the text of each file.
+__global__ void k_post_ir_asm_names(const char* __restrict__ d_src, TuEnv* __restrict__ d_envs, uint32_t num_tus, uint32_t per_file) {
+    if (blockIdx.x >= num_tus * per_file) return;
+    TuEnv& env = d_envs[blockIdx.x / per_file];
+    const uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
+    for (uint32_t k = 0; k < env.num_top_asms && k < MAX_TOP_ASMS; k++) {
+        const char* text = env.asm_text + env.top_asm_offs[k];
+        const uint32_t len = env.top_asm_lens[k];
+        auto in_name = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'; };
+        for (uint32_t p = blockIdx.x % per_file * blockDim.x + threadIdx.x; p < len; p += blockDim.x * per_file) {
+            if (!in_name(text[p]) || (p > 0u && in_name(text[p - 1u]))) continue;
+            uint32_t e = p + 1u;
+            while (e < len && in_name(text[e])) e++;
+            const int32_t s = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(text + p, e - p), text + p, e - p);
+            if (s >= 0 && (uint32_t)s < nsyms) mark_used(env, (uint32_t)s);
+        }
+    }
+}
+
 __global__ void k_post_ir_seed(
     uint32_t* __restrict__ d_owners,
     const uint8_t* __restrict__ d_data,
@@ -4258,19 +4304,6 @@ __global__ void k_post_ir_seed(
         else if (v.section == SEC_DATA && v.type_id < env.max_types) {
             const uint32_t from = (uint32_t)v.val, to = std::min(from + env.types[v.type_id].size, env.data_size);
             for (uint32_t b = from; b < to; b += 4u) owner[b / 4u] = s;
-        }
-    }
-    // Names in asm outside of functions
-    for (uint32_t k = 0; k < env.num_top_asms && k < 64u; k++) {
-        const char* text = env.asm_text + env.top_asm_offs[k];
-        const uint32_t len = env.top_asm_lens[k];
-        auto in_name = [](char c) { return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '$' || c == '.'; };
-        for (uint32_t p = tid; p < len; p += blockDim.x) {
-            if (!in_name(text[p]) || (p > 0u && in_name(text[p - 1u]))) continue;
-            uint32_t e = p + 1u;
-            while (e < len && in_name(text[e])) e++;
-            const int32_t s = tu_find_sym_ro(env, d_src, env.sym_hash, fnv1a_hash(text + p, e - p), text + p, e - p);
-            if (s >= 0 && (uint32_t)s < nsyms) mark_used(env, (uint32_t)s);
         }
     }
     for (uint32_t s = tid; s < nsyms; s += blockDim.x) {
@@ -4800,7 +4833,7 @@ struct BackendPool {
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
-    DevBuf giant_tus, tu_giant_idx, pre_items, pre_cnts;
+    DevBuf top_asm_room, giant_tus, tu_giant_idx, pre_items, pre_cnts;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
@@ -4827,7 +4860,7 @@ struct BackendPool {
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
-        giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
+        top_asm_room.release(); giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -5473,7 +5506,7 @@ static uint32_t run_backend_once(
         for (uint32_t g = 0; g < n_giant; g++) h_gmap[h_giant_tus[g]] = (int32_t)g;
         d_giant_tus    = P.giant_tus.ensure<uint32_t>(n_giant);
         d_tu_giant_idx = P.tu_giant_idx.ensure<int32_t>(num_tus);
-        d_pre_items    = P.pre_items.ensure<PreDeclItem>((size_t)n_giant * GIANT_W * MAX_PRE_PER_CHUNK);
+        d_pre_items    = P.pre_items.ensure<PreDeclItem>((size_t)n_giant * GIANT_W * pre_per_chunk(num_tus));
         d_pre_cnts     = P.pre_cnts.ensure<uint32_t>(n_giant * GIANT_W);
         HIP_CHECK(hipMemcpyAsync(d_giant_tus, h_giant_tus.data(), sizeof(uint32_t) * n_giant, hipMemcpyHostToDevice));
         HIP_CHECK(hipMemcpyAsync(d_tu_giant_idx, h_gmap.data(), sizeof(int32_t) * num_tus, hipMemcpyHostToDevice));
@@ -5503,9 +5536,19 @@ static uint32_t run_backend_once(
             d_envs, d_raw_jobs, MAX_JOBS_TU, d_fcnt, num_tus);
     }
     if (tr) HIP_CHECK(hipEventRecord(de_cl));
+    uint32_t top_asm_room = 0u;
     if (n_giant > 0u) {
         k_decl_prescan_giant<<<n_giant * GIANT_W, 32>>>(
-            ts, d_tus, d_giant_tus, n_giant, d_pre_items, d_pre_cnts);
+            ts, d_tus, d_giant_tus, n_giant, d_pre_items, pre_per_chunk(num_tus), d_pre_cnts);
+        uint32_t* d_room = P.top_asm_room.ensure<uint32_t>(n_giant + 1u);
+        HIP_CHECK(hipMemsetAsync(d_room, 0, sizeof(uint32_t) * (n_giant + 1u)));
+        k_top_asm_measure<<<n_giant * GIANT_W, 256>>>(ts, n_giant, d_pre_items, pre_per_chunk(num_tus), d_pre_cnts, d_room, d_room + n_giant);
+        HIP_CHECK(hipMemcpy(&top_asm_room, d_room + n_giant, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        // Known this early, a table that is too small costs next to nothing. In a large batch, the file is set aside later.
+        if (num_tus <= 8u && top_asm_room > MAX_ASM_TXT_TU) {
+            scale.need[TBL_ASM] = (float)(top_asm_room + top_asm_room / 8u) / (float)MAX_ASM_TXT_TU;
+            return 1u << TBL_ASM;
+        }
     }
     if (tr) HIP_CHECK(hipEventRecord(de_pre));
     k_decl_pass<<<decl_workers, 32>>>(
@@ -5515,6 +5558,7 @@ static uint32_t run_backend_once(
         tr ? (d_bumps + 24) : nullptr,
         d_def_inits, d_bumps + 17, max_def_inits,
         d_tu_giant_idx, d_pre_items, d_pre_cnts);
+    if (top_asm_room) k_top_asm_copy<<<n_giant * GIANT_W, 256>>>(ts, d_giant_tus, n_giant, d_pre_items, pre_per_chunk(num_tus), d_pre_cnts, d_envs);
     if (tr) HIP_CHECK(hipEventRecord(de_3a));
     // Phase 3B-Struct Part 1A (FAST): 32-thread SMEM 12-field zero-divergence parser (256 thr/SM on all cores)
     k_decl_deferred_structs_fast<<<sm_cnt * 8u, 32>>>(
@@ -5874,6 +5918,12 @@ static uint32_t run_backend_once(
         return full;
     };
     if (uint32_t full = full_tables()) return full;
+    uint32_t most_asm = 0u;
+    for (const TuEnv& env : h_envs) most_asm = std::max(most_asm, env.num_top_asms ? env.asm_text_used : 0u);
+    auto mark_asm_names = [&]() {
+        const uint32_t per_file = std::max(1u, std::min(most_asm / 16384u, 1024u / num_tus));
+        if (most_asm) k_post_ir_asm_names<<<num_tus * per_file, 128>>>(ts.d_src, d_envs, num_tus, per_file);
+    };
     if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
 
     // Clear sym_hash_ro right before ParseIR (Sort/ConstEval benefited from L1-cached read-only sym_hash!)
@@ -6268,6 +6318,7 @@ static uint32_t run_backend_once(
         if (tr) HIP_CHECK(hipEventRecord(pe_flow));
 
         // 6. Warp-Parallel Global Post-IR Dead `static inline` Pruning on all cores
+        mark_asm_names();
         k_post_ir_seed<<<num_tus, 128>>>(d_owners, d_all_data, ts.d_src, d_tus, d_envs, d_jobs, num_tus);
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
         for (;;) {
@@ -6286,6 +6337,7 @@ static uint32_t run_backend_once(
         }
         k_post_ir_finalize<<<num_tus, 128>>>(d_tus, d_envs, d_jobs, d_meta, num_tus);
     } else {
+        mark_asm_names();
         k_post_ir_seed<<<num_tus, 128>>>(d_owners, d_all_data, ts.d_src, d_tus, d_envs, d_jobs, num_tus); // tables still use names
         k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_par_ctrl + 8);
     }

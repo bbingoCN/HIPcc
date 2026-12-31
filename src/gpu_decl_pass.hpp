@@ -52,7 +52,9 @@ static constexpr uint8_t INIT_ASSERT = 2; // the `(` and `)` of a _Static_assert
 // Multi-Warp Giant-TU Phase 3A Pre-Scan Records (read-only parallel token classification across GIANT_W warps!)
 static constexpr uint32_t GIANT_W           = 16u;
 static constexpr uint32_t MAX_GIANT_TUS     = 192u;
-static constexpr uint32_t MAX_PRE_PER_CHUNK = 3072u;
+// Items for each part of a large file. In a batch of few files, there is memory for more: a generated file can have tens of
+// thousands of short asm statements.
+__host__ __device__ constexpr uint32_t pre_per_chunk(uint32_t num_tus) { return num_tus <= 8u ? 16384u : 3072u; }
 
 enum PreDeclKind : uint8_t {
     PRE_NONE        = 0,
@@ -64,9 +66,13 @@ enum PreDeclKind : uint8_t {
     PRE_EXTERN_VAR  = 6, // start_pos, end_pos(=semi_p), meta=(6<<24)
     PRE_ENUM        = 7, // start_pos(=lb), end_pos(=rb), aux0(=tag_tok or UINT32_MAX), aux1(=decl_start), extra(=after_semi), meta=(7<<24)|(is_expr<<16)
     PRE_ADDRESSABLE   = 8, // start_pos(=name_tok), end_pos(=target_tok), aux0(=sec_str_tok), aux1(=decl_start), extra(=after_semi), meta=(8<<24)
-    PRE_TOP_ASM       = 9, // start_pos(=asm_kw_pos), end_pos(=after_semi), aux0(=first_str_tok), aux1(=after_last_str_tok), meta=(9<<24)
+    PRE_TOP_ASM       = 9, // start_pos(=asm_kw_pos), end_pos(=after_semi), aux0(=first_str_tok), aux1(=after_last_str_tok), meta=(9<<24)|flags, extra: see TOP_ASM_PLAIN
     PRE_EXTERN_TYPEOF = 10 // start_pos(=decl_start), end_pos(=after_semi), aux0(=ident_tok), meta=(10<<24)
 };
+
+// A PRE_TOP_ASM whose text stays text. `extra` is the length of its text at first, see measure_top_asm(), and with
+// TOP_ASM_COPY the place in TuEnv::asm_text where k_top_asm_copy has to write it.
+static constexpr uint32_t TOP_ASM_PLAIN = 1u << 16, TOP_ASM_COPY = 1u << 17;
 
 struct PreDeclItem {
     uint32_t start_pos;
@@ -6936,6 +6942,38 @@ __device__ __forceinline__ uint32_t decode_asm_str(const TokenStreamSoA& ts, uin
     return w;
 }
 
+// Finds out how long the text of a PRE_TOP_ASM is, and whether it can be written later. That is not so if
+// try_emit_export_symbol_dev() or try_emit_initcall_dev() could make data of it: they look for `.section ".export_symbol"`
+// and `.section ".initcall`. Returns the room that it takes at most.
+__device__ __forceinline__ uint32_t measure_top_asm(const TokenStreamSoA& ts, PreDeclItem& it) {
+    static constexpr char SECTION[] = ".section", EXPORT[] = "\".export_symbol\"", INITCALL[] = "\".initcall";
+    uint32_t len = 0u, state = 0u, at = 0u; // state: 0 before `.section`, 1 in it, 2 behind it, 3 and 4 in one of the names, 5 neither
+    bool special = false;
+    for (uint32_t t = it.aux0; t < it.aux1; t++) {
+        const uint32_t n = decode_asm_str(ts, t, nullptr);
+        len += n;
+        if (state == 5u || special) continue;
+        // These are short tokens at the start, which are decoded again to look at them.
+        char text[64];
+        if (__ldg(ts.d_len + t) > sizeof(text)) { special = true; continue; } // maybe
+        decode_asm_str(ts, t, text);
+        for (uint32_t i = 0; i < n && state != 5u && !special; i++) {
+            const char c = text[i];
+            const bool space = c == ' ' || c == '\t' || c == '\n' || c == '\r';
+            if (state == 0u) { if (space || c == ';') continue; state = 1u; at = 0u; }
+            if (state == 1u) { if (c != SECTION[at++]) state = 5u; else if (!SECTION[at]) state = 2u; continue; }
+            if (state == 2u) { if (space) continue; if (c != '"') { state = 5u; continue; } state = 3u; at = 0u; }
+            if (at == 2u) state = c == EXPORT[2] ? 3u : 4u; // both start with `".`
+            const char* name = state == 3u ? EXPORT : INITCALL;
+            if (c != name[at++]) state = 5u;
+            else if (!name[at]) special = true;
+        }
+    }
+    it.extra = len;
+    if (len > 0u && !special) it.meta |= TOP_ASM_PLAIN;
+    return len + 2u;
+}
+
 // Handles a top-level `asm [qualifiers] ( TK_STR+ ) ;`. With `whole_warp` all 32 lanes call this and share the work.
 __device__ inline void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str, bool whole_warp)
@@ -8537,7 +8575,7 @@ __device__ inline uint32_t find_safe_tu_cut_warp(
         bool ok = false;
         if (p < tok_end && __ldg(depths + p) == 0) {
             uint8_t k = __ldg(kinds + p);
-            if (k == TK_STATIC || k == TK_EXTERN || k == TK_TYPEDEF || k == TK_INLINE || k == TK_STATIC_ASSERT) {
+            if (k == TK_STATIC || k == TK_EXTERN || k == TK_TYPEDEF || k == TK_INLINE || k == TK_STATIC_ASSERT || k == TK_ASM) {
                 uint8_t kp = __ldg(kinds + p - 1u);
                 int32_t dp = __ldg(depths + p - 1u);
                 if ((kp == TK_SEMI && dp == 0) || (kp == TK_RBRACE && dp == 1)) ok = true;
@@ -9175,7 +9213,8 @@ static __device__ __noinline__ void warp_exec_pre_stream(
     DeferredStructDef* deferred_structs,
     uint32_t* deferred_struct_cnt,
     uint32_t max_deferred_structs,
-    const PreDeclItem* pre_items,
+    PreDeclItem* pre_items,
+    uint32_t pre_cap, // pre_per_chunk()
     const uint32_t* pre_cnts,
     uint32_t& io_pre_chunk,
     uint32_t& io_pre_idx,
@@ -9209,7 +9248,7 @@ static __device__ __noinline__ void warp_exec_pre_stream(
 
     while (pc < GIANT_W) {
         while (pi < pcn) {
-            const PreDeclItem* base = pre_items + pc * MAX_PRE_PER_CHUNK + pi;
+            PreDeclItem* base = pre_items + pc * pre_cap + pi;
             uint32_t first_meta = __ldg(&base[0].meta);
             uint8_t pk = (uint8_t)(first_meta >> 24);
 
@@ -9404,6 +9443,34 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                 continue;
             }
 
+            // Plain text of asm outside of functions: only its place is decided here, because it depends on all before it.
+            // k_top_asm_copy writes the text. The first ones get an entry each, all others follow the last one, 32 at a time.
+            if (pk == PRE_TOP_ASM && (first_meta & TOP_ASM_PLAIN) && env.asm_text) {
+                uint32_t mode = 0u, used = 0u; // 1: an own entry, 2: behind the last one, 0: there is something between
+                if (lane == 0) { used = env.asm_text_used; mode = env.num_top_asms < MAX_TOP_ASMS ? 1u : tu_top_asm_joins(env) ? 2u : 0u; }
+                mode = __shfl_sync(0xFFFFFFFFu, mode, 0);
+                used = __shfl_sync(0xFFFFFFFFu, used, 0);
+                if (mode != 0u) {
+                    const uint32_t take = mode == 1u ? 1u : std::min(32u, pcn - pi);
+                    const bool plain = lane < take && (base[lane].meta >> 24) == PRE_TOP_ASM && (base[lane].meta & TOP_ASM_PLAIN);
+                    const uint32_t stop = __ballot_sync(0xFFFFFFFFu, !plain), n = stop ? (uint32_t)__ffs((int)stop) - 1u : 32u;
+                    uint32_t sum = lane < n ? base[lane].extra + 1u : 0u; // and a newline
+                    const uint32_t mine = sum;
+                    for (uint32_t d = 1u; d < 32u; d *= 2u) { const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, sum, d); if (lane >= d) sum += up; }
+                    const uint32_t from = mode == 1u ? used : used - 1u, total = __shfl_sync(0xFFFFFFFFu, sum, 31);
+                    const bool fits = from + total + 1u <= env.asm_text_cap;
+                    if (lane < n && fits) { base[lane].extra = from + sum - mine; base[lane].meta |= TOP_ASM_COPY; }
+                    __syncwarp();
+                    if (lane == 0) {
+                        env.asm_text_used = from + total + 1u; // counts on if it doesn't fit
+                        if (fits) { env.asm_text[from + total] = '\0'; tu_add_top_asm(env, from, total); }
+                        io_n_decls += n;
+                    }
+                    pi += n;
+                    continue;
+                }
+            }
+
             // Remaining kinds (`PRE_ADDRESSABLE`, `PRE_TOP_ASM`, `PRE_EXTERN_TYPEOF`, `PRE_SERIAL`) MAY look up functions -> flush pending PRE_FUNC batch first!
             flush_funcs();
 
@@ -9485,8 +9552,9 @@ __device__ inline void run_tu_decl_pass_dev_warp(
     uint32_t* deferred_init_cnt = nullptr,
     uint32_t max_deferred_inits = 0,
     uint32_t* out_3a_stats = nullptr,
-    const PreDeclItem* pre_items = nullptr,
-    const uint32_t* pre_cnts = nullptr)
+    PreDeclItem* pre_items = nullptr,
+    const uint32_t* pre_cnts = nullptr,
+    uint32_t pre_cap = 0)
 {
     uint32_t lane = threadIdx.x;
     TokCursor cur{};
@@ -10466,7 +10534,7 @@ __device__ inline void run_tu_decl_pass_dev_warp(
             warp_exec_pre_stream(ts, td.tu_id, env, my_jobs, max_jobs_per_tu, n_jobs, ws,
                                  deferred_arr, deferred_count, max_deferred,
                                  deferred_structs, deferred_struct_cnt, max_deferred_structs,
-                                 pre_items, pre_cnts, pre_chunk, pre_idx, pre_cn,
+                                 pre_items, pre_cap, pre_cnts, pre_chunk, pre_idx, pre_cn,
                                  def_chunk_base, def_chunk_rem, dstr_chunk_base, dstr_chunk_rem,
                                  cached_addr_vsec, n_decls_tot, lane);
             if (lane == 0 && out_3a_stats) clk_scan += (clock64() - ts0);
