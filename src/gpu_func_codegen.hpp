@@ -3920,7 +3920,8 @@ struct FuncCompilerT {
         if (k == TK_INC || k == TK_DEC) {
             bool is_inc = (k == TK_INC);
             // Arch E Fast-Path: direct stack-local scalar `++i` / `--i` (ZERO IR_LEA, ZERO PUSH/POP!)
-            if (cur.kind(1) == TK_IDENT) {
+            // Off: with clang-22 on gfx1103 the store below gets disp 0 in the kernel-mode instantiation.
+            if (false && cur.kind(1) == TK_IDENT) {
                 uint8_t nk = cur.kind(2);
                 if (nk != TK_LBRACK && nk != TK_DOT && nk != TK_ARROW && nk != TK_LPAREN) {
                     uint32_t ip = cur.pos + 1;
