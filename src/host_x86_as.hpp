@@ -6,6 +6,9 @@
 #include <deque>
 #include <map>
 #include <memory>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // ============================================================
 // Assembler for x86-64 in GNU as syntax (AT&T operands), from text to a relocatable ELF64 object.
@@ -73,7 +76,10 @@ public:
     // The `f.size` bytes at `at` are to become f.val; `end` is the position a relative value counts from.
     void add_fix(const Fix& f, uint32_t at, uint32_t end, bool branch = false) {
         Seg& s = cur();
-        s.fixes.push_back({f, (uint32_t)s.frags.size() - 1, at, (int32_t)(end - at), branch, mode, line, place_text() + (where.empty() ? "" : "' of `" + where)});
+        const size_t text = fix_text.size();
+        fix_text.append(cur_text, 0, 120);
+        if (!where.empty()) fix_text.append("' of `").append(where);
+        s.fixes.push_back({f, (uint32_t)s.frags.size() - 1, at, (int32_t)(end - at), branch, mode, line, (uint32_t)text, (uint32_t)(fix_text.size() - text)});
     }
     void set_global(int sym, bool weak) { symbols[sym].bind = weak ? STB_WEAK : STB_GLOBAL; symbols[sym].explicit_bind = true; }
     void set_type(int sym, uint8_t type) { symbols[sym].type = type; }
@@ -117,7 +123,11 @@ public:
         const size_t depth = inputs.size() - 1, conds = cond.size();
         std::string st;
         ended = false;
-        while (error.empty() && !ended && next_statement(st, depth)) statement(st);
+        while (error.empty() && !ended) {
+            number_lines();
+            if (!next_statement(st, depth)) break;
+            statement(st);
+        }
         while (inputs.size() > depth) pop_input();
         if (error.empty() && cond.size() > conds) fail("`.if' without `.endif'");
         cond.resize(conds);
@@ -177,7 +187,7 @@ private:
         int32_t  end;                          // distance to where a relative value counts from
         bool     branch;
         int      mode, line;
-        std::string text;
+        uint32_t text, text_len;               // for messages, in fix_text
     };
     struct Seg { // one subsection
         int      section = 0, number = 0;
@@ -230,6 +240,7 @@ private:
     bool                altmacro = false, ended = false;
     int                 local_seq = 0;
     std::string         cur_text;              // the statement, for messages
+    std::string         fix_text;              // the statements of all fixups, one after the other
     std::vector<std::string> files;            // .file "name"
     uint8_t             pending_prefix = 0;
 
@@ -250,11 +261,11 @@ private:
         return where.empty() ? std::string() : where + ": ";
     }
     bool fail(const std::string& m) { return fail_at(cur_text, m); }
-    bool fail_at(const std::string& text, const std::string& m, int ln = -1) {
+    bool fail_at(std::string_view text, const std::string& m, int ln = -1) {
         if (error.empty()) {
             error = location(ln < 0 ? line : ln) + (part_of_file ? "" : "error: ") + m;
             if (!text.empty() && m.find(text) == std::string::npos) {
-                std::string t = text.substr(0, 120);
+                std::string t(text.substr(0, 120));
                 for (char& c : t) if (c == '\t' || c == '\n') c = ' ';
                 error += " in `" + t + "'";
             }
@@ -291,7 +302,28 @@ private:
     bool strip_comments(std::string_view s, std::string& out) {
         out.reserve(s.size() + 1);
         bool bol = true;
+        [[maybe_unused]] size_t seen = 0; // up to here, blocks are of no use
         for (size_t i = 0; i < s.size();) {
+#if defined(__AVX2__)
+            // Whole blocks as long as nothing in them could begin a comment or a string
+            const size_t from = i;
+            for (; i >= seen && i + 32 <= s.size(); i += 32) {
+                const __m256i v = _mm256_loadu_si256((const __m256i*)(s.data() + i));
+                auto is = [&](char c) { return _mm256_cmpeq_epi8(v, _mm256_set1_epi8(c)); };
+                const uint32_t stop = (uint32_t)_mm256_movemask_epi8(_mm256_or_si256(_mm256_or_si256(is('/'), is('#')), _mm256_or_si256(is('"'), is('\''))));
+                if (stop) { seen = i + (size_t)__builtin_ctz(stop) + 1; break; }
+                const __m256i white = _mm256_or_si256(is('\t'), _mm256_or_si256(is('\r'), is('\f')));
+                char block[32];
+                _mm256_storeu_si256((__m256i*)block, _mm256_blendv_epi8(v, _mm256_set1_epi8(' '), white));
+                out.append(block, 32);
+            }
+            if (i > from) {
+                size_t k = i;
+                while (k > from && space(s[k - 1])) k--;
+                if (k > from) bol = s[k - 1] == '\n';
+                if (i == s.size()) break;
+            }
+#endif
             const char c = s[i];
             if (c == '\n') { out += c; i++; bol = true; continue; }
             if (space(c)) { out += ' '; i++; continue; }
@@ -380,6 +412,62 @@ private:
             return true;
         }
         return false;
+    }
+
+    // Large tables are little else than lines like `.byte 0x09, 0x54`. This writes the ones that come next, as long as
+    // they have nothing but numbers, and leaves the first other statement to statement().
+    void number_lines() {
+        if (!active()) return;
+        Input& in = inputs.back();
+        const char* const t = in.text.data();
+        const size_t n = in.text.size();
+        for (;;) {
+            size_t p = in.pos;
+            int lines = 0;
+            for (; p < n && (space(t[p]) || t[p] == '\n'); p++) lines += t[p] == '\n';
+            size_t e = p;
+            while (e < n && (t[e] == '.' || digit(t[e]) || (t[e] >= 'a' && t[e] <= 'z'))) e++;
+            const std::string_view d(t + p, e - p);
+            if (d.size() < 4 || d[0] != '.' || e == n || !space(t[e])) return;
+            const int size = d == ".byte" ? 1 : d == ".long" || d == ".int" || d == ".4byte" ? 4 : d == ".short" || d == ".word" || d == ".2byte" || d == ".value" ? 2 : d == ".quad" || d == ".8byte" ? 8 : 0;
+            if (!size || (!macros.empty() && macros.count(std::string(d)))) return;
+            uint8_t buf[256];
+            size_t  used = 0;
+            std::vector<uint8_t>& data = cur().data;
+            const size_t before = data.size();
+            for (p = e;;) {
+                while (p < n && space(t[p])) p++;
+                const bool minus = p < n && t[p] == '-';
+                p += minus;
+                uint64_t v = 0;
+                const size_t st = p;
+                size_t digits = 0;
+                bool plain = true;
+                if (p + 1 < n && t[p] == '0' && t[p + 1] == 'x') {
+                    for (p += 2; p < n; p++, digits++) {
+                        const char c = t[p], l = (char)(c | 32);
+                        if (!digit(c) && (l < 'a' || l > 'f')) break;
+                        v = v << 4 | (uint64_t)(digit(c) ? c - '0' : l - 'a' + 10);
+                    }
+                    plain = digits && digits <= 16;
+                } else {
+                    for (; p < n && digit(t[p]); p++, digits++) v = v * 10 + (uint64_t)(t[p] - '0');
+                    plain = digits && digits <= 18 && (digits == 1 || t[st] != '0'); // not an octal one
+                }
+                while (p < n && space(t[p])) p++;
+                const bool more = p < n && t[p] == ',', end = p == n || t[p] == '\n' || t[p] == ';';
+                if (!plain || (!more && !end) || (size < 8 && v >> (8 * size))) { data.resize(before); return; }
+                if (minus) v = 0 - v;
+                memcpy(buf + used, &v, 8);
+                used += (size_t)size;
+                if (used > sizeof buf - 8 || end) { data.insert(data.end(), buf, buf + used); used = 0; }
+                if (end) break;
+                p++;
+            }
+            in.line += lines + (p < n && t[p] == '\n');
+            in.pos = p + 1;
+            cur().after_data = true;
+        }
     }
 
     // ---- symbols ----
@@ -1008,7 +1096,7 @@ private:
 
     // ---- statements ----
     bool statement(const std::string& st) {
-        cur_text = std::string(trim(st));
+        cur_text.assign(trim(st));
         std::string_view s = cur_text;
         if (!active()) {
             size_t n = 0;
@@ -2310,7 +2398,7 @@ private:
     }
 
     // Fills in the field at address `at`, or leaves it to the linker.
-    bool apply(int section, const Fix& f, uint64_t at, int32_t end, bool branch, bool jump, int md, const std::string& text, int ln) {
+    bool apply(int section, const Fix& f, uint64_t at, int32_t end, bool branch, bool jump, int md, std::string_view text, int ln) {
         Section& s = sections[section];
         Result r = resolve(f.val);
         if (!r.ok) return fail_at(text, "this expression can't be computed or left to the linker", ln);
@@ -2355,7 +2443,7 @@ private:
         if (y.name == "_GLOBAL_OFFSET_TABLE_" && !f.val.mod && pcrel) t = f.size == 8 ? REL_GOTPC64 : f.size == 4 ? REL_GOTPC32 : 0;
         else t = reloc_type(g, pcrel, branch, own == 0 && (r.kind == Result::Ext || y.bind != STB_LOCAL), md);
         if (!t) return fail_at(text, "there is no relocation for this expression in a field of " + std::to_string(f.size) + " bytes", ln);
-        if ((t == REL_TPOFF32 || t == REL_DTPOFF32 || t == REL_GOT32) && !f.sign && t != REL_DTPOFF32 && !f.pcrel && text[0] != '.') return fail_at(text, "the field is not sign-extended, but the relocation is", ln);
+        if ((t == REL_TPOFF32 || t == REL_DTPOFF32 || t == REL_GOT32) && !f.sign && t != REL_DTPOFF32 && !f.pcrel && (text.empty() || text[0] != '.')) return fail_at(text, "the field is not sign-extended, but the relocation is", ln);
         const bool merged = r.kind == Result::Place && (sections[(size_t)r.base].flags & SHF_M) && (pcrel || own != 0);
         const bool by_symbol = r.kind == Result::Ext || y.bind != STB_LOCAL || (f.val.mod && f.val.mod != MOD_PLT) || y.type == STT_GNU_IFUNC || y.type == STT_TLS || merged;
         if (by_symbol) { symbols[r.sym].needed = true; s.relocs.push_back({at, r.sym, -1, t, own + add}); }
@@ -2414,10 +2502,11 @@ private:
                 const Seg& g = segs[gi];
                 for (const Fixup& x : g.fixes) {
                     const Frag& f = g.frags[x.frag];
-                    if (!apply((int)si, x.f, g.base + f.addr + (x.at - f.start), x.end, x.branch, false, x.mode, x.text, x.line)) return false;
+                    if (!apply((int)si, x.f, g.base + f.addr + (x.at - f.start), x.end, x.branch, false, x.mode, std::string_view(fix_text).substr(x.text, x.text_len), x.line)) return false;
                 }
             }
-            std::stable_sort(s.relocs.begin(), s.relocs.end(), [](const Reloc& a, const Reloc& b) { return a.off < b.off; });
+            const auto first = [](const Reloc& a, const Reloc& b) { return a.off < b.off; };
+            if (!std::is_sorted(s.relocs.begin(), s.relocs.end(), first)) std::stable_sort(s.relocs.begin(), s.relocs.end(), first);
         }
         return true;
     }
