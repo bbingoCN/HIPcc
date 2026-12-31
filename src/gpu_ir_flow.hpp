@@ -1767,6 +1767,17 @@ struct FlowPass {
 
 // ============================================================
 // Inlining
+// The symbol of another file with the same name, or -1
+__device__ __forceinline__ int32_t icf_remap_sym(
+    const TuEnv& canon_env, const TuEnv& dup_env, const char* d_src, uint32_t canon_sid)
+{
+    if (canon_sid >= canon_env.num_syms || canon_sid >= canon_env.max_syms) return -1;
+    const SymRec& csr = canon_env.syms[canon_sid];
+    if (csr.name_len == 0u) return -1;
+    const char* nm = tu_str_ptr(canon_env, d_src, csr.name_off);
+    return tu_find_sym_ro(dup_env, d_src, dup_env.sym_hash, csr.name_hash, nm, csr.name_len);
+}
+
 // ============================================================
 // A call to a function of the same file becomes a copy of its code. Its frame goes below the one of the caller.
 // Each function is done once, after the ones that it calls: k_ir_level finds the order.
@@ -1780,6 +1791,7 @@ struct IrInfo {
     uint32_t refs;      // places that refer to it
     uint32_t args;      // bytes of arguments on the stack that it reads
     uint32_t copies;    // numbers for ir_set_copy() that it uses, 0 without any asm
+    uint32_t len;       // ops before it was optimized. What can be copied must not depend on who is faster
 };
 enum : uint8_t { IN_ALWAYS = 1, IN_NEVER = 2, IN_HINT = 4 };
 
@@ -1800,6 +1812,56 @@ __device__ __forceinline__ uint32_t ir_job_of(const TuEnv& env, uint64_t sid) {
     return sid < env.num_syms && (env.syms[sid].marks & SM_HAS_JOB) ? env.syms[sid].body_start : UINT32_MAX;
 }
 
+__device__ __forceinline__ uint32_t ir_frame_size(const IrOp* code) { return ((uint32_t)code[2].imm + 15u) & ~15u; }
+
+// What the ops of a function call
+struct IrCallees {
+    const FuncJob* d_jobs; const TuEnv& env; const IrInfo* d_info; const IrFuncMeta* d_meta; const IrOp* d_ir_arena; const uint32_t* d_icf_canon;
+    uint32_t total_funcs, jid;
+
+    // The job that has the code of symbol `sid`, if that is another function of this batch
+    __device__ __forceinline__ bool code_of(uint64_t sid, uint32_t& code) const {
+        const uint32_t to = ir_job_of(env, sid);
+        if (to >= total_funcs || to == jid) return false;
+        code = (d_jobs[to].func_flags & 512u) ? d_icf_canon[to] : to;
+        return code < total_funcs && code != jid && d_jobs[code].error_code == 0;
+    }
+    // ... and if a call to it could become a copy or go away
+    __device__ __forceinline__ bool candidate(uint64_t sid, uint32_t& code) const {
+        if (!code_of(sid, code)) return false;
+        const uint32_t to = ir_job_of(env, sid);
+        const SymRec& s = env.syms[sid];
+        if (s.is_weak || s.is_alias) return false;
+        const uint32_t len = d_info[code].len;
+        if (len <= INLINE_SMALL * 2u) return true; // can also be idle
+        if (s.linkage != LINK_STATIC) return false;
+        const IrInfo& info = d_info[to];
+        return !(info.rules & IN_NEVER) && ((info.rules & IN_ALWAYS) || once(to) || len <= INLINE_HINTED * IR_SHRINKS);
+    }
+    __device__ __forceinline__ bool once(uint32_t to) const { return d_info[to].refs == 1u && !(d_jobs[to].func_flags & 257u); }
+
+    // The job with the code to copy for op i, once that is done; or UINT32_MAX. `idle`: the call can go instead
+    __device__ __forceinline__ uint32_t at(const IrOp* ops, uint32_t n, uint32_t i, bool& idle, IrCallSite& site) const {
+        idle = false;
+        uint32_t code;
+        if (ops[i].op != IR_CALL_SYM || !candidate(ops[i].imm, code) || d_info[code].level >= d_info[jid].level || !ir_call_site(ops, n, i, site)) return UINT32_MAX;
+        const SymRec& s = env.syms[ops[i].imm];
+        const TypeRec& t = env.types[s.type_id];
+        if ((d_jobs[code].func_flags & FJ_IDLE) && t.kind == TY_FUNC && env.types[t.base].kind == TY_VOID && !site.args) { idle = true; return code; }
+        const IrInfo &rules = d_info[ir_job_of(env, ops[i].imm)], &info = d_info[code];
+        const IrFuncMeta fm = d_meta[code];
+        if (s.linkage != LINK_STATIC || (rules.rules & IN_NEVER) || !info.fits || site.args < info.args) return UINT32_MAX;
+        if (rules.rules & IN_ALWAYS) return fm.ir_len <= INLINE_ALWAYS ? code : UINT32_MAX;
+        // A recursive caller pays for the frame at every level.
+        const uint32_t frame = ir_frame_size(d_ir_arena + fm.ir_off);
+        if (once(ir_job_of(env, ops[i].imm))) return fm.ir_len <= INLINE_ONCE && frame <= 1024u ? code : UINT32_MAX;
+        if (info.has_asm && !(rules.rules & IN_HINT)) return UINT32_MAX; // it can define symbols
+        if (!(rules.rules & IN_HINT) && !(env.compile_flags & CF_REWRITE)) return UINT32_MAX; // Linux links without this
+        return fm.ir_len <= ((rules.rules & IN_HINT) ? INLINE_HINTED : INLINE_SMALL) && frame <= 256u ? code : UINT32_MAX;
+    }
+};
+
+#ifndef IR_FLOW_HELPERS_ONLY // backend_optimize.hip has kernels of its own
 // Connects symbols to their jobs, and reads the attributes in front of each function.
 __global__ void k_ir_link(TokenStreamSoA ts, TokenStreamSoA pch_ts, const FuncJob* __restrict__ d_jobs, TuEnv* __restrict__ d_envs, IrInfo* __restrict__ d_info, uint32_t total_funcs) {
     const uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1916,50 +1978,10 @@ __global__ void k_ir_unshare(
     atomicOr(d_changed, 1u);
 }
 
-__device__ __forceinline__ uint32_t ir_frame_size(const IrOp* code) { return ((uint32_t)code[2].imm + 15u) & ~15u; }
-
-// What the ops of a function call
-struct IrCallees {
-    const FuncJob* d_jobs; const TuEnv& env; const IrInfo* d_info; const IrFuncMeta* d_meta; const IrOp* d_ir_arena; const uint32_t* d_icf_canon;
-    uint32_t total_funcs, jid;
-
-    // The function that symbol `sid` stands for, if a call to it could become a copy or go away. `code`: the job that has its code
-    __device__ __forceinline__ bool candidate(uint64_t sid, uint32_t& code) const {
-        const uint32_t to = ir_job_of(env, sid);
-        if (to >= total_funcs || to == jid) return false;
-        code = (d_jobs[to].func_flags & 512u) ? d_icf_canon[to] : to;
-        if (code >= total_funcs || code == jid || d_jobs[code].error_code != 0) return false;
-        const SymRec& s = env.syms[sid];
-        if (s.is_weak || s.is_alias) return false;
-        const uint32_t len = d_meta[code].ir_len;
-        if (len <= INLINE_SMALL * 2u) return true; // can also be idle
-        if (s.linkage != LINK_STATIC) return false;
-        const IrInfo& info = d_info[to];
-        return !(info.rules & IN_NEVER) && ((info.rules & IN_ALWAYS) || once(to) || len <= INLINE_HINTED * IR_SHRINKS);
-    }
-    __device__ __forceinline__ bool once(uint32_t to) const { return d_info[to].refs == 1u && !(d_jobs[to].func_flags & 257u); }
-
-    // The job with the code to copy for op i, once that is done; or UINT32_MAX. `idle`: the call can go instead
-    __device__ __forceinline__ uint32_t at(const IrOp* ops, uint32_t n, uint32_t i, bool& idle, IrCallSite& site) const {
-        idle = false;
-        uint32_t code;
-        if (ops[i].op != IR_CALL_SYM || !candidate(ops[i].imm, code) || d_info[code].level >= d_info[jid].level || !ir_call_site(ops, n, i, site)) return UINT32_MAX;
-        const SymRec& s = env.syms[ops[i].imm];
-        const TypeRec& t = env.types[s.type_id];
-        if ((d_jobs[code].func_flags & FJ_IDLE) && t.kind == TY_FUNC && env.types[t.base].kind == TY_VOID && !site.args) { idle = true; return code; }
-        const IrInfo &rules = d_info[ir_job_of(env, ops[i].imm)], &info = d_info[code];
-        const IrFuncMeta fm = d_meta[code];
-        if (s.linkage != LINK_STATIC || (rules.rules & IN_NEVER) || !info.fits || site.args < info.args) return UINT32_MAX;
-        if (rules.rules & IN_ALWAYS) return fm.ir_len <= INLINE_ALWAYS ? code : UINT32_MAX;
-        // A recursive caller pays for the frame at every level.
-        const uint32_t frame = ir_frame_size(d_ir_arena + fm.ir_off);
-        if (once(ir_job_of(env, ops[i].imm))) return fm.ir_len <= INLINE_ONCE && frame <= 1024u ? code : UINT32_MAX;
-        if (info.has_asm && !(rules.rules & IN_HINT)) return UINT32_MAX; // it can define symbols
-        if (!(rules.rules & IN_HINT) && !(env.compile_flags & CF_REWRITE)) return UINT32_MAX; // Linux links without this
-        return fm.ir_len <= ((rules.rules & IN_HINT) ? INLINE_HINTED : INLINE_SMALL) && frame <= 256u ? code : UINT32_MAX;
-    }
-};
-
+__global__ void k_ir_len(const IrFuncMeta* __restrict__ d_meta, IrInfo* __restrict__ d_info, uint32_t total_funcs) {
+    const uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
+    if (jid < total_funcs) d_info[jid].len = d_meta[jid].ir_len;
+}
 // Lists the pairs of a function and one that it may copy. Without d_edges only counts them.
 __global__ void k_ir_edges(
     const FuncJob* __restrict__ d_jobs, const TuEnv* __restrict__ d_envs, const IrOp* __restrict__ d_ir_arena, const IrFuncMeta* __restrict__ d_meta,
@@ -2259,3 +2281,4 @@ __global__ void k_ir_order(const IrFuncMeta* __restrict__ d_meta, const uint32_t
     d_key[jid] = d_level[jid] << 24 | (0xFFFFFFu - std::min(d_meta[jid].ir_len, 0xFFFFFFu));
     d_job[jid] = jid;
 }
+#endif

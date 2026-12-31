@@ -5,6 +5,7 @@
 #include "gpu_decl_any_order.hpp"
 #include "gpu_func_codegen.hpp"
 #include "gpu_ir.hpp"
+#include "backend_optimize.hpp"
 #include "gpu_elf.hpp"
 #include "host_asm_emit.hpp"
 #include "host_elf_merge.hpp"
@@ -2775,17 +2776,7 @@ __global__ void k_icf_verify_canons(
     }
 }
 
-__device__ __forceinline__ int32_t icf_remap_sym(
-    const TuEnv& canon_env, const TuEnv& dup_env, const char* d_src, uint32_t canon_sid)
-{
-    if (canon_sid >= canon_env.num_syms || canon_sid >= canon_env.max_syms) return -1;
-    const SymRec& csr = canon_env.syms[canon_sid];
-    if (csr.name_len == 0u) return -1;
-    const char* nm = tu_str_ptr(canon_env, d_src, csr.name_off);
-    return tu_find_sym_ro(dup_env, d_src, dup_env.sym_hash, csr.name_hash, nm, csr.name_len);
-}
-
-#include "gpu_ir_flow.hpp" // uses icf_remap_sym()
+#include "gpu_ir_flow.hpp"
 
 __global__ void k_icf_resolve_dups(
     const char* __restrict__ d_src,
@@ -4940,6 +4931,7 @@ static BackendPool g_backend_pool;
 
 void gpu_release_backend_pool() {
     g_backend_pool.release_all();
+    ir_optimize_flat_release();
 }
 
 static const char* const TU_TABLE_NAMES[TBL_COUNT] = {
@@ -6453,7 +6445,7 @@ static uint32_t run_backend_once(
         // Linux only links after that. It takes time, so it only happens from -O1 on.
         if (compile_flags & CF_OPTIMIZE) {
             const uint32_t blocks = std::max(1u, std::min((total_funcs + 1u) / 2u, sm_cnt * 8u));
-            uint8_t* d_flow = P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES);
+            uint8_t* d_flow = P.flow_scratch.ensure<uint8_t>((size_t)sm_cnt * 16u * FLOW_SCRATCH_BYTES);
             IrInfo* d_info = P.ir_info.ensure<IrInfo>(job_alloc);
             const uint32_t* d_canon = enable_icf ? d_icf_canon : nullptr;
             uint32_t* d_next = d_bumps + 6;
@@ -6469,6 +6461,7 @@ static uint32_t run_backend_once(
             }
             k_ir_count<<<warp_blocks, 128>>>(ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_ir_arena, d_meta, d_canon, d_info, total_funcs);
             k_ir_count_data<<<num_tus, 128>>>(d_envs, num_tus, d_info, total_funcs);
+            k_ir_len<<<icf_blocks, 256>>>(d_meta, d_info, total_funcs);
             // The order: a function after the ones that it copies
             HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
             k_ir_edges<<<warp_blocks, 128>>>(d_jobs, d_envs, d_ir_arena, d_meta, d_canon, d_info, total_funcs, d_next, nullptr);
@@ -6491,17 +6484,24 @@ static uint32_t run_backend_once(
             HIP_CHECK(hipcub::DeviceRadixSort::SortPairs(nullptr, tb, d_key, d_key_out, d_job, d_order, (int)total_funcs));
             HIP_CHECK(hipcub::DeviceRadixSort::SortPairs(P.prim_tmp.ensure<uint8_t>(tb + 16), tb, d_key, d_key_out, d_job, d_order, (int)total_funcs));
 
-            FlowTrace* d_flow_trace = tr ? P.flow_trace.ensure<FlowTrace>(1) : nullptr;
-            if (tr) HIP_CHECK(hipMemset(d_flow_trace, 0, sizeof(FlowTrace)));
-            HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
-            k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
-                                          enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, opt_limit, d_flow_trace);
-            if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
-            if (tr) {
-                FlowTrace t{};
-                HIP_CHECK(hipMemcpy(&t, d_flow_trace, sizeof(t), hipMemcpyDeviceToHost));
-                fprintf(stderr, "  [TRACE-FLOW] slowest: %u Kclk (follow %u, unused %u, waited %u), %u ops, %u steps, %u labels, %u slots; all: %u Mclk, %u calls\n",
-                        t.kclk, t.run_kclk, t.unused_kclk, t.wait_kclk, t.ops, t.steps, t.labels, t.slots, t.total_mclk, num_edges);
+            static const bool old_way = getenv("HIP_CC_OLD_OPT") != nullptr; // -O1 with the optimizer of -O2, to compare
+            if (!(compile_flags & CF_REWRITE) && !old_way) {
+                const FlatOptimize flat{ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_order, d_key_out, d_edges, num_edges, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
+                                        enable_icf ? d_icf_ok : nullptr, d_info, [&](size_t bytes) { return P.flow_scratch.ensure<uint8_t>(bytes); }, sm_cnt * 8u, getenv("HIP_CC_NO_INLINE") == nullptr, tr};
+                if (!ir_optimize_flat(flat)) return 1u << TBL_IR;
+            } else {
+                FlowTrace* d_flow_trace = tr ? P.flow_trace.ensure<FlowTrace>(1) : nullptr;
+                if (tr) HIP_CHECK(hipMemset(d_flow_trace, 0, sizeof(FlowTrace)));
+                HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
+                k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
+                                              enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, opt_limit, d_flow_trace);
+                if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+                if (tr) {
+                    FlowTrace t{};
+                    HIP_CHECK(hipMemcpy(&t, d_flow_trace, sizeof(t), hipMemcpyDeviceToHost));
+                    fprintf(stderr, "  [TRACE-FLOW] slowest: %u Kclk (follow %u, unused %u, waited %u), %u ops, %u steps, %u labels, %u slots; all: %u Mclk, %u calls\n",
+                            t.kclk, t.run_kclk, t.unused_kclk, t.wait_kclk, t.ops, t.steps, t.labels, t.slots, t.total_mclk, num_edges);
+                }
             }
             if (!(compile_flags & CF_REWRITE)) ir_finish();
             if (enable_icf) k_ir_sync_copies<<<icf_blocks, 256>>>(d_jobs, d_meta, d_canon, total_funcs);

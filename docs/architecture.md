@@ -11,7 +11,8 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
 | Declarations | `gpu_decl_pass.hpp`, `gpu_decl_any_order.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
-| Optimizer | `gpu_ir_flow.hpp` | Only from `-O1` on. Copies functions into their callers, follows constants, and removes unused code and data. With `-O2`, which is not finished, it also rewrites code to leave out needless copies |
+| Optimizer | `gpu_ir_flat.hpp`, `backend_optimize.hip` | Only with `-O1`. Copies functions into their callers, finds out which code can never run, and removes that and what nobody needs. Groups of 256 lanes work on all instructions of some functions at once |
+| Optimizer for `-O2` | `gpu_ir_flow.hpp` | Not finished. Does the same with one worker per function, and rewrites code to leave out needless copies |
 | Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers. With `-O2`, the optimizer then cleans up once more |
 | Machine code | `gpu_x86_enc.hpp`, `gpu_elf.hpp` | Encodes x86-64 and builds the object files |
 | Options | `host_options.hpp` | Which of GCC's `-f` and `-m` options have nothing to do here, give a warning or are refused |
@@ -35,7 +36,9 @@ The daemon merges commands for one file each that wait at the same moment, see `
 - **Sizes come later.** An array of a struct can exist before the struct has a size, so `size_array()` has to run before anything uses the size of the array.
 - **Settings to test this.** `HIP_CC_LARGE_FILE=1` treats every file like a large one, so that small tests reach this code. `HIP_CC_IN_ORDER=1` leaves everything to the one worker, to compare. `scripts/fuzz_decls.py` compares random declarations with clang, both ways.
 - **Macros that need much memory are left to the CPU.** `HIP_CC_MACRO_MEMORY=32768` gives the workers that little, so that small tests reach this. Whatever sets `too_big` has to end the loop it is in.
-- **Optimizer bugs hide.** After a change to `gpu_ir_flow.hpp` or `gpu_ir.hpp`, run `scripts/fuzz_optimize.py`, which compares random programs with clang. If a large program breaks, `HIP_CC_OPT_LIMIT=n` optimizes only a part of its functions: halve `n` until the broken one is found.
+- **Optimizer bugs hide.** After a change to `gpu_ir_flat.hpp`, `gpu_ir_flow.hpp` or `gpu_ir.hpp`, run `scripts/fuzz_optimize.py`, which compares random programs with clang. If a large program breaks, `HIP_CC_OLD_OPT=1` does `-O1` with the optimizer of `-O2`, to compare. With `-O2`, `HIP_CC_OPT_LIMIT=n` optimizes only a part of the functions: halve `n` until the broken one is found.
+- **A kernel must end.** The GPU also draws the desktop. If a kernel hangs, the driver resets the GPU and all open programs are gone. A kernel that waits for something needs a time limit, see `FX_PATIENCE`. Try new kernels with one small file and `timeout -s KILL 5` first.
+- **Few registers, many groups.** A wave that needs all 256 vector registers leaves room for only a few groups on the GPU. In `gpu_ir_flat.hpp`, each step is a function of its own for that reason. The second number of `__launch_bounds__` limits the registers.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 
 `HIP_CC_TRACE=1` prints how long each stage takes.
