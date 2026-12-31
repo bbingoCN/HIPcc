@@ -75,10 +75,10 @@ A clean `make vmlinux` with 2,936 C files, on the same computer and with the sam
 | GCC 16.2.1 `-O2`, the default of Linux | `-j12` | 240 s | 260 s |
 | GCC 16.2.1 `-O1` | `-j12` | 210 s | 221 s |
 | GCC 16.2.1 `-O1`, without the passes that HIPcc's `-O1` doesn't have | `-j12` | 200 s | |
-| HIPcc `-O1` | `-j300` | **39 s** | **62 s** |
-| HIPcc `-O1` | `-j1000` | | **60 s** |
+| HIPcc `-O1` | `-j300` | **37 s** | **58 s** |
+| HIPcc `-O1` | `-j1000` | **35 s** | **56 s** |
 
-After the C files, HIPcc's build takes longer (23 s instead of 11 s with GCC's `-O1`), mostly in `objtool`, which reads all of the larger code. Linux doesn't support GCC's `-O1`: one file needed `-O2` to link, and the kernel stops while booting. With the fewer passes, it doesn't link, so there is no time for the whole build.
+After the C files, HIPcc's build takes longer (21 s instead of 11 s with GCC's `-O1`), mostly in `objtool`, which reads all of the larger code. Linux doesn't support GCC's `-O1`: one file needed `-O2` to link, and the kernel stops while booting. With the fewer passes, it doesn't link, so there is no time for the whole build.
 
 HIPcc is experimental.
 
