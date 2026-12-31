@@ -2,7 +2,7 @@
 
 Compile C programs using your AMD GPU.
 
-The whole compiler runs on the GPU, from preprocessing to the linked x86-64 program. It needs no other compiler or linker, only the C library with its headers. It also assembles inline assembly and `.s` and `.S` files itself.
+Almost all of the compiler runs on the GPU, from preprocessing to the linked x86-64 program. The CPU reads and writes the files, and does what a GPU is bad at, such as assembly. HIPcc needs no other compiler, assembler or linker for that, only the C library with its headers.
 
 ## Benchmarks
 

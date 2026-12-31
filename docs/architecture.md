@@ -1,6 +1,6 @@
 # How HIPcc works
 
-HIPcc compiles all files of a call as one batch. The host finds the files and writes the results. Everything between runs on the GPU.
+HIPcc compiles all files of a call as one batch. The host finds the files and writes the results. Between that, nearly everything runs on the GPU. The exceptions are in the table: very large macro expansions, assembly and `-S`.
 
 | Stage | Source | What it does |
 |---|---|---|
@@ -21,7 +21,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 
 `main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon. `backend_parse_c99.hip` and `backend_parse_kernel.hip` are the two versions of the function parser, in files of their own because they take the longest to build.
 
-The daemon merges commands for one file each that wait at the same moment, see `run_units()` in `main.hip`. `.S` files are preprocessed as a batch of their own, and the CPU assembles them. What fails or prints something there is compiled again on its own, so that messages and exit codes are the same as without merging.
+The daemon merges commands for one file each that wait at the same moment, see `run_units()` in `main.hip`. `.S` files are preprocessed as a batch of their own, and the CPU assembles them. A file that fails or prints something in a batch is compiled again on its own, so that messages and exit codes are the same as without merging.
 
 ## Things to know before changing it
 
