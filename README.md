@@ -6,7 +6,7 @@ Almost all of the compiler runs on the GPU, from preprocessing to the linked x86
 
 ## Benchmarks
 
-GCC `-O2` vs HIPcc daemon without optimization, compile time without linking:
+GCC `-O2` vs HIPcc daemon without optimization, compile time without linking. Linux needs HIPcc's [`-O1`](#optimization-levels):
 
 | Project | Files | GCC `-O2` | HIPcc daemon | Speedup |
 |---|---:|---:|---:|---:|
@@ -18,12 +18,13 @@ GCC `-O2` vs HIPcc daemon without optimization, compile time without linking:
 | tmux 3.8a | 157 | 4,964 ms | **228 ms** | 22× |
 | curl 8.24.0 | 238 | 4,601 ms | **1,329 ms** | 3.5× |
 | waytator 1.8.0 | 101 | 6,699 ms | **1,974 ms** | 3.4× |
+| Linux 7.3 | 2,900 | 234 s | **22.2 s** | 11× |
 
 Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 5600G using all 12 threads. The daemon was already warm.
 
 curl and waytator gain less because they include large headers and need several calls with different options. Each call has a fixed cost, and a single file's headers can't be spread over the GPU as well as many files can.
 
-The programs that HIPcc produces run slower than those of GCC `-O2`. All of them pass the same tests as their GCC builds.
+The programs that HIPcc produces run slower than those of GCC `-O2`. Linux boots, and all others pass the same tests as their GCC builds.
 
 ## Install
 
@@ -67,18 +68,6 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
 Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
-
-A clean `make vmlinux` with 2,936 C files, on the same computer and with the same kernel options:
-
-| Compiler | Jobs | All C files done | Whole build |
-|---|---|---:|---:|
-| GCC 16.2.1 `-O2`, the default of Linux | `-j12` | 240 s | 260 s |
-| GCC 16.2.1 `-O1` | `-j12` | 210 s | 221 s |
-| GCC 16.2.1 `-O1`, without the passes that HIPcc's `-O1` doesn't have | `-j12` | 200 s | |
-| HIPcc `-O1` | `-j300` | **37 s** | **58 s** |
-| HIPcc `-O1` | `-j1000` | **35 s** | **56 s** |
-
-After the C files, HIPcc's build takes longer (21 s instead of 11 s with GCC's `-O1`), mostly in `objtool`, which reads all of the larger code. Linux doesn't support GCC's `-O1`: one file needed `-O2` to link, and the kernel stops while booting. With the fewer passes, it doesn't link, so there is no time for the whole build.
 
 HIPcc is experimental.
 

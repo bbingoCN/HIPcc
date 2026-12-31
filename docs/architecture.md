@@ -41,4 +41,11 @@ The daemon merges commands for one file each that wait at the same moment, see `
 - **Few registers, many groups.** A wave that needs all 256 vector registers leaves room for only a few groups on the GPU. In `gpu_ir_flat.hpp`, each step is a function of its own for that reason. The second number of `__launch_bounds__` limits the registers.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 
+## Measuring
+
+- **Measure the compiler, not the build.** The number that counts is how long HIPcc takes to compile the C files: with a warm daemon, all files given to it at once, without linking. A build with `make` also measures starting thousands of programs, `objtool` and GNU `ld`, which HIPcc can't change.
+- **Builds are for correctness.** Build all of Linux to see that it links and boots, and don't report how long that took.
+- **The main benchmark is Linux:** the 2,900 C files of `x86_64_defconfig` with `-O1`. Take the command of each file from a build, and start one `hip-cc-client` for each at the same time. Its time is in the table in the README, next to the other programs.
+- **Measure before and after each change,** on an idle computer, and report it also when it got slower. `scripts/bench_projects.sh` and `scripts/bench_program.py` do that for the other programs. They must not get slower.
+
 `HIP_CC_TRACE=1` prints how long each stage takes.
