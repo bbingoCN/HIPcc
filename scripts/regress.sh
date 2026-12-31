@@ -18,7 +18,7 @@ ok() { pass=$((pass + 1)); }; bad() { echo "FAIL $*"; fail=1; }
 a=($(ls tests/regress/*"${1:-}"*.c 2>/dev/null)); b=($(ls tests/compare/*"${1:-}"*.c 2>/dev/null))
 [ ${#a[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/a "${a[@]}" > $d/a.log 2>&1
 for o in 1 2; do [ ${#a[@]} -gt 0 ] && timeout 60 "$G" -O$o --outdir $d/o$o "${a[@]}" > $d/o$o.log 2>&1; done
-[ ${#a[@]} -gt 0 ] && HIP_CC_LARGE_FILE=1 timeout 60 "$G" --outdir $d/large "${a[@]}" > $d/large.log 2>&1
+[ ${#a[@]} -gt 0 ] && HIP_CC_LARGE_FILE=1 HIP_CC_MACRO_MEMORY=32768 timeout 60 "$G" --outdir $d/large "${a[@]}" > $d/large.log 2>&1
 [ ${#b[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/b "${b[@]}" > $d/b.log 2>&1
 for f in "${b[@]}"; do n=$(basename "$f" .c); echo "$f $n"; done | xargs -P"$(nproc)" -L1 bash -c 'cc -w -O0 $0 -o build/regress/ref/$1 -lm 2> /dev/null'
 for v in a o1 o2 large; do for f in "${a[@]}"; do n=$(basename "$f" .c); as=$n; [ $v = a ] || as="$n, $v"

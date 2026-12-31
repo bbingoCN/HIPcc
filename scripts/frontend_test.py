@@ -21,6 +21,15 @@ def same(name, text, *opts, **files): TEXT.append((name, text, opts, files))  # 
 run("carriage_returns", "#define ADD(a, b) \\\r\n  ((a) + \\\r\n (b))\r\nint main(void) { return ADD(1, 2) - 3; }\r\n")
 run("comment_before_directive", "/* c */ #define FOO 3\nint main(void) { return FOO - 3; }\n")
 run("computed_include", "#define HDR <stdio.h>\n#include HDR\n#define S_(x) #x\n#define S(x) S_(x)\n#define P v_h\n#include S(P)\nint main(void) { return printf(\"\") + V - 5; }\n", v_h="#define V 5\n")
+run("conditions_with_calls", '#define ADD(a, b) ((a) + (b))\n' + "".join(f'#undef X\n#define X {i}\n#undef N\n#define N(a) a##{i}\n#include "pick_h"\n' for i in range(5)) +
+    '#include "once_h"\n#undef X\n#define X 2\n#include "once_h"\nint main(void) { return v0 - 3 || v1 - 4 || v2 - 7 || v3 - 9 || v4 - 1 || once - 4; }\n',
+    pick_h="#if ADD(X, 1) == 3 /* two */ && \\\n  ADD(__INCLUDE_LEVEL__, 0) == 1\nint N(v) = 7;\n#elif ADD(X, __LINE__) == 7\nint N(v) = 9;\n#elif ADD(X, X) < 4\nint N(v) = X + 3;\n#else\nint N(v) = 1;\n#endif\n",
+    once_h="#ifndef ONCE\n#define ONCE\n#if ADD(X, X) == 8\nint once = X;\n#endif\n#endif\n")
+run("computed_include_in_header", '#define FILE_ b_h\n#include "a_h"\nint main(void) { return b - 1 || c - 2; }\n', **{
+    "a_h": "#define PATH .\n#define TEXT_(x) #x\n#define TEXT(x) TEXT_(x)\n#define NAME(x) TEXT(PATH/x)\n#define INC(x) NAME(x)\n#include INC(FILE_)\n#undef FILE_\n#define FILE_ c_h\n#include INC(FILE_)\n",
+    "b_h": "int b = 1;\n", "c_h": "int c = 2;\n"})
+# Each call takes a part of a worker's memory that grows with its arguments, until nothing is left for the name of a name.
+same("calls_fill_memory", "#define C(a, ...) a A\n#define A B\n#define B 7\n" + "".join("C(" * k + "A" + f", {'long_argument ' * 60})" * k + "\n#define X\n" for k in range(1, 10)))
 run("split_name", "#define FOO 3\nint main(void) { return FO\\\nO - 3; }\n")
 run("split_operators", "int main(void) { int a = 1; a +\\\n+; a <<\\\n= 2; return a - 8; }\n")
 run("file_macro", 'int strcmp(const char *, const char *);\nint main(void) { return strcmp(__FILE__, "file_macro.c") || strcmp(__BASE_FILE__, __FILE__) || __INCLUDE_LEVEL__; }\n')
@@ -48,6 +57,10 @@ run("rounding", """int main(void) {
 """)
 
 error("missing_header", "no/such.h: No such file", "#include <no/such.h>\n" + MAIN)
+error("missing_computed_header", "no/such.h: No such file", "#define H <no/such.h>\n#include H\n" + MAIN)
+error("computed_include_form", "#include expects", "#define H 5\n#include H\n" + MAIN)
+error("condition_with_open_call", "unterminated argument list", "#define F(x) x\n#if F(1\n#endif\n" + MAIN)
+error("condition_after_expansion", "invalid expression", "#define F(x) x +\n#if F(1)\n#endif\n" + MAIN)
 error("error_directive", "#error can't go on", "#error can't go on\n" + MAIN)
 error("unknown_directive", "invalid preprocessing directive", "#foo\n" + MAIN)
 error("open_conditional", "unterminated conditional", MAIN + "#if 1\nint x;\n")
