@@ -10,14 +10,14 @@ GCC `-O2` vs HIPcc daemon without optimization, compile time without linking:
 
 | Project | Files | GCC `-O2` | HIPcc daemon | Speedup |
 |---|---:|---:|---:|---:|
-| zlib 1.3.1 | 15 | 445 ms | **34 ms** | 13× |
-| Lua 5.4.7 | 33 | 1,218 ms | **95 ms** | 12× |
-| zstd 1.5.6 | 32 | 7,268 ms | **73 ms** | 99× |
-| mbedTLS 2.28.9 | 96 | 1,758 ms | **121 ms** | 14× |
-| SQLite 3.47.2 | 2 | 23,459 ms | **131 ms** | 179× |
-| tmux 3.8a | 157 | 4,964 ms | **466 ms** | 11× |
-| curl 8.24.0 | 238 | 4,601 ms | **1,392 ms** | 3.3× |
-| waytator 1.8.0 | 101 | 6,699 ms | **1,975 ms** | 3.4× |
+| zlib 1.3.1 | 15 | 445 ms | **32 ms** | 14× |
+| Lua 5.4.7 | 33 | 1,218 ms | **93 ms** | 13× |
+| zstd 1.5.6 | 32 | 7,268 ms | **61 ms** | 119× |
+| mbedTLS 2.28.9 | 96 | 1,758 ms | **81 ms** | 22× |
+| SQLite 3.47.2 | 2 | 23,459 ms | **122 ms** | 192× |
+| tmux 3.8a | 157 | 4,964 ms | **228 ms** | 22× |
+| curl 8.24.0 | 238 | 4,601 ms | **1,329 ms** | 3.5× |
+| waytator 1.8.0 | 101 | 6,699 ms | **1,974 ms** | 3.4× |
 
 Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 5600G using all 12 threads. The daemon was already warm.
 
@@ -64,7 +64,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 11 s, and 1 min 7 s with `-j1000`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 6 s, and 1 min 3 s with `-j1000`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
 
 HIPcc is experimental.
 
