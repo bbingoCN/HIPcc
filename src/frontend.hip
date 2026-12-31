@@ -3,6 +3,9 @@
 #include "gpu_lexer.hpp"
 #include "gpu_struct_index.hpp"
 #include <unordered_map>
+#if defined(__AVX2__)
+#include <immintrin.h>
+#endif
 
 // Sets the bit of each file whose preprocessed text has UNIT_MARK in it.
 __global__ void k_find_unit_marks(const char* __restrict__ d_src, uint32_t size, const TuDesc* __restrict__ d_tus, uint32_t num_tus, uint32_t* __restrict__ d_found) {
@@ -276,6 +279,29 @@ std::string gpu_frontend_location(const GpuVfs& vfs, const TokenStreamSoA& ts, u
     return rd.file(k.file_id) + ":" + std::to_string(k.line_start + std::count(text.begin(), text.end(), '\n'));
 }
 
+// The two bytes in front of each chunk, the nearer one in the low half. Zero for a chunk without two.
+__global__ void k_bytes_before(const char* __restrict__ d_data, uint32_t size, const PpChunk* __restrict__ d_chunks, uint32_t n, uint16_t* __restrict__ d_out) {
+    for (uint32_t c = blockIdx.x * blockDim.x + threadIdx.x; c < n; c += gridDim.x * blockDim.x) {
+        const uint32_t at = d_chunks[c].src_off;
+        d_out[c] = at >= 2u && at <= size ? (uint16_t)((uint8_t)d_data[at - 1u] | (uint8_t)d_data[at - 2u] << 8) : (uint16_t)0u;
+    }
+}
+
+// The first of the marks PP_PAINT, PP_SEP and ASM_DOLLAR in p[i, n), or n.
+static uint32_t next_text_mark(const char* p, uint32_t i, uint32_t n) {
+    static_assert(PP_PAINT <= 4 && PP_SEP <= 4 && ASM_DOLLAR <= 4, "the marks are the smallest characters");
+#if defined(__AVX2__)
+    const __m256i four = _mm256_set1_epi8(4);
+    for (; i + 32u <= n; i += 32u) {
+        const __m256i v = _mm256_loadu_si256((const __m256i*)(p + i));
+        const uint32_t m = (uint32_t)_mm256_movemask_epi8(_mm256_cmpeq_epi8(_mm256_min_epu8(v, four), v));
+        if (m) { i += (uint32_t)__builtin_ctz(m); break; }
+    }
+#endif
+    while (i < n && p[i] != PP_PAINT && p[i] != PP_SEP && p[i] != ASM_DOLLAR) i++;
+    return i;
+}
+
 void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, TokenStreamSoA& ts,
                              bool no_markers, bool macros, std::vector<std::string>& out)
 {
@@ -333,7 +359,15 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
     // In assembly, line ends and spaces mean something. A chunk can begin inside a line, and what a macro
     // expands to is set off with PP_SEP, which only has to become a space between two words there.
     const bool as = C.assembler;
-    const std::string files = as ? rd.bytes(vfs.d_data, vfs.data_size) : std::string();
+    std::vector<uint16_t> before(as ? n : 0u);
+    if (!before.empty()) {
+        uint16_t* d_before = C.text_before.ensure<uint16_t>(n);
+        k_bytes_before<<<std::min(1024u, (n + 127u) / 128u), 128>>>(vfs.d_data, vfs.data_size, (const PpChunk*)C.flat_chunks.ptr, n, d_before);
+        HIP_CHECK(hipMemcpy(before.data(), d_before, sizeof(uint16_t) * n, hipMemcpyDeviceToHost));
+    }
+    std::vector<size_t> sizes(num_tus, 0u);
+    for (uint32_t c = 0; c < n; c++) sizes[chunks[c].tu_id] += off[c + 1] - off[c];
+    for (uint32_t t = 0; t < num_tus; t++) out[t].reserve(sizes[t] + sizes[t] / 64u + 256u);
     std::vector<uint8_t> own_end(num_tus, 0), sep(num_tus, 0); // the last line end was added to its chunk; a PP_SEP is due
     auto word = [](char c) { return is_ident_cont_ch((unsigned char)c) || c == '.'; };
     for (uint32_t c = 0; c < n; c++) {
@@ -342,8 +376,8 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
         if ((k.flags & CHK_TU_END) || off[c + 1] == off[c]) continue;
         uint32_t& line = cur_line[k.tu_id];
         const bool same = cur_file[k.tu_id] == k.file_id && !(k.flags & CHK_TMPL_BLOB);
-        const uint32_t so = k.src_off;
-        const bool inside = as && !(k.flags & CHK_TMPL_BLOB) && so >= 2u && so <= files.size() && files[so - 1] != '\0' && (files[so - 1] != '\n' || files[so - 2] == '\\');
+        const char last = as ? (char)(before[c] & 0xFFu) : '\0';
+        const bool inside = !(k.flags & CHK_TMPL_BLOB) && last != '\0' && (last != '\n' || before[c] >> 8 == '\\');
         if (inside && own_end[k.tu_id] && !o.empty()) o.back() = ' ';
         if (!no_markers && !inside) {
             if (same && k.line_start >= line && k.line_start - line <= 8u) o.append(k.line_start - line, '\n');
@@ -355,16 +389,28 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
         const bool twice = end - off[c] >= 2u && text[end - 1] == '\n' && text[end - 2] == '\n';
         if (twice) end--;
         own_end[k.tu_id] = !twice && text[end - 1] == '\n';
-        line = k.line_start;
-        for (uint32_t i = off[c]; i < end; i++) {
-            const char ch = text[i];
-            if (ch == '\n') line++;
-            if (no_markers && ch == '\n' && (o.empty() || o.back() == '\n')) continue; // -P leaves empty lines out
-            if (!as) { o += (ch == PP_PAINT || ch == PP_SEP) ? ' ' : ch; continue; }
-            if (ch == PP_PAINT || ch == PP_SEP) { sep[k.tu_id] = 1; continue; }
-            if (sep[k.tu_id] && !o.empty() && word(o.back()) && word(ch)) o += ' ';
-            sep[k.tu_id] = 0;
-            o += ch == ASM_DOLLAR ? '$' : ch;
+        line = k.line_start + (uint32_t)std::count(text.begin() + off[c], text.begin() + end, '\n');
+        if (no_markers) {
+            for (uint32_t i = off[c]; i < end; i++) {
+                const char ch = text[i];
+                if (ch == '\n' && (o.empty() || o.back() == '\n')) continue; // -P leaves empty lines out
+                if (as && (ch == PP_PAINT || ch == PP_SEP)) { sep[k.tu_id] = 1; continue; }
+                if (sep[k.tu_id] && !o.empty() && word(o.back()) && word(ch)) o += ' ';
+                sep[k.tu_id] = 0;
+                o += ch == PP_PAINT || ch == PP_SEP ? ' ' : as && ch == ASM_DOLLAR ? '$' : ch;
+            }
+            continue;
+        }
+        for (uint32_t i = off[c]; i < end;) { // whole stretches between the marks
+            const uint32_t e = next_text_mark(text.data(), i, end);
+            if (sep[k.tu_id] && !o.empty() && word(o.back()) && word(e > i ? text[i] : text[e] == ASM_DOLLAR ? ASM_DOLLAR : '\0')) o += ' ';
+            if (e > i) sep[k.tu_id] = 0;
+            o.append(text, i, e - i);
+            if (e == end) break;
+            if (text[e] == ASM_DOLLAR) { o += as ? '$' : ASM_DOLLAR; sep[k.tu_id] = 0; }
+            else if (as) sep[k.tu_id] = 1;
+            else o += ' ';
+            i = e + 1u;
         }
     }
 }

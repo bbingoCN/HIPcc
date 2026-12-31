@@ -32,6 +32,10 @@ run("unsigned_characters", "#if '\\377' < 0\n#error sign\n#endif\nint main(void)
 run("deep_includes", '#include "d1"\nint main(void) { return deep - 7; }\n', **{f"d{i}": f'#include "d{i + 1}"\n' for i in range(1, 150)}, d150="int deep = 7;\n")
 run("deep_conditionals", "#if 1\n" * 500 + "int x;\n" + "#endif\n" * 500 + MAIN)
 run("includes_itself", "#ifndef N\n#define N 1\n#include \"includes_itself.c\"\nint main(void) { return a + b - 3; }\n#elif N == 1\n#undef N\n#define N 2\nint a = 1;\n#include \"includes_itself.c\"\n#else\nint b = 2;\n#endif\n")
+GAPS = ["\n", "\n\n", " /* c */\n", "\n/* ; */\n", " // ;\n", " /*;*/\n  ", " \\\n\n", "\n\\\n", "\n\n\n    \n", "\n/* a\n b; */ ", "\\\n"]
+run("calls_across_lines", "#define ADD(a, b) a + b\n#define SAME(x) x\nint n[] = {\n" + "".join( # long enough to be cut into pieces, but not there
+    ["ADD", "SAME(ADD)", "AD\\\nD"][i % 3] + GAPS[i % len(GAPS)] + f"({i}, 1), {'2' * (i % 9 + 1)}\n, " for i in range(4000)) + "0 };\n"
+    "int main(void) { for (int i = 0; i < 4000; i++) if (n[2 * i] != i + 1) return 1; return 0; }\n")
 run("attribute_in_text", "int main(void) { return !__has_attribute(cleanup) + __has_attribute(no_such_thing) + (__builtin_LINE() != 1); }\n")
 run("long_double_limits", "#include <float.h>\n#include <limits.h>\nint main(void) { return !(LDBL_MANT_DIG == 64 && LDBL_MAX_EXP == 16384 && DBL_MAX > 1e308 && FLT_EPSILON == 0x1p-23f && CHAR_MIN == -128 && INT_MIN < 0); }\n")
 run("rounding", """int main(void) {

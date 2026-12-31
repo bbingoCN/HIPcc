@@ -9424,6 +9424,28 @@ __device__ __forceinline__ void vfs_gap_bounds(
     }
 }
 
+// May a text be cut behind the line end at p? Not within a line that goes on, and not between the name of a macro and
+// its arguments. `last` is the last character of the code in front, or 0 if that isn't known. Anything but these four
+// may be the end of a name or of a call that gives one: then the next thing has to be no `(`.
+__device__ __forceinline__ bool pp_may_cut(const char* data, uint32_t p, uint32_t begin, uint32_t end, char last) {
+    for (uint32_t q = p; q > begin; q--) {
+        const char c = data[q - 1u];
+        if (c == '\\') return false;
+        if (c != ' ' && c != '\t' && c != '\r') break;
+    }
+    if (last == ';' || last == ',' || last == '{' || last == '}') return true;
+    const uint32_t lim = end - p > 1024u ? p + 1024u : end;
+    for (uint32_t q = p + 1u; q < lim; q++) {
+        const char c = data[q];
+        if (c == ' ' || c == '\t' || c == '\r' || c == '\n' || c == '\v' || c == '\f') continue;
+        if (c != '/' || q + 1u >= lim) return c != '(' && c != '\\' && c != '?' && c != '/'; // `??/` may join lines
+        if (data[q + 1u] != '*') return data[q + 1u] != '/' && data[q + 1u] != '\\' && data[q + 1u] != '?';
+        for (q += 2u; q + 1u < lim && !(data[q] == '*' && data[q + 1u] == '/'); q++) {}
+        q++; // at the last character of the comment
+    }
+    return false;
+}
+
 __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     const char* data, const uint32_t* d_hbloom,
     uint32_t gs, uint32_t len, uint32_t line0, uint32_t norm_tgt,
@@ -9544,8 +9566,7 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
         if (ch == '\n') {
             lines_since_cur++;
             bool heavy_end = cur_has_heavy && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-            if (pdepth == 0 && (heavy_end || (p + 1 - cur >= norm_tgt && last_non_ws != 0 &&
-                                              !is_ident_cont_ch((unsigned char)last_non_ws)))) {
+            if (pdepth == 0 && (heavy_end || p + 1 - cur >= norm_tgt) && pp_may_cut(s, p, 0u, len, last_non_ws)) {
                 emit_piece(p + 1);
             }
             p++; continue;
@@ -9555,288 +9576,6 @@ __device__ __noinline__ uint32_t pp_vfs_split_small_scan(
     }
     if (cur < len) emit_piece(len);
     return (cnt > 0) ? cnt : 1u;
-}
-
-static constexpr uint32_t PP_MAX_GIANT_SPLITS = 2047u;
-
-__device__ __forceinline__ uint32_t pp_vfs_giant_compute_splits(
-    const char* data, const uint8_t* d_chunk_st, const uint32_t* d_gbloom, const uint32_t* d_hbloom,
-    uint32_t gs, uint32_t ge, uint32_t norm_tgt,
-    uint32_t* s_splits, bool& out_all_raw)
-{
-    __shared__ int      s_uc[256];
-    __shared__ int      s_uo[256];
-    __shared__ int      s_pbal[256];
-    __shared__ uint32_t s_cnt[256];
-    __shared__ uint32_t s_off[256];
-    __shared__ uint32_t s_total;
-    __shared__ uint8_t  s_dfa_ok;
-    __shared__ uint8_t  s_has_heavy;
-    __shared__ uint8_t  s_not_raw;
-
-    uint32_t L = ge - gs;
-    uint32_t base_tgt = norm_tgt;
-    if (L / base_tgt > 1536u) base_tgt = (L / 1536u) + 1u;
-
-    uint32_t tid = threadIdx.x;
-    if (tid == 0) {
-        s_dfa_ok = (pp_vfs_dfa_state_at(data, d_chunk_st, gs) == S_CODE) ? 1u : 0u;
-        s_has_heavy = 0u;
-        s_not_raw = 0u;
-    }
-    __syncthreads();
-
-    if (!s_dfa_ok) {
-        if (tid == 0) { s_splits[0] = gs; s_splits[1] = ge; s_total = 1u; }
-        __syncthreads();
-        out_all_raw = false;
-        return s_total;
-    }
-
-    // Guarantee step >= base_tgt (>= heavy target too!) so EVERY active slice emits >=1 split!
-    uint32_t step = (L + 255u) >> 8;
-    if (step < base_tgt) step = base_tgt;
-    step = (step + 255u) & ~255u;
-    uint32_t s_t = (tid == 0) ? gs : (((gs + tid * step) & ~255u));
-    if (s_t < gs) s_t = gs;
-    if (s_t > ge) s_t = ge;
-    uint32_t e_t = (tid == 255u) ? ge : (((gs + (tid + 1u) * step) & ~255u));
-    if (e_t < s_t) e_t = s_t;
-    if (e_t > ge) e_t = ge;
-
-    uint8_t entry_st = (s_t == gs) ? S_CODE : d_chunk_st[s_t >> 8];
-
-    int uc = 0, uo = 0;
-    bool my_heavy = false;
-    bool my_raw = (s_t >= e_t) || (entry_st == S_CODE);
-    {
-        uint8_t st = entry_st;
-        uint32_t p = s_t;
-        while (p < e_t) {
-            unsigned char ch = (unsigned char)data[p];
-            if (st == S_CODE) {
-                if (ch == '/' || ch == '\\') { my_raw = false; st = dfa_apply(dfa_char_trans(ch), st); p++; continue; }
-                if (ch == '(') { uo++; p++; continue; }
-                if (ch == ')') { if (uo > 0) uo--; else uc++; p++; continue; }
-                if (ch == '"' || ch == '\'') { st = dfa_apply(dfa_char_trans(ch), st); p++; continue; }
-                if ((my_raw || !my_heavy) && is_ident_start_ch(ch)) {
-                    uint64_t h = 14695981039346656037ULL;
-                    h ^= ch; h *= 1099511628211ULL;
-                    uint32_t j = p + 1;
-                    while (j < e_t && is_ident_cont_ch((unsigned char)data[j])) {
-                        h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
-                    }
-                    if (my_raw && (pp_is_special_builtin(data + p, j - p) ||
-                                   bloom_test_ldg(d_gbloom, PP_GBLOOM_MASK, h))) {
-                        my_raw = false;
-                    }
-                    if (!my_heavy && d_hbloom && bloom_test_ldg(d_hbloom, PP_HBLOOM_MASK, h)) my_heavy = true;
-                    p = j; continue;
-                }
-                p++; continue;
-            }
-            if (ch == '\\' && p + 1 < e_t && data[p + 1] == '\n') my_raw = false;
-            st = dfa_apply(dfa_char_trans(ch), st);
-            p++;
-        }
-    }
-    s_uc[tid] = uc;
-    s_uo[tid] = uo;
-    if (my_heavy) s_has_heavy = 1u;
-    if (!my_raw)  s_not_raw   = 1u;
-    __syncthreads();
-
-    // Instant 1-pass exit for giant RAW_COPY_SAFE data tables (e.g. crc32.h, metasound_data.h, twinvq_data.h)!
-    // Split every ~32KB at a newline so k_pp_gather_chunks copies 900KB across 28 warps in parallel!
-    if (s_not_raw == 0u) {
-        uint32_t nraw = (L + 32767u) >> 15;
-        if (nraw < 1u) nraw = 1u;
-        if (nraw > 255u) nraw = 255u;
-        uint32_t rstep = (L + nraw - 1u) / nraw;
-        uint32_t my_cut = 0u;
-        if (tid > 0u && tid < nraw) {
-            uint32_t p = gs + tid * rstep;
-            uint32_t lim = p + 1024u;
-            if (lim > ge) lim = ge;
-            while (p < lim && data[p] != '\n') p++;
-            if (p < ge && data[p] == '\n') my_cut = p + 1u;
-        }
-        s_cnt[tid] = my_cut;
-        __syncthreads();
-        if (tid == 0u) {
-            uint32_t k = 0u;
-            s_splits[k++] = gs;
-            uint32_t prev = gs;
-            for (uint32_t i = 1u; i < nraw; i++) {
-                uint32_t c = s_cnt[i];
-                if (c > prev && c < ge) {
-                    s_splits[k++] = c;
-                    prev = c;
-                }
-            }
-            s_splits[k] = ge;
-            s_total = k;
-        }
-        __syncthreads();
-        out_all_raw = true;
-        return s_total;
-    }
-    out_all_raw = false;
-
-    if (tid == 0) {
-        int bal = 0;
-        for (int k = 0; k < 256; k++) {
-            s_pbal[k] = bal;
-            bal -= s_uc[k];
-            if (bal < 0) bal = 0;
-            bal += s_uo[k];
-        }
-    }
-    __syncthreads();
-
-    bool has_heavy = (s_has_heavy != 0u);
-    uint32_t target = has_heavy ? 192u : base_tgt;
-    if (L / target > 1536u) target = (L / 1536u) + 1u;
-
-    char init_non_ws = 0;
-    if (s_t > gs && s_t < ge) {
-        uint32_t q = s_t;
-        uint32_t lim = (s_t > gs + 32u) ? (s_t - 32u) : gs;
-        while (q > lim) {
-            char pc = data[q - 1];
-            if (pc != ' ' && pc != '\t' && pc != '\r') { init_non_ws = pc; break; }
-            q--;
-        }
-    }
-
-    uint32_t my_sp[16];
-    uint32_t my_cnt = 0;
-    if (s_t < e_t) {
-        uint8_t st = entry_st;
-        int pdepth = s_pbal[tid];
-        uint32_t last_cut = s_t;
-        bool allow_first = (s_t > gs);
-        bool cur_h = false;
-        char last_non_ws = init_non_ws;
-        uint32_t p = s_t;
-        while (p < e_t) {
-            unsigned char ch = (unsigned char)data[p];
-            if (st == S_CODE) {
-                if (ch == '(') { pdepth++; last_non_ws = '('; p++; continue; }
-                if (ch == ')') { if (pdepth > 0) pdepth--; last_non_ws = ')'; p++; continue; }
-                if (my_heavy && !cur_h && d_hbloom && is_ident_start_ch(ch)) {
-                    uint64_t h = 14695981039346656037ULL;
-                    h ^= ch; h *= 1099511628211ULL;
-                    uint32_t j = p + 1;
-                    while (j < e_t && is_ident_cont_ch((unsigned char)data[j])) {
-                        h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
-                    }
-                    if (bloom_test_ldg(d_hbloom, PP_HBLOOM_MASK, h)) cur_h = true;
-                    last_non_ws = data[j - 1];
-                    p = j; continue;
-                }
-                if (ch == '\n') {
-                    bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                    if (p + 1 < ge && pdepth == 0 &&
-                        (heavy_end || ((allow_first || (p + 1 - last_cut >= target)) &&
-                                       last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
-                        if (my_cnt < 16u) my_sp[my_cnt] = (p + 1u) | (cur_h ? 0x80000000u : 0u);
-                        my_cnt++;
-                        last_cut = p + 1;
-                        allow_first = false;
-                        cur_h = false;
-                    }
-                    p++; continue;
-                }
-                if (ch == '/' || ch == '\\' || ch == '"' || ch == '\'') {
-                    if (ch != '/' && ch != '\\') last_non_ws = (char)ch;
-                    st = dfa_apply(dfa_char_trans(ch), st);
-                    p++; continue;
-                }
-                if (ch != ' ' && ch != '\t' && ch != '\r') last_non_ws = (char)ch;
-                p++; continue;
-            }
-            st = dfa_apply(dfa_char_trans(ch), st);
-            p++;
-        }
-    }
-    s_cnt[tid] = my_cnt;
-    __syncthreads();
-
-    if (tid == 0) {
-        uint32_t acc = 0;
-        for (int k = 0; k < 256; k++) {
-            s_off[k] = acc;
-            acc += s_cnt[k];
-        }
-        if (acc >= PP_MAX_GIANT_SPLITS) acc = PP_MAX_GIANT_SPLITS - 1u;
-        s_splits[0] = gs;
-        s_splits[acc + 1u] = ge | (s_has_heavy ? 0x80000000u : 0u);
-        s_total = acc + 1u;
-    }
-    __syncthreads();
-
-    if (my_cnt > 0) {
-        uint32_t wbase = s_off[tid] + 1u;
-        if (my_cnt <= 16u) {
-            for (uint32_t k = 0; k < my_cnt; k++) {
-                if (wbase + k < PP_MAX_GIANT_SPLITS) s_splits[wbase + k] = my_sp[k];
-            }
-        } else {
-            uint32_t widx = 0;
-            uint8_t st = entry_st;
-            int pdepth = s_pbal[tid];
-            uint32_t last_cut = s_t;
-            bool allow_first = (s_t > gs);
-            bool cur_h = false;
-            char last_non_ws = init_non_ws;
-            uint32_t p = s_t;
-            while (p < e_t) {
-                unsigned char ch = (unsigned char)data[p];
-                if (st == S_CODE) {
-                    if (ch == '(') { pdepth++; last_non_ws = '('; p++; continue; }
-                    if (ch == ')') { if (pdepth > 0) pdepth--; last_non_ws = ')'; p++; continue; }
-                    if (my_heavy && !cur_h && d_hbloom && is_ident_start_ch(ch)) {
-                        uint64_t h = 14695981039346656037ULL;
-                        h ^= ch; h *= 1099511628211ULL;
-                        uint32_t j = p + 1;
-                        while (j < e_t && is_ident_cont_ch((unsigned char)data[j])) {
-                            h ^= (unsigned char)data[j++]; h *= 1099511628211ULL;
-                        }
-                        if (bloom_test_ldg(d_hbloom, PP_HBLOOM_MASK, h)) cur_h = true;
-                        last_non_ws = data[j - 1];
-                        p = j; continue;
-                    }
-                    if (ch == '\n') {
-                        bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                        if (p + 1 < ge && pdepth == 0 &&
-                            (heavy_end || ((allow_first || (p + 1 - last_cut >= target)) &&
-                                           last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
-                            if (wbase + widx < PP_MAX_GIANT_SPLITS) {
-                                s_splits[wbase + widx] = (p + 1u) | (cur_h ? 0x80000000u : 0u);
-                            }
-                            widx++;
-                            last_cut = p + 1;
-                            allow_first = false;
-                            cur_h = false;
-                        }
-                        p++; continue;
-                    }
-                    if (ch == '/' || ch == '\\' || ch == '"' || ch == '\'') {
-                        if (ch != '/' && ch != '\\') last_non_ws = (char)ch;
-                        st = dfa_apply(dfa_char_trans(ch), st);
-                        p++; continue;
-                    }
-                    if (ch != ' ' && ch != '\t' && ch != '\r') last_non_ws = (char)ch;
-                    p++; continue;
-                }
-                st = dfa_apply(dfa_char_trans(ch), st);
-                p++;
-            }
-        }
-    }
-    __syncthreads();
-    return s_total;
 }
 
 __global__ void k_vfs_presplit_small_count(
@@ -10118,6 +9857,7 @@ __global__ void k_vfs_giant_reduce(
     uint32_t L = gm.ge - gm.gs;
     uint32_t tgt = has_heavy ? 192u : norm_tgt;
     if (L / tgt > 1536u) tgt = (L / 1536u) + 1u;
+    if (tgt > 8192u) tgt = 8192u; // a worker reads about 4 MB in a second, and the largest piece decides
     if (tgt < 192u) tgt = 192u;
     gm.target = tgt;
     gm.flags  = (all_raw ? 1u : 0u) | (has_heavy ? 2u : 0u);
@@ -10221,7 +9961,7 @@ __global__ void k_vfs_giant_tile_split(
     __syncthreads();
 
     char init_non_ws = 0;
-    if (s_t > gm.gs && s_t < gm.ge) {
+    if (s_t > gm.gs && s_t < gm.ge && entry_st == S_CODE) { // else what is in front is no code
         uint32_t q = s_t;
         uint32_t lim = (s_t > gm.gs + 32u) ? (s_t - 32u) : gm.gs;
         while (q > lim) {
@@ -10260,9 +10000,8 @@ __global__ void k_vfs_giant_tile_split(
                 }
                 if (ch == '\n') {
                     bool heavy_end = cur_h && (last_non_ws == ';' || last_non_ws == ')' || last_non_ws == ',');
-                    if (p + 1u < gm.ge && pdepth == 0 &&
-                        (heavy_end || ((allow_first || (p + 1u - last_cut >= target)) &&
-                                       last_non_ws != 0 && !is_ident_cont_ch((unsigned char)last_non_ws)))) {
+                    if (p + 1u < gm.ge && pdepth == 0 && (heavy_end || allow_first || p + 1u - last_cut >= target) &&
+                        pp_may_cut(data, p, gm.gs, gm.ge, last_non_ws)) {
                         if (my_cnt < 16u) my_sp[my_cnt] = (p + 1u) | (cur_h ? 0x80000000u : 0u);
                         my_cnt++;
                         last_cut = p + 1u;
@@ -10808,7 +10547,9 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         ectx.counter_marks = !eo.d_ctr_base && sh.digit_names;
         ectx.stk_max      = PP_ITER_MAX_STK;
         ectx.max_work     = PP_GPU_WORK;
-        pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
+        // A piece that is larger than the room for its text most likely has no end in sight, and reading it to find out takes long.
+        if (in_len > worker_out_cap) ectx.too_big = true;
+        else pp_expand_iter(ectx, c.line_start, in_ptr, in_len, out, s_stk);
         out.putc('\n');
         if (out.overflow) ectx.too_big = true;
         if (!ectx.too_big && !ectx.err) {
@@ -11215,7 +10956,7 @@ struct GpuPpCache {
     uint64_t stage_min = 0;
     // Diagnostics
     bool unsigned_char = false, assembler = false, short_wchar = false;
-    PpDevBuf file_err, notes, note_cnt, tmpl_seen, pch_seen, all_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
+    PpDevBuf file_err, notes, note_cnt, text_before, tmpl_seen, pch_seen, all_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
     PpMirror mirror;                       // for the CPU, of what stays the same until the next Pass 0
     std::vector<PpHostWorker> host_workers;
     bool     has_mark_byte = false;        // a file has PP_CTR_MARK in it
@@ -11265,7 +11006,7 @@ struct GpuPpCache {
         tu_mcnt.release(); tu_hcnt.release(); tu_moff.release(); tu_hoff.release(); tu_hpos.release(); tu_upos.release(); sorted_cids.release();
         prim_tmp.release(); counters.release();
         file_err.release(); notes.release(); note_cnt.release(); tmpl_seen.release(); pch_seen.release(); all_seen.release();
-        exp_err.release(); exp_cnt.release(); big_list.release(); big_jobs.release(); big_done.release(); ctr_list.release(); ctr_exact.release(); ctr_used.release();
+        text_before.release(); exp_err.release(); exp_cnt.release(); big_list.release(); big_jobs.release(); big_done.release(); ctr_list.release(); ctr_exact.release(); ctr_used.release();
         ctr_before.release(); ctr_cids.release(); ctr_base.release(); ctr_len.release(); ctr_off.release(); ctr_tu.release(); counted.release(); digit_names.release(); mirror.clear();
         if (e0) { hipEventDestroy(e0); e0 = nullptr; }
         if (e1) { hipEventDestroy(e1); e1 = nullptr; }
