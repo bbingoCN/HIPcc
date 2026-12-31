@@ -56,6 +56,8 @@ With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon c
 
 If linking fails because of a function that the program never calls, try `-O1`.
 
+`-O1` has the same purpose as GCC's `-O1`, but does much less: only what Linux needs to build. It is still more than GCC's `-O0`, which can't build Linux at all. The code is about three times as large as GCC's, because most values stay on the stack.
+
 ## What it compiles
 
 These build with HIPcc alone and pass the same tests as their GCC builds:
@@ -64,7 +66,19 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 5 s, and 1 min 3 s with `-j1000`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+
+A clean `make vmlinux` with 2,936 C files, on the same computer and with the same kernel options:
+
+| Compiler | Jobs | All C files done | Whole build |
+|---|---|---:|---:|
+| GCC 16.2.1 `-O2`, the default of Linux | `-j12` | 240 s | 260 s |
+| GCC 16.2.1 `-O1` | `-j12` | 210 s | 221 s |
+| GCC 16.2.1 `-O1`, without the passes that HIPcc's `-O1` doesn't have | `-j12` | 200 s | |
+| HIPcc `-O1` | `-j300` | **39 s** | **62 s** |
+| HIPcc `-O1` | `-j1000` | | **60 s** |
+
+After the C files, HIPcc's build takes longer (23 s instead of 11 s with GCC's `-O1`), mostly in `objtool`, which reads all of the larger code. Linux doesn't support GCC's `-O1`: one file needed `-O2` to link, and the kernel stops while booting. With the fewer passes, it doesn't link, so there is no time for the whole build.
 
 HIPcc is experimental.
 
