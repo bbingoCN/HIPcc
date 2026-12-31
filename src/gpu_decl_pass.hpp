@@ -6655,7 +6655,8 @@ static __device__ __noinline__ void run_deferred_global_init_warp(
                     uint32_t flb = cur.pos;
                     uint32_t frb = (cur.kind() == TK_LBRACE && ts.d_match && ts.d_match[flb] != UINT32_MAX && ts.d_match[flb] < ws.gs_end_rb)
                                    ? ts.d_match[flb] : UINT32_MAX;
-                    if (ft.kind == TY_ARRAY && frb != UINT32_MAX && frb > flb + 64u) {
+                    // Off: this warp path crashes k_decl_deferred_inits with clang-22 on gfx1103 (HIP 719).
+                    if (false && ft.kind == TY_ARRAY && frb != UINT32_MAX && frb > flb + 64u) {
                         const TypeRec& et = env.types[ft.base];
                         if ((ty_is_int(et) || ty_is_float(et)) &&
                             (et.size == 1 || et.size == 2 || et.size == 4 || et.size == 8 || et.size == 16)) {
