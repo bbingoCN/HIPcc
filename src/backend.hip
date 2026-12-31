@@ -4976,16 +4976,31 @@ static void layout_all_deferred_structs(
         HIP_CHECK(hipMemcpy(cnt, d_cnt, sizeof(cnt), hipMemcpyDeviceToHost));
         return (cnt[0] < max_defs) ? cnt[0] : max_defs;
     };
+    auto count_defs = [&]() -> uint32_t {
+        uint32_t n = 0u;
+        HIP_CHECK(hipMemcpy(&n, d_def_cnt, sizeof(n), hipMemcpyDeviceToHost));
+        return std::min(n, max_defs);
+    };
     HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(cnt)));
     k_layout_deferred_structs<<<first_blocks, 128>>>(
         d_defs, d_def_cnt, max_defs, d_envs, 2u, 0u, d_in, d_cnt);
     uint32_t pend = first_rem = read_pending();
+    uint32_t known = cnt[1] ? count_defs() : 0u;
     passes = 1u;
     // Tags repeat after 254 passes, which can hide a finished struct for one pass; two passes
     // without progress mean the rest contain themselves, which only invalid code can do.
     for (uint32_t tag = 3u, stuck = 0u, waiting = cnt[1]; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
         const bool force = (stuck == 2u);
-        if (waiting) k_read_waiting_structs<<<std::min(pend, scratches), 1>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, d_scratch, force ? 1u : 0u);
+        if (waiting) {
+            k_read_waiting_structs<<<std::min(pend, scratches), 1>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, d_scratch, force ? 1u : 0u);
+            const uint32_t now = count_defs(); // unnamed structs in them that have to wait for others are new in the table
+            if (now > known) {
+                std::vector<uint32_t> added(now - known);
+                for (uint32_t i = 0; i < added.size(); i++) added[i] = known + i;
+                HIP_CHECK(hipMemcpy(d_in + pend, added.data(), sizeof(uint32_t) * added.size(), hipMemcpyHostToDevice));
+                pend += now - known; known = now;
+            }
+        }
         HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(cnt)));
         uint32_t blocks = (pend + 127u) / 128u;
         if (blocks > sm_cnt * 4u) blocks = sm_cnt * 4u;
