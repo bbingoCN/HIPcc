@@ -17,7 +17,7 @@ GCC `-O2` vs HIPcc daemon without optimization, compile time without linking. Li
 | SQLite 3.47.2 | 2 | 23,459 ms | **119 ms** | 197× |
 | tmux 3.8a | 157 | 4,964 ms | **228 ms** | 22× |
 | curl 8.24.0 | 238 | 4,601 ms | **1,329 ms** | 3.5× |
-| waytator 1.8.0 | 101 | 6,699 ms | **1,974 ms** | 3.4× |
+| waytator 1.8.0 | 101 | 6,699 ms | **1,502 ms** | 4.5× |
 | Linux 7.3 | 2,900 | 234 s | **22.2 s** | 11× |
 
 Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 5600G using all 12 threads. The daemon was already warm.
