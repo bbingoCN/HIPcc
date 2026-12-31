@@ -75,6 +75,7 @@ make test
 ./scripts/fetch_benchmarks.sh && make test-real   # compares five real projects with GCC
 ./scripts/regress.sh                             # small programs that were once compiled wrongly
 ./scripts/fuzz_optimize.py 1 500                 # random programs at every optimization level (needs clang)
+./scripts/fuzz_decls.py 1 500                    # random structs and global variables (needs clang)
 ./scripts/bench_projects.sh                      # the first five in the table above
 ./scripts/bench_program.py                       # any program, from its own compile commands
 ```

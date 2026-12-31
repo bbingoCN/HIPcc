@@ -307,6 +307,8 @@ struct TuEnv {
     CustomDataItem* cdata_items;
     uint32_t        num_cdata_items;
     uint32_t        max_cdata_items;
+    uint32_t        first_unplaced; // variables without a place, see INIT_PLACE: their number + 1, or 0
+    uint32_t        last_unplaced;
 
     // GPU-instantiated inline & file-scope GAS assembly pool (used only when has_real_asm != 0)
     char*           asm_text;

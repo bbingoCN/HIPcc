@@ -31,6 +31,7 @@ The daemon merges commands for one file each that wait at the same moment, see `
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
 - **`__COUNTER__` is filled in late.** The text of a header is shared between files, but the numbers differ. The cached text has a mark for each number, see `PP_CTR_MARK`.
 - **The stack is small.** Recursive code checks `gpu_stack_low()`.
+- **Large files are read differently.** Several workers sort their declarations first (`PreDeclKind`), and one goes through the result. It leaves the place and value of most variables, and the members of structs, to others. `HIP_CC_LARGE_FILE=1` treats every file like that, so that small tests reach this code. `scripts/fuzz_decls.py` compares random declarations with clang, both ways.
 - **Optimizer bugs hide.** After a change to `gpu_ir_flow.hpp` or `gpu_ir.hpp`, run `scripts/fuzz_optimize.py`, which compares random programs with clang. If a large program breaks, `HIP_CC_OPT_LIMIT=n` optimizes only a part of its functions: halve `n` until the broken one is found.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 

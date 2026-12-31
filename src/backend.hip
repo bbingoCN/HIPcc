@@ -583,6 +583,7 @@ __global__ void k_layout_deferred_structs(
             if (!def.done) {
                 run_deferred_struct_layout_dev(def, d_envs[def.tu_id], force_complete != 0u, d_def_structs, (uint8_t)pass_tag);
                 if (!def.done) still_pend = true;
+                if (def.parsed == STRUCT_WAITS) atomicAdd(d_pend_cnt + 1, 1u);
             }
         }
         {
@@ -622,6 +623,7 @@ __global__ void k_layout_deferred_structs_list(
             if (!def.done) {
                 run_deferred_struct_layout_dev(def, d_envs[def.tu_id], force_complete != 0u, d_def_structs, (uint8_t)pass_tag);
                 if (!def.done) still_pend = true;
+                if (def.parsed == STRUCT_WAITS) atomicAdd(d_pend_cnt + 1, 1u);
             }
         }
         {
@@ -636,6 +638,20 @@ __global__ void k_layout_deferred_structs_list(
                 }
             }
         }
+    }
+}
+
+// Reads the members of the structs that waited for the size of another type, as far as it is known now; with `force`, of all.
+__global__ void k_read_waiting_structs(
+    TokenStreamSoA ts, DeferredStructDef* __restrict__ d_defs, const uint32_t* __restrict__ d_pend, uint32_t n, uint32_t* __restrict__ d_def_cnt,
+    uint32_t max_defs, TuEnv* __restrict__ d_envs, DeclScratch* __restrict__ d_scratch, uint32_t force)
+{
+    for (uint32_t i = blockIdx.x; i < n; i += gridDim.x) {
+        DeferredStructDef& def = d_defs[d_pend[i]];
+        TuEnv& env = d_envs[def.tu_id];
+        if (def.done || def.parsed != STRUCT_WAITS || !(force || struct_can_be_read(ts, def, env))) continue;
+        def.parsed = 0;
+        run_deferred_struct_parse_dev(ts, def, env, &d_scratch[blockIdx.x], d_defs, d_def_cnt, max_defs);
     }
 }
 
@@ -706,7 +722,7 @@ __global__ void k_expand_big_inits(
     uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= orig_n) return;
     DeferredGlobalInit di = d_inits[i];
-    if (di.pad[0] != 0u || di.rbrace <= di.lbrace + 4096u) return;
+    if (di.pad[0] != 0u || di.rbrace <= di.lbrace + 4096u || __ldg(ts.d_kind + di.lbrace) != TK_LBRACE) return;
 
     const TuEnv& env = d_envs[di.tu_id];
     if (di.decl_tid >= env.max_types) return;
@@ -935,6 +951,11 @@ __global__ void k_extract_init_lens(
         d_keys[i] = (d_inits[i].pad[0] == 255u) ? 0u : (d_inits[i].rbrace - d_inits[i].lbrace);
         d_vals[i] = i;
     }
+}
+
+// Places the variables that k_decl_pass has declared before the size of their type was known, one worker for each file.
+__global__ void k_place_vars(TokenStreamSoA ts, DeferredGlobalInit* __restrict__ d_inits, TuEnv* __restrict__ d_envs, uint32_t num_tus) {
+    if (blockIdx.x < num_tus && d_envs[blockIdx.x].first_unplaced) place_vars(ts, d_envs[blockIdx.x], d_inits);
 }
 
 // Phase 3B-Init: Massively parallel 32-lane warp-cooperative global initializer pass on all cores
@@ -4945,26 +4966,27 @@ struct ScaleMemory {
 // Lays out all deferred structs, one level of by-value nesting per pass: a struct is ready once
 // everything it holds was finished by an earlier pass. `d_cnt` needs two counters.
 static void layout_all_deferred_structs(
-    BackendPool& P, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs,
+    BackendPool& P, const TokenStreamSoA& ts, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs, DeclScratch* d_scratch, uint32_t scratches,
     uint32_t* d_cnt, uint32_t first_blocks, uint32_t sm_cnt, uint32_t& passes, uint32_t& first_rem)
 {
     uint32_t* d_in  = P.pend_a.ensure<uint32_t>(max_defs);
     uint32_t* d_out = P.pend_b.ensure<uint32_t>(max_defs);
+    uint32_t cnt[2] = {}; // structs without a size, and those of them whose members are not read yet
     auto read_pending = [&]() -> uint32_t {
-        uint32_t n = 0u;
-        HIP_CHECK(hipMemcpy(&n, d_cnt, sizeof(uint32_t), hipMemcpyDeviceToHost));
-        return (n < max_defs) ? n : max_defs;
+        HIP_CHECK(hipMemcpy(cnt, d_cnt, sizeof(cnt), hipMemcpyDeviceToHost));
+        return (cnt[0] < max_defs) ? cnt[0] : max_defs;
     };
-    HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(uint32_t)));
+    HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(cnt)));
     k_layout_deferred_structs<<<first_blocks, 128>>>(
         d_defs, d_def_cnt, max_defs, d_envs, 2u, 0u, d_in, d_cnt);
     uint32_t pend = first_rem = read_pending();
     passes = 1u;
     // Tags repeat after 254 passes, which can hide a finished struct for one pass; two passes
     // without progress mean the rest contain themselves, which only invalid code can do.
-    for (uint32_t tag = 3u, stuck = 0u; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
+    for (uint32_t tag = 3u, stuck = 0u, waiting = cnt[1]; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
         const bool force = (stuck == 2u);
-        HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(uint32_t)));
+        if (waiting) k_read_waiting_structs<<<std::min(pend, scratches), 1>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, d_scratch, force ? 1u : 0u);
+        HIP_CHECK(hipMemsetAsync(d_cnt, 0, sizeof(cnt)));
         uint32_t blocks = (pend + 127u) / 128u;
         if (blocks > sm_cnt * 4u) blocks = sm_cnt * 4u;
         k_layout_deferred_structs_list<<<blocks, 128>>>(
@@ -4972,8 +4994,9 @@ static void layout_all_deferred_structs(
         passes++;
         if (force) break;
         const uint32_t left = read_pending();
-        stuck = (left == pend) ? stuck + 1u : 0u;
-        pend  = left;
+        stuck   = (left == pend && cnt[1] == waiting) ? stuck + 1u : 0u;
+        waiting = cnt[1];
+        pend    = left;
         std::swap(d_in, d_out);
     }
 }
@@ -5129,7 +5152,7 @@ static uint32_t build_multi_pch_once(
         out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
         (TuEnv*)out_pch.d_pch_envs, d_dscr);
     uint32_t p_passes = 0u, p_rem = 0u; // only the per-file trace reports these
-    layout_all_deferred_structs(P, d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs,
+    layout_all_deferred_structs(P, out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, d_dscr, p_scr_cnt,
                                 d_next + 20, sm_cnt_p * 2u, sm_cnt_p, p_passes, p_rem);
     if (tr_p) HIP_CHECK(hipEventRecord(pe2));
     k_decl_deferred_funcs<<<sm_cnt_p * 16u, 32>>>(
@@ -5461,7 +5484,7 @@ static uint32_t run_backend_once(
     uint32_t     max_def_structs  = (ts.total_tokens / 16u) + num_tus * 16u + 4096u;
     if (max_def_structs > 1000000u) max_def_structs = 1000000u;
     DeferredStructDef* d_def_structs = P.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
-    uint32_t     max_def_inits    = num_tus * 64u + 16384u;
+    uint32_t     max_def_inits    = num_tus * 1024u + 16384u;
     if (max_def_inits > 262144u) max_def_inits = 262144u;
     DeferredGlobalInit* d_def_inits = P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
     uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
@@ -5477,6 +5500,7 @@ static uint32_t run_backend_once(
     PreDeclItem* d_pre_items = nullptr;
     uint32_t* d_pre_cnts = nullptr;
     uint32_t giant_thresh = (num_tus <= 8u) ? 32000u : ((compile_flags & CF_KERNEL_MODEL) ? 100000u : 40000u);
+    if (const char* e = getenv("HIP_CC_LARGE_FILE")) giant_thresh = (uint32_t)atoi(e); // to test small programs the way large ones are read
     std::vector<uint32_t> h_giant_tus;
     if (num_tus > 1) {
         uint32_t* d_tk_in  = P.keys_in.ensure<uint32_t>(num_tus);
@@ -5584,13 +5608,14 @@ static uint32_t run_backend_once(
     if (h_n_str_pre > 0u) {
         uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
         if (lg0 > sm_cnt * 4u) lg0 = sm_cnt * 4u;
-        layout_all_deferred_structs(P, d_def_structs, d_bumps + 10, max_def_structs, d_envs,
+        layout_all_deferred_structs(P, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_decl_scratches, scr_cnt,
                                     d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
     }
     if (tr) HIP_CHECK(hipEventRecord(de_3s));
     // Phase 3B-Func is now LAZY (runs AFTER BFS on ONLY ~4% live/called functions!)
     if (tr) HIP_CHECK(hipEventRecord(de_3f));
     if (h_ni_pre > 0u) {
+        if (n_giant > 0u) k_place_vars<<<num_tus, 1>>>(ts, d_def_inits, d_envs, num_tus);
         // Multi-warp expansion for giant 2D int-expr arrays (`crc32table_be`) & 1D braced arrays (`avcodec_options`)!
         k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
             ts, d_def_inits, h_ni_pre, d_bumps + 17, max_def_inits, d_envs);
