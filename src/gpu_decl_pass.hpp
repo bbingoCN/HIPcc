@@ -49,9 +49,11 @@ struct DeferredGlobalInit {
 };
 static constexpr uint8_t INIT_ASSERT = 2; // the `(` and `)` of a _Static_assert
 // A variable that has no place yet, because the size of its type may not be known before all structs are laid out.
-// place_var() gives it one. Until then, doff is the next one of the file and sz its entry in cdata_items, both + 1, and
-// SymRec::val is VAR_WITHOUT_PLACE | the number of this record. lbrace to rbrace is all of the value, or lbrace is 0.
+// place_vars() gives it one. lbrace to rbrace is all of its value, or lbrace is 0. Until it has a place, SymRec::val is
+// VAR_WITHOUT_PLACE | the number of this record, and with pad[1] == PLACE_OLD_SECTION sz is its entry in cdata_items + 1.
+// With PLACE_NEW_SECTION, doff and sz are the name of its section, which may be new. PLACE_CONST can come with it.
 static constexpr uint8_t INIT_PLACE = 3;
+static constexpr uint8_t PLACE_OLD_SECTION = 0, PLACE_NEW_SECTION = 1, PLACE_CONST = 2;
 static constexpr int64_t VAR_WITHOUT_PLACE = int64_t(1) << 62;
 
 // Multi-Warp Giant-TU Phase 3A Pre-Scan Records (read-only parallel token classification across GIANT_W warps!)
@@ -68,11 +70,12 @@ enum PreDeclKind : uint8_t {
     PRE_FWD_TAG     = 3, // start_pos(=fk), aux0(=tag_tok), meta=(3<<24)
     PRE_SERIAL      = 4, // start_pos, end_pos(=span_end), meta=(4<<24)
     PRE_TYPEDEF     = 5, // start_pos, end_pos(=semi_p), meta=(5<<24)
-    PRE_EXTERN_VAR  = 6, // start_pos, end_pos(=semi_p), meta=(6<<24)
-    PRE_ENUM        = 7, // start_pos(=lb), end_pos(=rb), aux0(=tag_tok or UINT32_MAX), aux1(=decl_start), extra(=after_semi), meta=(7<<24)|(is_expr<<16)
+    PRE_EXTERN_VAR  = 6, // start_pos, end_pos(=semi_p), meta=(6<<24). For each name of `extern TYPE a, *b[3];`: end_pos(=the `,` or `;`), aux0(=name_tok), aux1(=its first token)
+    PRE_ENUM        = 7, // start_pos(=lb), end_pos(=rb), aux0(=tag_tok or UINT32_MAX), aux1(=decl_start), extra(=after_semi), meta=(7<<24)|(is_expr<<16)|(packed<<17)
     PRE_ADDRESSABLE   = 8, // start_pos(=name_tok), end_pos(=target_tok), aux0(=sec_str_tok), aux1(=decl_start), extra(=after_semi), meta=(8<<24)
     PRE_TOP_ASM       = 9, // start_pos(=asm_kw_pos), end_pos(=after_semi), aux0(=first_str_tok), aux1(=after_last_str_tok), meta=(9<<24)|flags, extra: see TOP_ASM_PLAIN
     PRE_EXTERN_TYPEOF = 10, // start_pos(=decl_start), end_pos(=after_semi), aux0(=ident_tok), meta=(10<<24)
+    PRE_PRAGMA        = 12, // start_pos, end_pos: `#pragma pack`
     PRE_VAR           = 11 // start_pos, end_pos(=semi_p), aux0(=name_tok), aux1(=the `=`, or 0), meta=(11<<24)|(1 if the name has a `[]`)
 };
 
@@ -448,7 +451,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
     uint16_t* io_flags = nullptr, uint16_t* io_align = nullptr, DeclAttrInfo* io_attr = nullptr);
 static __device__ __noinline__ uint32_t parse_type_name(TokCursor& cur, TuEnv& env, int depth,
     const LocalTypedefTable* ltabs = nullptr);
-static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth);
+static __device__ __noinline__ int64_t  parse_const_expr(TokCursor& cur, TuEnv& env, int depth, bool* is_large = nullptr);
 static __device__ __noinline__ void     ensure_type_complete(TuEnv& env, const TokenStreamSoA* ts, uint32_t tid, void* dscr, int depth = 0);
 static __device__ __noinline__ void emit_global_init(
     TokCursor& cur, TuEnv& env, uint32_t data_off, uint32_t tid, int depth,
@@ -860,7 +863,8 @@ static __device__ __noinline__ void parse_deferred_func(TuEnv& env, const TokCur
         uint32_t ftid = parse_declarator(fcur, env, fbase, fnt, false, depth + 1);
         if (!env.single_threaded) __threadfence(); // the type has to be there before its number: see ExprTyper::function_type()
         *(volatile uint32_t*)&env.syms[sid].type_id = ftid;
-        tu_hot_update_sym(env, env.syms[sid].name_hash, env.syms[sid].name_len, sid, SYM_FUNC, ftid);
+        if (env.types[ftid].kind != TY_FUNC) env.syms[sid].kind = SYM_VAR; // `extern typeof(*...) name;`
+        tu_hot_update_sym(env, env.syms[sid].name_hash, env.syms[sid].name_len, sid, env.syms[sid].kind, ftid);
     }
 }
 
@@ -937,6 +941,15 @@ struct ConstEval {
     __device__ static __forceinline__ uint32_t enum_const_tid(int64_t ev, bool is_u64) {
         static constexpr uint32_t types[4] = {TID_I32, TID_U32, TID_I64, TID_U64};
         return types[ce_enum_ct(ev, is_u64 ? TID_U64 : TID_I32)];
+    }
+
+    // The value of an integer literal, maybe with a minus. is_large: it is above INT64_MAX, so v is negative.
+    __device__ static __forceinline__ int64_t literal(uint64_t uv, uint16_t flags, bool minus, bool& is_large) {
+        uint8_t ct = ce_int_lit_ct(uv, flags);
+        int64_t v = (int64_t)uv;
+        if (minus) ce_apply_unary(31, v, ct);
+        is_large = v < 0 && ct == 3;
+        return v;
     }
 
     // Asks for a rerun with a larger stack when this one runs out.
@@ -2149,13 +2162,16 @@ static __device__ __noinline__ int64_t eval_const_expr_lt(
     return ev.eval_cond();
 }
 
-static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth) {
+// is_large: the value is above INT64_MAX, so the result is negative (only outside of functions).
+static __device__ __noinline__ int64_t parse_const_expr(TokCursor& cur, TuEnv& env, int depth, bool* is_large) {
     if (const LocalNames* ln = LocalNames::of(cur)) {
         const LocalTypedefTable lt = ln->table();
         return eval_const_expr_lt(cur, env, &lt, depth);
     }
     ConstEval ev{cur, env, depth + 1};
-    return ev.eval_cond();
+    const int64_t v = ev.eval_cond();
+    if (is_large) *is_large = v < 0 && ev.last_ct == 3;
+    return v;
 }
 
 static __device__ __noinline__ bool is_null_pointer_constant(const TokCursor& cur, TuEnv& env, const LocalTypedefTable* ltabs, uint32_t s, uint32_t e) {
@@ -2181,6 +2197,17 @@ static __device__ __noinline__ bool is_null_pointer_constant(const TokCursor& cu
 // ============================================================
 // Struct / Union / Enum Parser + Bitfield Layout (SysV AMD64)
 // ============================================================
+// Whether an enum with these constants needs 8 bytes: they fit neither int nor unsigned int.
+__device__ __forceinline__ bool enum_needs_64(bool negative, int64_t lowest, uint64_t highest) { return highest > (negative ? 0x7FFFFFFFull : 0xFFFFFFFFull) || lowest < -2147483648LL; }
+// The type of an enum with these constants, as gcc chooses it.
+__device__ inline void set_enum_type(TypeRec& t, bool negative, int64_t lowest, uint64_t highest, bool packed) {
+    auto fits = [&](uint32_t bits) { return negative ? lowest >= -(int64_t(1) << (bits - 1u)) && highest < 1ull << (bits - 1u) : highest >> bits == 0u; };
+    const uint32_t size = packed ? (fits(8u) ? 1u : fits(16u) ? 2u : fits(32u) ? 4u : 8u) : enum_needs_64(negative, lowest, highest) ? 8u : t.size;
+    t.size = size;
+    if (packed || size == 8u) t.align = (uint16_t)size;
+    t.is_unsigned = negative ? 0 : 1;
+}
+
 static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& env, int depth) {
     const uint8_t*  kinds = cur.kinds;
     const uint64_t* tvals = cur.vals;
@@ -2232,8 +2259,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                         pos++;
                     } else if (vk0 == TK_MINUS && vk1 == TK_INT && pos + 2 < end &&
                                (__ldg(kinds + pos + 2) == TK_COMMA || __ldg(kinds + pos + 2) == TK_RBRACE)) {
-                        next_val = -(int64_t)__ldg(tvals + pos + 1);
-                        is_u64 = false;
+                        next_val = ConstEval::literal(__ldg(tvals + pos + 1), (cur.ts && cur.ts->d_flags ? __ldg(cur.ts->d_flags + pos + 1) : 0u), true, is_u64);
                         pos += 2;
                     } else {
                         cur.pos = pos;
@@ -2287,7 +2313,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
             }
         }
         bool is_packed = (df & SF_PACKED) != 0;
-        bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
+        bool need_64 = enum_needs_64(has_neg, min_val, max_pos);
         if ((is_packed || need_64) && enum_tid < TID_FIRST_CUSTOM) {
             TypeRec tr{};
             tr.kind = TY_ENUM; tr.is_complete = 1; tr.size = 4; tr.align = 4;
@@ -2295,24 +2321,7 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
         }
         if (enum_tid >= TID_FIRST_CUSTOM) {
             TypeRec& et = env.types[enum_tid];
-            if (is_packed) {
-                if (!has_neg) {
-                    et.is_unsigned = 1;
-                    if (max_pos <= 0xFFULL) { et.size = 1; et.align = 1; }
-                    else if (max_pos <= 0xFFFFULL) { et.size = 2; et.align = 2; }
-                    else if (max_pos <= 0xFFFFFFFFULL) { et.size = 4; et.align = 4; }
-                    else { et.size = 8; et.align = 8; }
-                } else {
-                    et.is_unsigned = 0;
-                    if (min_val >= -128 && max_pos <= 127) { et.size = 1; et.align = 1; }
-                    else if (min_val >= -32768 && max_pos <= 32767) { et.size = 2; et.align = 2; }
-                    else if (min_val >= -2147483648LL && max_pos <= 2147483647ULL) { et.size = 4; et.align = 4; }
-                    else { et.size = 8; et.align = 8; }
-                }
-            } else {
-                if (need_64) { et.size = 8; et.align = 8; }
-                et.is_unsigned = has_neg ? 0 : 1; // as gcc does
-            }
+            set_enum_type(et, has_neg, min_val, max_pos, is_packed);
             if (da > et.align) et.align = da;
         }
     }
@@ -2321,7 +2330,8 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
 }
 
 // Consume preserved `#pragma pack(...)` directive (returns true if consumed)
-__device__ inline bool try_parse_pragma_pack(TokCursor& cur, TuEnv& env) {
+template <class PackState> // a TuEnv, or only its fields pack_*
+__device__ inline bool try_parse_pragma_pack(TokCursor& cur, PackState& env) {
     if (cur.kind() != TK_HASH || cur.kind(1) != TK_IDENT || cur.tok_len(1) != 6 ||
         cur.tok_val(1) != decl_fnv1a_cstr("pragma")) return false;
     cur.pos += 2;
@@ -2506,10 +2516,14 @@ __device__ inline bool layout_struct_fields_dev(
 // Exact C99-promotion zero-recursion integer constant expression evaluator for `[s, e)`:
 // Uses ConstEval::ce_int_lit_ct / ce_enum_ct / ce_apply_unary / ce_apply_binary for 100% bit-exact parity!
 // Handles INT, CHAR, SYM_ENUMVAL, (), unary + - ~ !, binary * / % + - << >> & ^ | (returns false on anything else).
+__device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint32_t p, uint32_t lim);
+__device__ __forceinline__ bool is_int_keyword(uint8_t k) { return k == TK_INT_KW || k == TK_LONG || k == TK_SHORT || k == TK_CHAR_KW || k == TK_SIGNED || k == TK_UNSIGNED || k == TK_BOOL; }
+
 __device__ inline bool try_eval_simple_int_expr_dev(
-    const TokenStreamSoA& ts, const TuEnv& env, uint32_t s, uint32_t e, int64_t& out_val)
+    const TokenStreamSoA& ts, const TuEnv& env, uint32_t s, uint32_t e, int64_t& out_val, bool* is_large = nullptr) // is_large: above INT64_MAX, so out_val is negative
 {
     if (s >= e || e - s > 64u) return false;
+    auto done = [&](int64_t v, uint8_t ct) { out_val = v; if (is_large) *is_large = v < 0 && ct == 3u; return true; };
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
     const char*     src   = ts.d_src;
@@ -2517,11 +2531,11 @@ __device__ inline bool try_eval_simple_int_expr_dev(
     // Fast path for single token `INT` / `ENUMVAL` or unary `-`/`+`/`~` `INT`
     uint8_t k0 = __ldg(kinds + s);
     if (s + 1u == e) {
-        if (k0 == TK_INT || k0 == TK_CHAR) { out_val = (int64_t)__ldg(tvals + s); return true; }
+        if (k0 == TK_INT || k0 == TK_CHAR) return done((int64_t)__ldg(tvals + s), k0 == TK_INT ? 3u : 0u);
         if (k0 == TK_IDENT) {
-            int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, __ldg(tvals + s),
+            int32_t sid = tu_find_sym(env, src, env.sym_hash, __ldg(tvals + s),
                                          src + __ldg(ts.d_off + s), __ldg(ts.d_len + s));
-            if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) { out_val = env.syms[sid].val; return true; }
+            if (sid >= 0 && env.syms[sid].kind == SYM_ENUMVAL) return done(env.syms[sid].val, ConstEval::ce_enum_ct(env.syms[sid].val, env.syms[sid].type_id));
         }
         return false;
     }
@@ -2533,8 +2547,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
             uint8_t ct = (k1 == TK_INT) ? ConstEval::ce_int_lit_ct(uv, ts.d_flags ? __ldg(ts.d_flags + s + 1u) : 0u) : 0u;
             if (k0 == TK_MINUS) ConstEval::ce_apply_unary(31, v, ct);
             else if (k0 == TK_TILDE) ConstEval::ce_apply_unary(32, v, ct);
-            out_val = v;
-            return true;
+            return done(v, ct);
         }
     }
 
@@ -2559,6 +2572,14 @@ __device__ inline bool try_eval_simple_int_expr_dev(
     auto apply_top = [&]() -> bool {
         if (osp <= 0) return false;
         uint8_t op = ostk[--osp];
+        if (op >> 4 == 8u) { // a cast (0 to 15 are no operators): to the type with this number of bytes << 1 | unsigned, or 0 for _Bool
+            if (vsp < 1) return false;
+            int64_t& v = vstk[vsp - 1];
+            const uint32_t to = op & 0xFu;
+            v = to == 0u ? v != 0 : to == 2u ? (int8_t)v : to == 3u ? (uint8_t)v : to == 4u ? (int16_t)v : to == 5u ? (uint16_t)v : to == 8u ? (int32_t)v : to == 9u ? (int64_t)(uint32_t)v : v;
+            cstk[vsp - 1] = to >= 14u ? 2u + (to & 1u) : to == 9u ? 1u : 0u;
+            return true;
+        }
         if (op & 0x80u) {
             if (vsp < 1) return false;
             uint8_t uop = op & 0x7Fu;
@@ -2598,7 +2619,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
                 vsp++;
                 expect_val = false;
             } else if (k == TK_IDENT) {
-                int32_t sid = tu_find_sym_ro(env, src, env.sym_hash, __ldg(tvals + p),
+                int32_t sid = tu_find_sym(env, src, env.sym_hash, __ldg(tvals + p),
                                              src + __ldg(ts.d_off + p), __ldg(ts.d_len + p));
                 if (sid < 0 || env.syms[sid].kind != SYM_ENUMVAL || vsp >= 16) return false;
                 int64_t ev = env.syms[sid].val;
@@ -2606,6 +2627,36 @@ __device__ inline bool try_eval_simple_int_expr_dev(
                 cstk[vsp] = ConstEval::ce_enum_ct(ev, env.syms[sid].type_id);
                 vsp++;
                 expect_val = false;
+            } else if (k == TK_SIZEOF && vsp < 16 && is_builtin_sizeof_at(kinds, p, e)) {
+                uint32_t longs = 0u, size = 4u;
+                bool pointer = false;
+                for (p += 2u; __ldg(kinds + p) != TK_RPAREN; p++) {
+                    const uint8_t t = __ldg(kinds + p);
+                    if (t == TK_LONG) longs++;
+                    else if (t == TK_STAR) pointer = true;
+                    else if (t == TK_VOID || t == TK_BOOL || t == TK_CHAR_KW) size = 1u;
+                    else if (t == TK_SHORT) size = 2u;
+                    else if (t == TK_DOUBLE) size = 8u;
+                    else if (t == TK_INT128) size = 16u;
+                }
+                vstk[vsp] = pointer ? 8 : longs ? (size == 8u ? 16 : 8) : size; // long double, long, others
+                cstk[vsp] = ConstEval::ce_type_ct(env.types[TID_U64]);
+                vsp++;
+                expect_val = false;
+            } else if (k == TK_LPAREN && p + 2u < e && is_int_keyword(__ldg(kinds + p + 1u))) {
+                uint32_t bytes = 4u, longs = 0u;
+                bool is_unsigned = false, is_bool = false;
+                for (p++; p < e && __ldg(kinds + p) != TK_RPAREN; p++) {
+                    const uint8_t t = __ldg(kinds + p);
+                    if (!is_int_keyword(t)) return false;
+                    if (t == TK_LONG) longs++;
+                    else if (t == TK_UNSIGNED) is_unsigned = true;
+                    else if (t == TK_BOOL) is_bool = true;
+                    else if (t == TK_SHORT) bytes = 2u;
+                    else if (t == TK_CHAR_KW) { bytes = 1u; if (env.compile_flags & CF_UNSIGNED_CHAR) return false; }
+                }
+                if (osp >= 16) return false;
+                ostk[osp++] = (uint8_t)(0x80u | (is_bool ? 0u : longs ? 14u + is_unsigned : bytes << 1 | (uint32_t)is_unsigned));
             } else if (k == TK_LPAREN) {
                 if (osp >= 16) return false;
                 ostk[osp++] = TK_LPAREN;
@@ -2640,8 +2691,7 @@ __device__ inline bool try_eval_simple_int_expr_dev(
         if (!apply_top()) return false;
     }
     if (vsp != 1) return false;
-    out_val = vstk[0];
-    return true;
+    return done(vstk[0], cstk[0]);
 }
 
 // Out-of-line zero-recursion function-pointer struct field / typedef parser:
@@ -2726,19 +2776,8 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                     uint32_t to = __ldg(ts.d_off + p + 1u);
                     uint32_t tl = __ldg(ts.d_len + p + 1u);
                     uint32_t ttid = 0;
-                    if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) {
-                        if (ro_tags) return false;
-                        TypeRec tr{};
-                        tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                        tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                        tr.align = (pk == TK_ENUM) ? 4 : 1;
-                        tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                        ttid = tu_alloc_type(env, tr);
-                        SymRec sr{};
-                        sr.name_hash = th; sr.name_off = name_off_in(env, ts.d_src, to); sr.name_len = tl;
-                        sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                        tu_add_sym(env, env.tag_hash, sr);
-                    }
+                    if (ro_tags) { if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) return false; }
+                    else ttid = tu_tag_type(env, src, pk, th, name_off_in(env, ts.d_src, to), src + to, tl);
                     ctid = ttid;
                     p += 2u;
                     continue;
@@ -3126,12 +3165,22 @@ __device__ __forceinline__ bool is_builtin_sizeof_at(const uint8_t* kinds, uint3
 }
 
 // Can others read the members of a struct later, as far as the token at p in its body [.., rb) goes? 0: yes, 1: only once the
-// type in this sizeof is complete, 2: no, because this has to be done in order: it declares a name, or needs a type in a way
+// type in this sizeof or typeof is complete, 2: no, because this has to be done in order: it declares a name, or needs a type in a way
 // that isn't as easy to see.
 __device__ inline uint32_t struct_token_order(const uint8_t* kinds, uint32_t p, uint32_t rb) {
     const uint8_t k = __ldg(kinds + p);
     auto kind = [&](uint32_t q) { return q < rb ? __ldg(kinds + q) : (uint8_t)TK_EOF; };
-    if (k == TK_BUILTIN_OFFSETOF || k == TK_TYPEOF || k == TK_HASH) return 2u;
+    if (k == TK_BUILTIN_OFFSETOF || k == TK_HASH) return 2u;
+    if (k == TK_TYPEOF) {
+        uint32_t q = p + 1u;
+        if (kind(q++) != TK_LPAREN) return 2u;
+        while (kind(q) == TK_CONST) q++;
+        const bool tag = kind(q) == TK_STRUCT || kind(q) == TK_UNION;
+        q += tag;
+        if (kind(q++) != TK_IDENT) return 2u;
+        while (kind(q) == TK_STAR) q++;
+        return kind(q) != TK_RPAREN ? 2u : tag ? 0u : 1u;
+    }
     if (k == TK_STRUCT || k == TK_UNION) return kind(p + 1u) == TK_IDENT && kind(p + 2u) == TK_LBRACE ? 2u : 0u;
     if (k == TK_ENUM) {
         const uint8_t k2 = kind(p + 2u);
@@ -3161,7 +3210,7 @@ __device__ inline uint32_t struct_token_order(const uint8_t* kinds, uint32_t p, 
     return 0u;
 }
 
-// The type in a sizeof that struct_token_order() allows: its name, or UINT32_MAX for a pointer. tag: after `struct`
+// The type in a sizeof or typeof that struct_token_order() allows: its name, or UINT32_MAX for a pointer. tag: after `struct`
 __device__ __forceinline__ uint32_t sizeof_type_name(const uint8_t* kinds, uint32_t p, bool& tag) {
     uint32_t q = p + 2u;
     while (__ldg(kinds + q) == TK_CONST) q++;
@@ -7056,7 +7105,7 @@ __device__ __forceinline__ uint32_t measure_top_asm(const TokenStreamSoA& ts, Pr
 }
 
 // Handles a top-level `asm [qualifiers] ( TK_STR+ ) ;`. With `whole_warp` all 32 lanes call this and share the work.
-__device__ inline void exec_top_asm_fast_dev(
+static __device__ __noinline__ void exec_top_asm_fast_dev(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t first_str, uint32_t after_last_str, bool whole_warp)
 {
     const uint32_t lane = whole_warp ? threadIdx.x & 31u : 0u, lanes = whole_warp ? 32u : 1u;
@@ -7113,8 +7162,25 @@ __device__ inline void exec_top_asm_fast_dev(
 }
 
 // Inline fast `[__extension__] typedef <simple_type> [*] IDENT;` executor (lane 0)!
-__device__ inline bool try_exec_fast_typedef_dev(
-    const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p)
+// Can there be an array of this type now? With a struct whose size isn't known yet, only in a file where size_arrays() finds
+// out the size of the array later.
+__device__ __forceinline__ bool can_be_element(const TuEnv& env, uint32_t tid) {
+    const TypeRec& t = env.types[tid];
+    return (t.is_complete && t.size != 0u) || (env.any_order && (t.kind == TY_STRUCT || t.kind == TY_UNION || t.kind == TY_ARRAY));
+}
+// The size of an array type once all structs have theirs.
+__device__ inline void size_array(TuEnv& env, uint32_t tid) {
+    TypeRec& a = env.types[tid];
+    if (a.kind != TY_ARRAY || a.is_vla) return;
+    uint32_t n = a.array_len, base = a.base;
+    for (int k = 0; k < 16 && base < env.max_types && env.types[base].kind == TY_ARRAY; k++) { n *= env.types[base].array_len; base = env.types[base].base; }
+    if (base >= env.max_types || (env.types[base].kind != TY_STRUCT && env.types[base].kind != TY_UNION)) return;
+    a.align = env.types[base].align ? env.types[base].align : 1;
+    if (a.is_complete) a.size = env.types[base].size * n;
+}
+
+__device__ inline bool parse_fast_typedef(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p, uint32_t& btid, uint32_t& name_tok)
 {
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
@@ -7147,19 +7213,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
                 uint64_t th = __ldg(tvals + p + 1u);
                 uint32_t to = __ldg(ts.d_off + p + 1u);
                 uint32_t tl = __ldg(ts.d_len + p + 1u);
-                uint32_t ttid = 0;
-                if (!tu_lookup_tag_tid(env, ts.d_src, th, ts.d_src + to, tl, ttid)) {
-                    TypeRec tr{};
-                    tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                    tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                    tr.align = (pk == TK_ENUM) ? 4 : 1;
-                    tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                    ttid = tu_alloc_type(env, tr);
-                    SymRec sr{};
-                    sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
-                    sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                    tu_add_sym(env, env.tag_hash, sr);
-                }
+                const uint32_t ttid = tu_tag_type(env, ts.d_src, pk, th, to, ts.d_src + to, tl);
                 ctid = ttid;
                 p += 2u;
                 continue;
@@ -7183,7 +7237,7 @@ __device__ inline bool try_exec_fast_typedef_dev(
         return false;
     }
     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && !h128 && lc == 0) return false;
-    uint32_t btid = (ctid != UINT32_MAX) ? ctid :
+    btid = (ctid != UINT32_MAX) ? ctid :
                     hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
                     hd ? (lc > 0 ? TID_F80 : TID_F64) :
                     h128 ? (hu ? TID_U128 : TID_I128) :
@@ -7196,18 +7250,34 @@ __device__ inline bool try_exec_fast_typedef_dev(
         p++;
         while (p < semi_p && (__ldg(kinds + p) == TK_CONST || __ldg(kinds + p) == TK_VOLATILE || __ldg(kinds + p) == TK_RESTRICT)) p++;
     }
-    uint32_t name_tok = UINT32_MAX;
+    name_tok = UINT32_MAX;
     if (p < semi_p && __ldg(kinds + p) == TK_LPAREN) {
         uint32_t fp_p = p, fntid = 0u, fnnt = UINT32_MAX;
         if (!try_parse_fast_fnptr_field_dev(ts, env, btid, fp_p, semi_p, false, fntid, fnnt) || fp_p != semi_p) return false;
         btid = fntid;
         name_tok = fnnt;
-    } else if (p + 1u == semi_p && __ldg(kinds + p) == TK_IDENT) {
-        name_tok = p;
+    } else if (p < semi_p && __ldg(kinds + p) == TK_IDENT) {
+        name_tok = p++;
+        uint32_t dims[2], n = 0u;
+        for (; p < semi_p && __ldg(kinds + p) == TK_LBRACK; p++) {
+            uint32_t e = ++p;
+            while (e < semi_p && __ldg(kinds + e) != TK_RBRACK) e++;
+            int64_t v = 0;
+            if (n == 2u || !try_eval_simple_int_expr_dev(ts, env, p, e, v) || v < 0 || v > 10000000LL) return false;
+            dims[n++] = (uint32_t)v;
+            p = e;
+        }
+        if (p != semi_p || (n && !can_be_element(env, btid))) return false;
+        while (n) btid = tu_make_array(env, btid, dims[--n], true);
     } else {
         return false;
     }
-    uint64_t nh = __ldg(tvals + name_tok);
+    return true;
+}
+static __device__ __noinline__ bool try_exec_fast_typedef_dev(const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p) {
+    uint32_t btid, name_tok;
+    if (!parse_fast_typedef(ts, env, start_p, semi_p, btid, name_tok)) return false;
+    uint64_t nh = __ldg(ts.d_val + name_tok);
     uint32_t no = __ldg(ts.d_off + name_tok);
     uint32_t nl = __ldg(ts.d_len + name_tok);
     int32_t ex = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
@@ -7223,12 +7293,13 @@ __device__ inline bool try_exec_fast_typedef_dev(
     return true;
 }
 
-static __device__ __noinline__ bool parse_plain_type(
+template <bool ATTRIBUTES>
+__device__ inline bool parse_plain_type(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t& p, uint32_t end, uint32_t& tid, uint16_t& flags, uint16_t& align, DeclAttrInfo& attr);
 
 // Inline fast `extern [attrs] <simple_type> [*] [attrs] IDENT [ '[' [expr] ']' ]* [attrs];` executor (lane 0)!
-__device__ inline bool try_exec_fast_extern_var_dev(
-    const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p)
+__device__ inline bool parse_fast_extern_var(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t start_p, uint32_t semi_p, uint32_t& btid, uint32_t& name_tok)
 {
     static constexpr uint64_t H_WEAK     = decl_fnv1a_cstr("weak");
     static constexpr uint64_t H_PWEAK    = decl_fnv1a_cstr("__weak__");
@@ -7293,7 +7364,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
                 if (ek == TK_LPAREN) depth++;
                 else if (ek == TK_RPAREN && --depth == 0) break;
             }
-            if (ctid != UINT32_MAX || e >= semi_p || !parse_plain_type(ts, env, q, e, ctid, fl, al, at) || q != e || al) return false;
+            if (ctid != UINT32_MAX || e >= semi_p || !parse_plain_type<false>(ts, env, q, e, ctid, fl, al, at) || q != e || al) return false;
             p = e + 1u;
             continue;
         }
@@ -7312,19 +7383,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
             uint64_t th = __ldg(tvals + p + 1u);
             uint32_t to = __ldg(ts.d_off + p + 1u);
             uint32_t tl = __ldg(ts.d_len + p + 1u);
-            uint32_t ttid = 0;
-            if (!tu_lookup_tag_tid(env, ts.d_src, th, ts.d_src + to, tl, ttid)) {
-                TypeRec tr{};
-                tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                tr.align = (pk == TK_ENUM) ? 4 : 1;
-                tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                ttid = tu_alloc_type(env, tr);
-                SymRec sr{};
-                sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
-                sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                tu_add_sym(env, env.tag_hash, sr);
-            }
+            const uint32_t ttid = tu_tag_type(env, ts.d_src, pk, th, to, ts.d_src + to, tl);
             ctid = ttid;
             p += 2u;
             continue;
@@ -7346,7 +7405,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
         return false;
     }
     if (ctid == UINT32_MAX && !hv && !hb && !hc && !hs && !hi && !hf && !hd && !hsg && !hu && lc == 0) return false;
-    uint32_t btid = (ctid != UINT32_MAX) ? ctid :
+    btid = (ctid != UINT32_MAX) ? ctid :
                     hv ? TID_VOID : hb ? TID_BOOL : hf ? TID_F32 :
                     hd ? (lc > 0 ? TID_F80 : TID_F64) :
                     hc ? ((hu || (!hsg && (env.compile_flags & CF_UNSIGNED_CHAR))) ? TID_U8 : TID_I8) :
@@ -7360,7 +7419,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     }
     if (!skip_benign_attrs(p)) return false;
     if (p >= semi_p || __ldg(kinds + p) != TK_IDENT) return false; // also `extern __thread`
-    uint32_t name_tok = p++;
+    name_tok = p++;
     uint32_t dims[2];
     uint8_t  dim_c[2];
     uint32_t ndims = 0u;
@@ -7386,13 +7445,47 @@ __device__ inline bool try_exec_fast_extern_var_dev(
     }
     if (!skip_benign_attrs(p)) return false;
     if (p != semi_p || env.types[btid].kind == TY_FUNC) return false;
-    // Never create an array of an incomplete/deferred struct/union (e.g. `extern pmd_t early_dynamic_pgts[64][512];`)
-    // without running `ensure_type_complete` — fall back to `parse_declarator`!
-    if (ndims > 0u && (!env.types[btid].is_complete || env.types[btid].size == 0u)) return false;
+    if (ndims > 0u && !can_be_element(env, btid)) return false;
     for (int d = (int)ndims - 1; d >= 0; d--) {
         btid = tu_make_array(env, btid, dims[d], dim_c[d] != 0u);
     }
-    uint64_t nh = __ldg(tvals + name_tok);
+    return true;
+}
+// The type and name of a PRE_EXTERN_VAR
+__device__ inline bool parse_extern_item(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it, uint32_t& tid, uint32_t& name_tok) {
+    if (!it.aux0) return parse_fast_extern_var(ts, env, it.start_pos, it.end_pos, tid, name_tok);
+    uint32_t p = it.start_pos, end = p; // the common type ends in front of the first name or its `*`
+    for (int depth = 0;; end++) {
+        const uint8_t k = __ldg(ts.d_kind + end);
+        if (k == TK_LPAREN) depth++;
+        else if (k == TK_RPAREN) depth--;
+        else if (depth == 0 && (k == TK_STAR || k == TK_COMMA)) break;
+    }
+    uint16_t flags = 0, align = 0;
+    DeclAttrInfo attr{};
+    if (!parse_plain_type<false>(ts, env, p, end, tid, flags, align, attr) || align) return false;
+    for (p = it.aux1; __ldg(ts.d_kind + p) == TK_STAR; p++) tid = tu_make_ptr(env, tid);
+    if (p != it.aux0) return false;
+    name_tok = p++;
+    uint32_t dims[2], n = 0u;
+    bool known[2];
+    for (; __ldg(ts.d_kind + p) == TK_LBRACK; p++) {
+        uint32_t e = ++p;
+        while (e < it.end_pos && __ldg(ts.d_kind + e) != TK_RBRACK) e++;
+        int64_t v = 0;
+        if (n == 2u || (e > p && (!try_eval_simple_int_expr_dev(ts, env, p, e, v) || v < 0 || v > 10000000LL))) return false;
+        dims[n] = (uint32_t)v; known[n++] = e > p;
+        p = e;
+    }
+    if (p != it.end_pos || env.types[tid].kind == TY_FUNC || (n && !can_be_element(env, tid))) return false;
+    while (n) { n--; tid = tu_make_array(env, tid, dims[n], known[n]); }
+    return true;
+}
+// Not inline, like the next one: the loops that call them are fast only as long as they fit into the instruction cache.
+static __device__ __noinline__ bool try_exec_fast_extern_var_dev(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it) {
+    uint32_t btid, name_tok;
+    if (!parse_extern_item(ts, env, it, btid, name_tok)) return false;
+    uint64_t nh = __ldg(ts.d_val + name_tok);
     uint32_t no = __ldg(ts.d_off + name_tok);
     uint32_t nl = __ldg(ts.d_len + name_tok);
     int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, nh, ts.d_src + no, nl);
@@ -7400,7 +7493,7 @@ __device__ inline bool try_exec_fast_extern_var_dev(
         SymRec sr{};
         sr.name_hash = nh; sr.name_off = no; sr.name_len = nl;
         sr.type_id = btid; sr.kind = SYM_VAR; sr.linkage = LINK_EXTERN;
-        if (__ldg(kinds + name_tok - 1u) == TK_STAR) sr.marks = SM_PLAIN_POINTER;
+        if (__ldg(ts.d_kind + name_tok - 1u) == TK_STAR) sr.marks = SM_PLAIN_POINTER;
         tu_add_sym(env, env.sym_hash, sr);
     } else if (env.types[btid].is_complete) {
         env.syms[sid].type_id = btid;
@@ -7410,8 +7503,10 @@ __device__ inline bool try_exec_fast_extern_var_dev(
 }
 
 // `[attributes] TYPE [*]` with a type that is one name, `struct NAME` or made of keywords. Steps over storage classes and
-// notes them and the attributes. False if it is anything else.
-static __device__ __noinline__ bool parse_plain_type(
+// notes them and the attributes. False if it is anything else. Attributes can contain any expression, so allowing them takes
+// a large stack.
+template <bool ATTRIBUTES>
+__device__ inline bool parse_plain_type(
     const TokenStreamSoA& ts, TuEnv& env, uint32_t& p, uint32_t end, uint32_t& tid, uint16_t& flags, uint16_t& align, DeclAttrInfo& attr)
 {
     const uint8_t* kinds = ts.d_kind;
@@ -7425,10 +7520,13 @@ static __device__ __noinline__ bool parse_plain_type(
         if (k == TK_STATIC) { flags |= SF_STATIC; continue; }
         if (k == TK_VOLATILE || k == TK_EXTENSION || k == TK_EXTERN) continue;
         if (k == TK_ATTRIBUTE) {
-            TokCursor c{&ts, p, end, nullptr};
-            skip_gnu_attrs(c, env, flags, align, nullptr, nullptr, &attr);
-            p = c.pos - 1u;
-            continue;
+            if constexpr (!ATTRIBUTES) return false;
+            else {
+                TokCursor c{&ts, p, end, nullptr};
+                skip_gnu_attrs(c, env, flags, align, nullptr, nullptr, &attr);
+                p = c.pos - 1u;
+                continue;
+            }
         }
         if (k == TK_VOID) { hv = true; continue; }
         if (k == TK_BOOL) { hb = true; continue; }
@@ -7445,18 +7543,7 @@ static __device__ __noinline__ bool parse_plain_type(
             p++;
             const uint64_t h = __ldg(ts.d_val + p);
             const uint32_t o = __ldg(ts.d_off + p), l = __ldg(ts.d_len + p);
-            if (!tu_lookup_tag_tid(env, ts.d_src, h, ts.d_src + o, l, tid)) {
-                TypeRec tr{};
-                tr.kind = (k == TK_ENUM) ? TY_ENUM : ((k == TK_UNION) ? TY_UNION : TY_STRUCT);
-                tr.is_complete = (k == TK_ENUM) ? 1 : 0;
-                tr.align = (k == TK_ENUM) ? 4 : 1;
-                tr.size  = (k == TK_ENUM) ? 4 : 0;
-                tid = tu_alloc_type(env, tr);
-                SymRec sr{};
-                sr.name_hash = h; sr.name_off = o; sr.name_len = l;
-                sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = (k == TK_ENUM) ? 1 : 0;
-                tu_add_sym(env, env.tag_hash, sr);
-            }
+            tid = tu_tag_type(env, ts.d_src, k, h, o, ts.d_src + o, l);
             continue;
         }
         if (k == TK_IDENT && tid == UINT32_MAX && !keyword()) {
@@ -7568,15 +7655,16 @@ __device__ inline uint32_t warp_string_length(const TokenStreamSoA& ts, uint32_t
 
 // Declares the variable of a PRE_VAR and leaves its place and value to others, see INIT_PLACE. str_len: the characters of
 // its value if the name has a `[]`. False if it is no such variable after all; then nothing has been declared.
+// new_sid: the symbol to use, if it is known that nothing else has this name. Then others may declare names at the same time.
 static __device__ __noinline__ bool declare_var(
     const TokenStreamSoA& ts, uint32_t tu_id, TuEnv& env, const PreDeclItem& it, uint32_t str_len,
-    DeferredGlobalInit* inits, uint32_t* num_inits, uint32_t max_inits)
+    DeferredGlobalInit* inits, uint32_t* num_inits, uint32_t max_inits, uint32_t new_sid = UINT32_MAX)
 {
     uint16_t flags = 0, align = 0;
     DeclAttrInfo attr{};
     uint32_t p = it.start_pos, tid = 0u;
     const bool has_value = it.aux1 != 0u;
-    if (!parse_plain_type(ts, env, p, it.aux0, tid, flags, align, attr)) return false;
+    if (!parse_plain_type<true>(ts, env, p, it.aux0, tid, flags, align, attr)) return false;
     if (p < it.aux0) { // attributes in front of the name
         TokCursor c{&ts, p, it.aux0, nullptr};
         skip_gnu_attrs(c, env, flags, align, nullptr, nullptr, &attr);
@@ -7590,57 +7678,67 @@ static __device__ __noinline__ bool declare_var(
         tid = tu_make_array(env, tid, str_len + 1u, true);
     }
     const uint8_t kind = env.types[tid].kind;
-    if (kind == TY_VOID || kind == TY_FUNC || kind == TY_VA_LIST || kind == TY_VECTOR || (kind == TY_ARRAY && (!env.types[tid].is_complete || env.types[tid].is_vla || !env.types[tid].size))) return false;
+    if (kind == TY_VOID || kind == TY_FUNC || kind == TY_VA_LIST || kind == TY_VECTOR || (kind == TY_ARRAY && (!env.types[tid].is_complete || env.types[tid].is_vla || (!env.types[tid].size && !can_be_element(env, tid))))) return false;
 
     const uint64_t h = __ldg(ts.d_val + it.aux0);
     const uint32_t o = __ldg(ts.d_off + it.aux0), l = __ldg(ts.d_len + it.aux0);
-    int32_t sid = tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l);
+    const bool alone = new_sid != UINT32_MAX;
+    int32_t sid = alone ? -1 : tu_find_sym(env, ts.d_src, env.sym_hash, h, ts.d_src + o, l);
     const bool is_new = sid < 0;
     if (!is_new && (env.syms[sid].kind != SYM_VAR || env.syms[sid].is_tls || env.syms[sid].is_alias || env.syms[sid].section == SEC_REGVAR)) return false;
     const bool again = !is_new && !has_value && env.syms[sid].is_defined; // the other one has the value
     const uint32_t n = again ? 0u : atomicAdd(num_inits, 1u);
     if (n >= max_inits) return false;
+    SymRec s{};
     if (is_new) {
-        SymRec sr{};
-        sr.name_hash = h; sr.name_off = o; sr.name_len = l;
-        sr.type_id = tid; sr.kind = SYM_VAR;
-        if (__ldg(ts.d_kind + it.aux0 - 1u) == TK_STAR) sr.marks = SM_PLAIN_POINTER;
-        sid = tu_add_sym(env, env.sym_hash, sr);
-        if (sid < 0) { inits[n].pad[0] = 255u; return true; } // the table is full, and the file is read again
-    } else if (env.types[tid].is_complete || kind == TY_STRUCT || kind == TY_UNION) {
-        env.syms[sid].type_id = tid;
-        tu_hot_update_sym(env, h, l, sid, SYM_VAR, tid);
+        s.name_hash = h; s.name_off = o; s.name_len = l;
+        s.type_id = tid; s.kind = SYM_VAR;
+        if (__ldg(ts.d_kind + it.aux0 - 1u) == TK_STAR) s.marks = SM_PLAIN_POINTER;
+    } else {
+        s = env.syms[sid];
+        if (env.types[tid].is_complete || kind == TY_STRUCT || kind == TY_UNION) {
+            s.type_id = tid;
+            tu_hot_update_sym(env, h, l, sid, SYM_VAR, tid);
+        }
     }
-    SymRec& s = env.syms[sid];
     s.marks |= sym_marks(flags);
-    if (again) return true;
-    const uint8_t sec = attr.sec_len > 0 ? tu_get_or_add_custom_sec(env, ts.d_src, attr.sec_off, attr.sec_len, false, (flags & SF_CONST) != 0, !has_value, align ? align : 1u) :
-                        !has_value ? SEC_BSS : s.is_defined && s.section >= SEC_FIRST_CUSTOM ? s.section : SEC_DATA;
-    const bool had_item = s.is_defined != 0; // only a definition makes an entry
+    if (again) { env.syms[sid] = s; return true; }
+    const bool named = attr.sec_len > 0, had_item = s.is_defined; // only a definition makes an entry in cdata_items
+    s.section = named && !alone ? tu_get_or_add_custom_sec(env, ts.d_src, attr.sec_off, attr.sec_len, false, (flags & SF_CONST) != 0, !has_value, align ? align : 1u) :
+                !has_value ? SEC_BSS : s.is_defined && s.section >= SEC_FIRST_CUSTOM ? s.section : SEC_DATA;
     s.linkage    = (flags & SF_STATIC) ? LINK_STATIC : LINK_GLOBAL;
-    s.section    = sec;
     s.is_defined = 1;
     s.val        = VAR_WITHOUT_PLACE | (int64_t)n;
-    const uint32_t item = tu_upsert_cdata_item(env, (uint32_t)sid, UINT32_MAX, 0u, align, sec, !had_item);
-    inits[n] = {tu_id, (uint32_t)sid, tid, 0u, item, align, has_value ? it.aux1 + 1u : 0u, it.end_pos - 1u, sec, {INIT_PLACE, 0, 0}};
-    if (env.last_unplaced) inits[env.last_unplaced - 1u].doff = n + 1u; else env.first_unplaced = n + 1u;
-    env.last_unplaced = n + 1u;
+    if (alone) {
+        sid = (int32_t)new_sid;
+        if (new_sid < env.max_syms) { env.syms[new_sid] = s; tu_link_sym(env, env.sym_hash, new_sid); }
+    } else if (is_new) sid = tu_add_sym(env, env.sym_hash, s);
+    else env.syms[sid] = s;
+    if (sid < 0 || (uint32_t)sid >= env.max_syms) { inits[n].pad[0] = 255u; return true; } // the table is full, and the file is read again
+    inits[n] = {tu_id, (uint32_t)sid, tid, 0u, 0u, align, has_value ? it.aux1 + 1u : 0u, it.end_pos - 1u, s.section, {INIT_PLACE, PLACE_OLD_SECTION, 0}};
+    if (named && alone) {
+        inits[n].doff = attr.sec_off; inits[n].sz = attr.sec_len;
+        inits[n].pad[1] = PLACE_NEW_SECTION | (flags & SF_CONST ? PLACE_CONST : 0);
+    } else inits[n].sz = tu_upsert_cdata_item(env, (uint32_t)sid, UINT32_MAX, 0u, align, s.section, !had_item);
     return true;
 }
 
-// Gives the variables of a file that declare_var() has left without a place one, in their order.
-__device__ inline void place_vars(const TokenStreamSoA& ts, TuEnv& env, DeferredGlobalInit* inits) {
-    for (uint32_t next = env.first_unplaced; next != 0u;) {
-        const uint32_t n = next - 1u;
+// Gives the variables of a file that declare_var() has left without a place one. order: their numbers, in the order of the file
+__device__ inline void place_vars(const TokenStreamSoA& ts, TuEnv& env, DeferredGlobalInit* inits, const uint32_t* order, uint32_t count) {
+    for (uint32_t k = 0u; k < count; k++) {
+        const uint32_t n = order[k];
         DeferredGlobalInit& di = inits[n];
-        const uint32_t item = di.sz;
-        next = di.doff;
         SymRec& s = env.syms[di.sid];
         if (s.val != (VAR_WITHOUT_PLACE | (int64_t)n)) { di.pad[0] = 255u; continue; } // defined again after this
         const TypeRec& t = env.types[di.decl_tid];
         di.al = di.al > t.align ? di.al : t.align ? t.align : 1u;
-        di.sz = t.size ? t.size : 8u;
         const bool has_value = di.lbrace != 0u;
+        uint32_t item = di.sz;
+        if (di.pad[1] & PLACE_NEW_SECTION) {
+            di.vsec = s.section = tu_get_or_add_custom_sec(env, ts.d_src, di.doff, di.sz, false, (di.pad[1] & PLACE_CONST) != 0, !has_value, di.al);
+            item = tu_upsert_cdata_item(env, di.sid, UINT32_MAX, 0u, di.al, di.vsec, true);
+        }
+        di.sz = t.size ? t.size : 8u;
         if (has_value && t.kind == TY_STRUCT) di.sz += struct_flex_extra_bytes(TokCursor{&ts, di.lbrace, di.rbrace + 1u, nullptr}, env, di.decl_tid);
         if (di.vsec >= SEC_FIRST_CUSTOM) {
             CustomSecRec& cs = env.custom_secs[di.vsec - SEC_FIRST_CUSTOM];
@@ -7652,12 +7750,11 @@ __device__ inline void place_vars(const TokenStreamSoA& ts, TuEnv& env, Deferred
         if (item) env.cdata_items[item - 1u] = {di.sid, has_value ? di.doff : UINT32_MAX, di.sz, di.al, 0, (uint8_t)(di.vsec - SEC_FIRST_CUSTOM), {0, 0, 0}};
         di.pad[0] = has_value ? 0u : 255u;
     }
-    env.first_unplaced = env.last_unplaced = 0u;
 }
 
 // 32-lane hash-prefetching enum emitter (handles BOTH simple literal enums AND expression enums like `1U<<N`, `A|B`, `A+1`!)
-__device__ inline void exec_fast_enum_warp_dev(
-    const TokenStreamSoA& ts, TuEnv& env, uint32_t lb, uint32_t rb, uint32_t tag_tok, bool is_expr, uint32_t lane)
+static __device__ __noinline__ void exec_fast_enum_warp_dev(
+    const TokenStreamSoA& ts, TuEnv& env, uint32_t lb, uint32_t rb, uint32_t tag_tok, bool is_expr, uint32_t lane, bool packed = false)
 {
     const uint8_t*  kinds = ts.d_kind;
     const uint64_t* tvals = ts.d_val;
@@ -7677,6 +7774,7 @@ __device__ inline void exec_fast_enum_warp_dev(
         }
     }
     int64_t next_val = 0;
+    bool next_u64 = false; // it is above INT64_MAX
     bool has_neg = false;
     int64_t min_val = 0;
     uint64_t max_pos = 0;
@@ -7689,7 +7787,7 @@ __device__ inline void exec_fast_enum_warp_dev(
             uint32_t my_o = 0u, my_l = 0u;
             bool has_val = false;
             int64_t my_explicit = 0;
-            bool my_u64 = false; // a literal above INT64_MAX
+            bool my_u64 = false; // above INT64_MAX
             if (is_id) {
                 my_h = __ldg(tvals + pos);
                 my_o = __ldg(ts.d_off + pos);
@@ -7699,9 +7797,9 @@ __device__ inline void exec_fast_enum_warp_dev(
                 if (pos + 1u < rb && __ldg(kinds + pos + 1u) == TK_ASSIGN) {
                     has_val = true;
                     uint8_t vk = __ldg(kinds + pos + 2u);
-                    if (vk == TK_INT || vk == TK_CHAR) { my_explicit = (int64_t)__ldg(tvals + pos + 2u); my_u64 = vk == TK_INT && my_explicit < 0; }
-                    else if (vk == TK_MINUS)           my_explicit = -(int64_t)__ldg(tvals + pos + 3u);
-                    else                               my_explicit = (int64_t)__ldg(tvals + pos + 3u);
+                    const uint32_t at = pos + (vk == TK_INT || vk == TK_CHAR ? 2u : 3u);
+                    if (__ldg(kinds + at) == TK_INT) my_explicit = ConstEval::literal(__ldg(tvals + at), ts.d_flags ? __ldg(ts.d_flags + at) : 0u, vk == TK_MINUS, my_u64);
+                    else                             my_explicit = vk == TK_MINUS ? -(int64_t)__ldg(tvals + at) : (int64_t)__ldg(tvals + at);
                 }
             }
             uint32_t id_mask = __ballot_sync(0xFFFFFFFFu, is_id);
@@ -7717,9 +7815,11 @@ __device__ inline void exec_fast_enum_warp_dev(
             if (exp_mask == 0u) {
                 int64_t nv0 = __shfl_sync(0xFFFFFFFFu, next_val, 0);
                 my_val = nv0 + (int64_t)my_rank;
+                my_u64 = __shfl_sync(0xFFFFFFFFu, next_u64 ? 1u : 0u, 0) != 0u;
                 if (lane == 0) {
                     int64_t last_v = nv0 + (int64_t)(cnt - 1u);
-                    if (nv0 < 0) { has_neg = true; if (nv0 < min_val) min_val = nv0; }
+                    if (next_u64) max_pos = (uint64_t)last_v > max_pos ? (uint64_t)last_v : max_pos;
+                    else if (nv0 < 0) { has_neg = true; if (nv0 < min_val) min_val = nv0; }
                     if (last_v >= 0 && (uint64_t)last_v > max_pos) max_pos = (uint64_t)last_v;
                     next_val = nv0 + (int64_t)cnt;
                 }
@@ -7727,6 +7827,7 @@ __device__ inline void exec_fast_enum_warp_dev(
                 // Rare window with explicit `= VAL`: compute per-item values on lane 0, write SymRec in parallel!
                 // Store my_val via shfl from lane 0 or compute via small scan:
                 int64_t cur_v = __shfl_sync(0xFFFFFFFFu, next_val, 0);
+                bool cur_u64 = __shfl_sync(0xFFFFFFFFu, next_u64 ? 1u : 0u, 0) != 0u;
                 uint32_t rem = id_mask;
                 while (rem != 0u) {
                     int b = __ffs(rem) - 1;
@@ -7734,15 +7835,15 @@ __device__ inline void exec_fast_enum_warp_dev(
                     bool b_exp = ((exp_mask >> b) & 1u) != 0u;
                     int64_t b_ev = __shfl_sync(0xFFFFFFFFu, my_explicit, b);
                     const bool b_u64 = __shfl_sync(0xFFFFFFFFu, my_u64 ? 1u : 0u, b) != 0u;
-                    if (b_exp) cur_v = b_ev;
-                    if ((int)lane == b) my_val = cur_v;
+                    if (b_exp) { cur_v = b_ev; cur_u64 = b_u64; }
+                    if ((int)lane == b) { my_val = cur_v; my_u64 = cur_u64; }
                     if (lane == 0) {
-                        if (cur_v < 0 && !b_u64) { has_neg = true; if (cur_v < min_val) min_val = cur_v; }
+                        if (cur_v < 0 && !cur_u64) { has_neg = true; if (cur_v < min_val) min_val = cur_v; }
                         else if ((uint64_t)cur_v > max_pos) max_pos = (uint64_t)cur_v;
                     }
                     cur_v++;
                 }
-                if (lane == 0) next_val = cur_v;
+                if (lane == 0) { next_val = cur_v; next_u64 = cur_u64; }
             }
             // ALL active lanes write SymRec fields IN PARALLEL (32x MLP on GDDR6 writes!)
             if (is_id && my_sid < env.max_syms) {
@@ -7808,30 +7909,26 @@ __device__ inline void exec_fast_enum_warp_dev(
                         ee++;
                     }
                     int64_t v = 0;
-                    if (try_eval_simple_int_expr_dev(ts, env, es, ee, v)) {
+                    if (try_eval_simple_int_expr_dev(ts, env, es, ee, v, &next_u64)) {
                         next_val = v;
                     } else {
                         TokCursor ec{&ts, es, ee, nullptr};
-                        next_val = parse_const_expr(ec, env, 1);
+                        next_val = parse_const_expr(ec, env, 1, &next_u64);
                     }
                     p = ee;
                 }
-                if (next_val < 0) { has_neg = true; if (next_val < min_val) min_val = next_val; }
+                if (next_val < 0 && !next_u64) { has_neg = true; if (next_val < min_val) min_val = next_val; }
                 else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
                 SymRec es{};
                 es.name_hash = h; es.name_off = o; es.name_len = l;
-                es.type_id = ConstEval::enum_const_tid(next_val, false); es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
+                es.type_id = ConstEval::enum_const_tid(next_val, next_u64); es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
                 tu_add_sym(env, env.sym_hash, es);
                 next_val++;
                 if (p < rb && __ldg(kinds + p) == TK_COMMA) p++;
             }
         }
     }
-    if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) {
-        bool need_64 = (max_pos > 0xFFFFFFFFULL) || (min_val < -2147483648LL);
-        if (need_64) { env.types[enum_tid].size = 8; env.types[enum_tid].align = 8; }
-        env.types[enum_tid].is_unsigned = has_neg ? 0 : 1; // as gcc does
-    }
+    if (lane == 0 && enum_tid >= TID_FIRST_CUSTOM) set_enum_type(env.types[enum_tid], has_neg, min_val, max_pos, packed);
 }
 
 // 32-Lane Multi-Decl Warp Scanner + Inline Batch Flusher (`CMD = 5`)!
@@ -8192,7 +8289,7 @@ static __device__ __noinline__ void warp_exec_scan_batch(
                     uint32_t ext_next = 0u;
                     if (lane == 0) {
                         uint32_t semi_p = cur_pos + 1u + slane;
-                        if (try_exec_fast_extern_var_dev(ts, env, cur_pos, semi_p)) ext_next = semi_p + 1u;
+                        if (try_exec_fast_extern_var_dev(ts, env, {cur_pos, semi_p, 0u, 0u, 0u, 0u})) ext_next = semi_p + 1u;
                     }
                     ext_next = __shfl_sync(0xFFFFFFFFu, ext_next, 0);
                     if (ext_next != 0u) {
@@ -8533,7 +8630,10 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
                     while (cn < 8 && bt < env.max_types && env.types[bt].kind == TY_ARRAY) { bt = env.types[bt].base; cn++; }
                     if (bt < env.max_types) {
                         const TypeRec& btr = env.types[bt];
-                        if ((btr.kind == TY_STRUCT || btr.kind == TY_UNION) && (!btr.is_complete || btr.base != 0u)) can_layout = false;
+                        if (btr.kind == TY_STRUCT || btr.kind == TY_UNION) {
+                            if (!btr.is_complete || btr.base != 0u) can_layout = false;
+                            else size_array(env, ftid); // the array type can be older than the size of the struct
+                        }
                     }
                 }
             }
@@ -8661,6 +8761,7 @@ static __device__ __noinline__ void run_deferred_func_decl_slow(
     uint32_t base_tid = parse_type_specifiers(cur, env, flags, align_ov, 0, nullptr, &attr);
     uint32_t name_tok = UINT32_MAX;
     uint32_t decl_tid = parse_declarator(cur, env, base_tid, name_tok, false, 0);
+    if (env.types[decl_tid].kind != TY_FUNC) env.syms[df.sym_id].kind = SYM_VAR; // `extern typeof(*...) name;`
     env.syms[df.sym_id].type_id = decl_tid;
     env.syms[df.sym_id].val = 0;
     if (df.job_slot != UINT32_MAX && my_jobs) {
@@ -8758,19 +8859,7 @@ __device__ inline void run_deferred_func_decl_dev(
                 uint64_t th = __ldg(tvals + pos + 1u);
                 uint32_t to = __ldg(ts.d_off + pos + 1u);
                 uint32_t tl = __ldg(ts.d_len + pos + 1u);
-                uint32_t ttid = 0;
-                if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) {
-                    TypeRec tr{};
-                    tr.kind = (pk == TK_ENUM) ? TY_ENUM : ((pk == TK_UNION) ? TY_UNION : TY_STRUCT);
-                    tr.is_complete = (pk == TK_ENUM) ? 1 : 0;
-                    tr.align = (pk == TK_ENUM) ? 4 : 1;
-                    tr.size  = (pk == TK_ENUM) ? 4 : 0;
-                    ttid = tu_alloc_type(env, tr);
-                    SymRec sr{};
-                    sr.name_hash = th; sr.name_off = to; sr.name_len = tl;
-                    sr.type_id = ttid; sr.kind = SYM_TAG; sr.is_defined = (pk == TK_ENUM) ? 1 : 0;
-                    tu_add_sym(env, env.tag_hash, sr);
-                }
+                const uint32_t ttid = tu_tag_type(env, src, pk, th, to, src + to, tl);
                 ctid = ttid;
                 pos += 2u;
                 continue;
@@ -9031,7 +9120,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
         if (fk == TK_STATIC && fk1 == TK_VOID && fk2 == TK_STAR) {
             uint32_t nt = 0u, tt = 0u, st = 0u, after_s = 0u;
             if (lane == 0 && try_match_addressable_ro(ts, cur_pos, chunk_e, nt, tt, st, after_s)) {
-                out_items[n_out++] = { nt, tt, st, cur_pos, ((uint32_t)PRE_ADDRESSABLE << 24), after_s };
+                out_items[n_out++] = { cur_pos, after_s - 1u, nt, nt + 1u, (uint32_t)PRE_VAR << 24, 0u }; // checked quicker than below
             }
             after_s = __shfl_sync(0xFFFFFFFFu, after_s, 0);
             if (after_s != 0u) {
@@ -9160,11 +9249,11 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                            (k0 == TK_LBRACE || k0 == TK_RBRACE || k0 == TK_ASSIGN ||
                             k0 == TK_ASM || k0 == TK_ATTRIBUTE || k0 == TK_ALIGNAS || k0 == TK_TYPEOF);
                 bool has_paren = (__ballot_sync(0xFFFFFFFFu, in32 && lane < slane && (k0 == TK_LPAREN || k0 == TK_RPAREN)) != 0u);
-                bool bad_noparen = !has_paren && in32 && (lane < slane) && (k0 == TK_LBRACK || k0 == TK_RBRACK || k0 == TK_COMMA);
+                bool bad_noparen = !has_paren && in32 && (lane < slane) && k0 == TK_COMMA;
                 if (__ballot_sync(0xFFFFFFFFu, bad || bad_noparen) == 0u && slane >= 2u) {
                     uint32_t semi_p = cur_pos + 1u + slane;
                     uint8_t last_k = __ldg(kinds + semi_p - 1u);
-                    if ((!has_paren && last_k == TK_IDENT) || (has_paren && last_k == TK_RPAREN)) {
+                    if ((!has_paren && last_k == TK_IDENT) || (has_paren && last_k == TK_RPAREN) || last_k == TK_RBRACK) {
                         if (lane == 0) {
                             out_items[n_out++] = { cur_pos, semi_p, 0u, 0u, ((uint32_t)PRE_TYPEDEF << 24), 0u };
                         }
@@ -9179,7 +9268,19 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
         if (fk == TK_ENUM && (fk1 == TK_LBRACE || (fk1 == TK_IDENT && fk2 == TK_LBRACE))) {
             uint32_t lb = (fk1 == TK_LBRACE) ? (cur_pos + 1u) : (cur_pos + 2u);
             uint32_t rb = (ts.d_match && ts.d_match[lb] != UINT32_MAX && ts.d_match[lb] < chunk_e) ? ts.d_match[lb] : UINT32_MAX;
-            if (rb != UINT32_MAX && rb + 1u < chunk_e && __ldg(kinds + rb + 1u) == TK_SEMI) {
+            uint32_t semi_p = 0u; // behind the attributes, of which only `packed` is allowed
+            bool packed = false;
+            if (lane == 0 && rb != UINT32_MAX) {
+                uint32_t p = rb + 1u;
+                for (; p < chunk_e; p++) {
+                    const uint8_t k = __ldg(kinds + p);
+                    if (k == TK_IDENT && (__ldg(tvals + p) == decl_fnv1a_cstr("packed") || __ldg(tvals + p) == decl_fnv1a_cstr("__packed__"))) packed = true;
+                    else if (k != TK_ATTRIBUTE && k != TK_LPAREN && k != TK_RPAREN) break;
+                }
+                if (p < chunk_e && __ldg(kinds + p) == TK_SEMI) semi_p = p;
+            }
+            semi_p = __shfl_sync(0xFFFFFFFFu, semi_p, 0);
+            if (semi_p != 0u) {
                 bool simp = true;
                 bool expr_ok = true;
                 for (uint32_t p = lb + 1u; p < rb; p += 32u) {
@@ -9204,7 +9305,9 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                             bad_s = true;
                             if (!(k0 == TK_LPAREN || k0 == TK_RPAREN || k0 == TK_TILDE || k0 == TK_BANG ||
                                   k0 == TK_STAR || k0 == TK_SLASH || k0 == TK_PERCENT ||
-                                  k0 == TK_SHL || k0 == TK_SHR || k0 == TK_AMP || k0 == TK_CARET || k0 == TK_PIPE)) {
+                                  k0 == TK_SHL || k0 == TK_SHR || k0 == TK_AMP || k0 == TK_CARET || k0 == TK_PIPE ||
+                                  k0 == TK_QUEST || k0 == TK_COLON || k0 == TK_EQ || k0 == TK_NE || k0 == TK_LT || k0 == TK_GT || k0 == TK_LE || k0 == TK_GE ||
+                                  is_int_keyword(k0) || (k0 == TK_SIZEOF && is_builtin_sizeof_at(kinds, pos, rb)))) {
                                 bad_e = true;
                             }
                         }
@@ -9216,9 +9319,9 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                     if (lane == 0) {
                         uint32_t ttok = (fk1 == TK_IDENT) ? (cur_pos + 1u) : UINT32_MAX;
                         uint32_t is_e = simp ? 0u : 1u;
-                        out_items[n_out++] = { lb, rb, ttok, cur_pos, ((uint32_t)PRE_ENUM << 24) | (is_e << 16), rb + 2u };
+                        out_items[n_out++] = { lb, rb, ttok, cur_pos, ((uint32_t)PRE_ENUM << 24) | (is_e << 16) | (packed ? 1u << 17 : 0u), semi_p + 1u };
                     }
-                    cur_pos = rb + 2u;
+                    cur_pos = semi_p + 1u;
                     continue;
                 }
             }
@@ -9236,10 +9339,26 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
             continue;
         }
 
+        // 4d2. `extern typeof(*...) NAME;` -> like the declaration of a function, whose type is read when it is needed. If it turns
+        // out to be a variable, it becomes one then.
+        if (fk == TK_EXTERN && fk1 == TK_TYPEOF && fk2 == TK_LPAREN && cur_pos + 3u < chunk_e && __ldg(kinds + cur_pos + 3u) == TK_STAR) {
+            uint32_t semi_p = 0u;
+            if (lane == 0) {
+                uint32_t p = cur_pos + 3u;
+                for (int depth = 1; p < chunk_e && depth > 0; p++) { const uint8_t k = __ldg(kinds + p); depth += (k == TK_LPAREN) - (k == TK_RPAREN); }
+                if (p + 1u < chunk_e && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_SEMI) {
+                    semi_p = p + 1u;
+                    out_items[n_out++] = { cur_pos, semi_p, p, UINT32_MAX, ((uint32_t)PRE_FUNC << 24) | (1u << 16) | (uint32_t)SF_EXTERN, 0u };
+                }
+            }
+            semi_p = __shfl_sync(0xFFFFFFFFu, semi_p, 0);
+            if (semi_p != 0u) { cur_pos = semi_p + 1u; continue; }
+        }
+
         // 4e. Simple `extern [attrs] <type> [*] [attrs] IDENT [ '[' ... ']' ] [attrs];` -> PRE_EXTERN_VAR!
         if (fk == TK_EXTERN) {
             uint32_t semi_p = 0u;
-            bool ok_ext = true;
+            bool ok_ext = true, list = false;
             int cur_pd = 0;
             uint32_t elim = (cur_pos + 48u < chunk_e) ? (cur_pos + 48u) : chunk_e;
             for (uint32_t bp = cur_pos + 1u; bp < elim; bp += 32u) {
@@ -9262,7 +9381,7 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                 if (act) {
                     if (pd_before < 0 || k0 == TK_LBRACE || k0 == TK_RBRACE || k0 == TK_ASM || k0 == TK_ALIGNAS) bad = true;
                     else if (pd_before == 0) {
-                        if (k0 == TK_ASSIGN || k0 == TK_COMMA) bad = true;
+                        if (k0 == TK_ASSIGN) bad = true;
                         else if (k0 == TK_LPAREN) {
                             uint8_t kp = (pos > cur_pos) ? __ldg(kinds + pos - 1u) : TK_EOF;
                             if (kp != TK_ATTRIBUTE && kp != TK_TYPEOF) bad = true; // only parens of these
@@ -9270,12 +9389,30 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
                     }
                 }
                 if (__ballot_sync(0xFFFFFFFFu, bad) != 0u) { ok_ext = false; break; }
+                if (__ballot_sync(0xFFFFFFFFu, act && pd_before == 0 && k0 == TK_COMMA) != 0u) list = true;
                 if (smask != 0u) { semi_p = bp + sl; break; }
                 cur_pd = __shfl_sync(0xFFFFFFFFu, pd_after, 31);
             }
             if (ok_ext && semi_p > cur_pos + 2u && cur_pd == 0) {
-                if (lane == 0) {
-                    out_items[n_out++] = { cur_pos, semi_p, 0u, 0u, ((uint32_t)PRE_EXTERN_VAR << 24), 0u };
+                if (lane == 0 && !list) out_items[n_out++] = { cur_pos, semi_p, 0u, 0u, ((uint32_t)PRE_EXTERN_VAR << 24), 0u };
+                if (lane == 0 && list) {
+                    uint32_t first = 0u, name = 0u; // of a name: its first token, itself
+                    bool fine = true;
+                    int depth = 0;
+                    const uint32_t before = n_out;
+                    for (uint32_t p = cur_pos + 1u; p <= semi_p && fine; p++) {
+                        const uint8_t k = __ldg(kinds + p);
+                        if (k == TK_LPAREN || k == TK_LBRACK) depth++;
+                        else if (k == TK_RPAREN || k == TK_RBRACK) depth--;
+                        if (depth) continue;
+                        if (k == TK_STAR && !first) first = p;
+                        if (k == TK_IDENT) { name = p; if (__ldg(kinds + p + 1u) == TK_COMMA || __ldg(kinds + p + 1u) == TK_SEMI || __ldg(kinds + p + 1u) == TK_LBRACK) { if (!first) first = p; } }
+                        if (k != TK_COMMA && k != TK_SEMI) continue;
+                        fine = first && n_out < max_items;
+                        if (fine) out_items[n_out++] = { cur_pos, p, name, first, ((uint32_t)PRE_EXTERN_VAR << 24), 0u };
+                        first = 0u;
+                    }
+                    if (!fine) { n_out = before; emit_serial_span(cur_pos, semi_p + 1u); }
                 }
                 cur_pos = semi_p + 1u;
                 continue;
@@ -9511,7 +9648,8 @@ static __device__ __noinline__ void run_giant_tu_prescan_warp(
         }
         span_end = __shfl_sync(0xFFFFFFFFu, span_end, 0);
         if (span_end <= cur_pos) span_end = chunk_e;
-        emit_serial_span(cur_pos, span_end);
+        if (fk != TK_HASH) emit_serial_span(cur_pos, span_end);
+        else if (lane == 0) out_items[n_out++] = { cur_pos, span_end, 0u, 0u, (uint32_t)PRE_PRAGMA << 24, 0u };
         cur_pos = span_end;
     }
     if (lane == 0) out_cnt = n_out;
@@ -9770,8 +9908,8 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                 uint32_t lb   = __ldg(&base[0].start_pos);
                 uint32_t rb   = __ldg(&base[0].end_pos);
                 uint32_t ttok = __ldg(&base[0].aux0);
-                bool is_expr  = ((first_meta >> 16) & 0xFFu) != 0u;
-                exec_fast_enum_warp_dev(ts, env, lb, rb, ttok, is_expr, lane);
+                bool is_expr  = ((first_meta >> 16) & 1u) != 0u;
+                exec_fast_enum_warp_dev(ts, env, lb, rb, ttok, is_expr, lane, ((first_meta >> 16) & 2u) != 0u);
                 if (lane == 0) io_n_decls++;
                 pi++;
                 continue;
@@ -9785,8 +9923,11 @@ static __device__ __noinline__ void warp_exec_pre_stream(
                         if (try_exec_fast_typedef_dev(ts, env, it.start_pos, it.end_pos)) io_n_decls++;
                         else { fb_s = it.start_pos; fb_e = it.end_pos + 1u; }
                     } else {
-                        if (try_exec_fast_extern_var_dev(ts, env, it.start_pos, it.end_pos)) io_n_decls++;
-                        else { fb_s = it.start_pos; fb_e = it.end_pos + 1u; }
+                        if (try_exec_fast_extern_var_dev(ts, env, it)) io_n_decls++;
+                        else { // for a name of a list, all of it: that declares some names again, which changes nothing
+                            fb_s = it.start_pos; fb_e = it.end_pos + 1u;
+                            while (it.aux0 && __ldg(ts.d_kind + fb_e - 1u) != TK_SEMI) fb_e++;
+                        }
                     }
                 }
                 pi++;

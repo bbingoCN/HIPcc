@@ -7,8 +7,8 @@
 cd "$(dirname "$0")/.." || exit 1
 export HSA_COREDUMP_PATTERN=/dev/null # a crash dump of the GPU is gigabytes
 G="${HIP_CC:-./build/hip-cc}" L="${HIP_LD:-./build/hip-ld}" d=build/regress; mkdir -p $d/a $d/o1 $d/o2 $d/large $d/b $d/ref; find $d -type f -delete
-# Known gaps. They have to stay errors, not turn into wrong code.
-errors=' d08_complex d10_nested_function '
+# Known gaps, and what is wrong. They have to stay errors, not turn into wrong code.
+errors=' d08_complex d10_nested_function used_too_early '
 # A `const` on the pointed-to type is not part of a type yet.
 gaps=' types_compatible '
 # Only links once the unused code is gone.

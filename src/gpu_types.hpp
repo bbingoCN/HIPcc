@@ -307,8 +307,7 @@ struct TuEnv {
     CustomDataItem* cdata_items;
     uint32_t        num_cdata_items;
     uint32_t        max_cdata_items;
-    uint32_t        first_unplaced; // variables without a place, see INIT_PLACE: their number + 1, or 0
-    uint32_t        last_unplaced;
+    uint32_t        any_order;      // many workers have declared the names of the file, so one can be known before its place
 
     // GPU-instantiated inline & file-scope GAS assembly pool (used only when has_real_asm != 0)
     char*           asm_text;
@@ -515,11 +514,19 @@ __device__ __forceinline__ bool ty_is_agg(const TypeRec& t) {
     return ty_is_record(t) || ty_is_wide(t) || t.kind == TY_VECTOR || t.kind == TY_COMPLEX;
 }
 
+// The integer type an enum is stored as.
+__device__ __forceinline__ uint32_t ty_of_enum(const TypeRec& t) {
+    if (t.size == 8u) return t.is_unsigned ? TID_U64 : TID_I64;
+    if (t.size == 2u) return t.is_unsigned ? TID_U16 : TID_I16;
+    if (t.size == 1u) return t.is_unsigned ? TID_U8 : TID_I8;
+    return t.is_unsigned ? TID_U32 : TID_I32;
+}
+
 // C99 Integer Promotion
 __device__ __forceinline__ uint32_t ty_int_promote(const TuEnv& env, uint32_t tid) {
     uint8_t k = env.types[tid].kind;
     if (k == TY_BOOL || k == TY_I8 || k == TY_U8 || k == TY_I16 || k == TY_U16) return TID_I32;
-    if (k == TY_ENUM) return env.types[tid].is_unsigned ? TID_U32 : TID_I32;
+    if (k == TY_ENUM) return env.types[tid].size < 4u ? TID_I32 : ty_of_enum(env.types[tid]);
     return tid;
 }
 
@@ -674,6 +681,14 @@ __device__ inline bool tu_find_field(
 // ============================================================
 // Top-Level Symbol Table Lookup & Insert
 // ============================================================
+// Is this typedef or constant declared further on in the file than at `name`? Then it isn't known there yet. Names from
+// shared headers and made-up names have other offsets.
+__device__ __forceinline__ bool tu_declared_later(const TuEnv& env, const char* src, const SymRec& s, const char* name) {
+    return env.any_order && (s.kind == SYM_TYPEDEF || s.kind == SYM_ENUMVAL) && s.name_off < 0x40000000u &&
+           name >= src && name < src + 0x40000000 && src + s.name_off > name;
+}
+static constexpr int32_t SYM_LATER = -2; // tu_find_sym_ro(): there is one, but not for this place
+
 // Read-only / single-threaded fast lookup (full L1D caching, zero volatile!)
 __device__ __forceinline__ int32_t tu_find_sym_ro(
     const TuEnv& env, const char* src, const int32_t* htab,
@@ -685,7 +700,7 @@ __device__ __forceinline__ int32_t tu_find_sym_ro(
         const SymRec& s = env.syms[idx];
         if (s.name_hash == h && s.name_len == len &&
             dev_streq(tu_str_ptr(env, src, s.name_off), s.name_len, name, len)) {
-            return idx;
+            return tu_declared_later(env, src, s, name) ? SYM_LATER : idx;
         }
         idx = s.next_hash;
     }
@@ -717,6 +732,7 @@ __device__ inline int32_t tu_find_sym(
                 uint32_t meta = hc->sym_meta[cs];
                 if (hc->sym_h[cs] == h && (meta >> 8) == len) return hc->sym_id[cs];
                 int32_t res = tu_find_sym_ro(env, src, htab, h, name, len);
+                if (res == SYM_LATER) return -1; // not worth remembering: true for this place only
                 hc->sym_h[cs]    = h;
                 hc->sym_meta[cs] = (len << 8) | (res >= 0 ? (uint32_t)env.syms[res].kind : 0xFFu);
                 hc->sym_id[cs]   = res;
@@ -741,6 +757,7 @@ __device__ inline int32_t tu_find_sym(
     // Fast L1-cached lookup first: symbols inserted in Decl pass are immutable and never deleted!
     // Only fall back to volatile (L1-bypass) if not found (rare implicit extern added concurrently during ParseIR).
     int32_t ro_hit = tu_find_sym_ro(env, src, htab, h, name, len);
+    if (ro_hit == SYM_LATER) return -1;
     if (ro_hit >= 0) {
         tu_sync_new(env, (uint32_t)ro_hit, env.settled_syms); // its type may be as new as it is
         return ro_hit;
@@ -753,7 +770,7 @@ __device__ inline int32_t tu_find_sym(
         const SymRec& s = env.syms[idx];
         if (s.name_hash == h && s.name_len == len &&
             dev_streq(tu_str_ptr(env, src, s.name_off), s.name_len, name, len)) {
-            return idx;
+            return tu_declared_later(env, src, s, name) ? -1 : idx;
         }
         idx = *((const volatile int32_t*)&s.next_hash);
     }
@@ -777,6 +794,7 @@ __device__ __forceinline__ bool tu_lookup_declared_typedef(
                 return false;
             }
             int32_t res = tu_find_sym_ro(env, src, env.sym_hash, h, name, len);
+            if (res == SYM_LATER) return false;
             uint32_t kd = (res >= 0) ? (uint32_t)env.syms[res].kind : 0xFFu;
             uint32_t td = (res >= 0) ? env.syms[res].type_id : 0u;
             hc->sym_h[cs]    = h;
@@ -895,6 +913,55 @@ __device__ inline int32_t tu_add_sym(
         old = prev;
     }
     return (int32_t)idx;
+}
+
+// Puts a finished entry into a table while other cores do the same.
+__device__ __forceinline__ void tu_link_sym(TuEnv& env, int32_t* htab, uint32_t idx) {
+    int32_t* slot = &htab[(uint32_t)(env.syms[idx].name_hash & (TU_SYM_HASH_CAP - 1u))];
+    for (int32_t old = *(volatile int32_t*)slot;;) {
+        env.syms[idx].next_hash = old;
+        __threadfence();
+        const int32_t now = atomicCAS(slot, old, (int32_t)idx);
+        if (now == old) return;
+        old = now;
+    }
+}
+
+// The type of `struct NAME`, `union NAME` or `enum NAME` (tk is the keyword). The first mention declares it, also when
+// several cores do that at the same moment. off: as SymRec::name_off
+__device__ inline uint32_t tu_tag_type(TuEnv& env, const char* src, uint8_t tk, uint64_t h, uint32_t off, const char* name, uint32_t len) {
+    uint32_t tid = 0u;
+    if (tu_lookup_tag_tid(env, src, h, name, len, tid)) return tid;
+    const bool is_enum = tk == TK_ENUM;
+    TypeRec tr{};
+    tr.kind = is_enum ? TY_ENUM : tk == TK_UNION ? TY_UNION : TY_STRUCT;
+    tr.is_complete = is_enum; tr.align = is_enum ? 4 : 1; tr.size = is_enum ? 4 : 0;
+    tid = tu_alloc_type(env, tr);
+    SymRec sr{};
+    sr.name_hash = h; sr.name_off = off; sr.name_len = len;
+    sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = is_enum;
+    if (env.single_threaded) { tu_add_sym(env, env.tag_hash, sr); return tid; }
+    const uint32_t idx = atomicAdd(&env.num_syms, 1u);
+    if (idx >= env.max_syms) return tid;
+    env.syms[idx] = sr;
+    int32_t* slot = &env.tag_hash[(uint32_t)(h & (TU_SYM_HASH_CAP - 1u))];
+    int32_t old = *(volatile int32_t*)slot, seen = -1;
+    while (true) {
+        __threadfence();
+        int steps = 0;
+        for (int32_t i = old; i >= 0 && i != seen && (uint32_t)i < env.max_syms && steps++ < 4096; i = *(volatile int32_t*)&env.syms[i].next_hash) {
+            const SymRec& o = env.syms[i];
+            if (o.name_hash != h || o.name_len != len || !dev_streq(tu_str_ptr(env, src, o.name_off), len, name, len)) continue;
+            env.syms[idx].name_len = 0u; // nobody finds this one
+            return o.type_id;
+        }
+        env.syms[idx].next_hash = old;
+        __threadfence();
+        const int32_t now = atomicCAS(slot, old, (int32_t)idx);
+        if (now == old) return tid;
+        seen = old;
+        old  = now;
+    }
 }
 
 // Allocate aligned bytes in TU's .rodata / .data / .bss (aligns BOTH start offset AND size!)
@@ -1044,8 +1111,8 @@ __device__ inline bool ty_are_compatible(const TuEnv& env, uint32_t t1, uint32_t
     if (depth > 8 || t1 >= env.max_types || t2 >= env.max_types) return false;
     const TypeRec& a = env.types[t1];
     const TypeRec& b = env.types[t2];
-    if (a.kind == TY_ENUM && b.kind == (a.is_unsigned ? TY_U32 : TY_I32)) return true;
-    if (b.kind == TY_ENUM && a.kind == (b.is_unsigned ? TY_U32 : TY_I32)) return true;
+    if (a.kind == TY_ENUM && t2 == ty_of_enum(a)) return true;
+    if (b.kind == TY_ENUM && t1 == ty_of_enum(b)) return true;
     if (a.kind != b.kind) return false;
     if (a.kind == TY_PTR) return ty_are_compatible(env, a.base, b.base, depth + 1);
     if (a.kind == TY_VECTOR || a.kind == TY_COMPLEX) return a.size == b.size && ty_are_compatible(env, a.base, b.base, depth + 1);

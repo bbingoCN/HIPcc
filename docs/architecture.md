@@ -9,7 +9,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Large macro expansions | `pp_host_expand.hpp` | About 1 of 1000 pieces is so much serial work that every other core would wait for it. The CPU expands these with the functions of the preprocessor |
 | Lexer | `gpu_lexer.hpp`, `num_parse.hpp` | Splits the text into tokens in parallel, also inside a single file |
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
-| Declarations | `gpu_decl_pass.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
+| Declarations | `gpu_decl_pass.hpp`, `gpu_decl_any_order.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |
 | Functions | `gpu_func_codegen.hpp`, `gpu_fc_*.hpp` | One worker per function turns its tokens into IR. Large functions are split between workers and put together again |
 | Optimizer | `gpu_ir_flow.hpp` | Only from `-O1` on. Copies functions into their callers, follows constants, and removes unused code and data. With `-O2`, which is not finished, it also rewrites code to leave out needless copies |
 | Registers | `gpu_ir.hpp` | Simplifies the IR and keeps the busiest variables in registers. With `-O2`, the optimizer then cleans up once more |
@@ -31,7 +31,9 @@ The daemon merges commands for one file each that wait at the same moment, see `
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills the scratch memory of the function workers with garbage, so a missing one shows up in tests.
 - **`__COUNTER__` is filled in late.** The text of a header is shared between files, but the numbers differ. The cached text has a mark for each number, see `PP_CTR_MARK`.
 - **The stack is small.** Recursive code checks `gpu_stack_low()`.
-- **Large files are read differently.** Several workers sort their declarations first (`PreDeclKind`), and one goes through the result. It leaves the place and value of most variables, and the members of structs, to others. `HIP_CC_LARGE_FILE=1` treats every file like that, so that small tests reach this code. `scripts/fuzz_decls.py` compares random declarations with clang, both ways.
+- **Most declarations are made in any order.** Files with at least 2,000 tokens, and shared headers, first get a list of their declarations (`PreDeclKind`), made by several workers. Then many workers declare them at the same time (`gpu_decl_any_order.hpp`). What needs something that isn't known yet waits for the next round. Each name keeps its position in the file, so a typedef or an enum constant counts as unknown at all places before it (`tu_declared_later()`). One worker (`k_decl_pass`) does the few declarations that are left, and the smaller files.
+- **Sizes come later.** An array of a struct can exist before the struct has a size, so `size_array()` has to run before anything uses the size of the array.
+- **Settings to test this.** `HIP_CC_LARGE_FILE=1` treats every file like a large one, so that small tests reach this code. `HIP_CC_IN_ORDER=1` leaves everything to the one worker, to compare. `scripts/fuzz_decls.py` compares random declarations with clang, both ways.
 - **Optimizer bugs hide.** After a change to `gpu_ir_flow.hpp` or `gpu_ir.hpp`, run `scripts/fuzz_optimize.py`, which compares random programs with clang. If a large program breaks, `HIP_CC_OPT_LIMIT=n` optimizes only a part of its functions: halve `n` until the broken one is found.
 - **ROCm can miscompile.** `scripts/check_smem.py` checks every build for a known bug of ROCm 10.2.
 

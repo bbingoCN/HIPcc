@@ -2,12 +2,12 @@
 """Random declarations outside of functions: hip-cc and clang must agree on the size, place and value of everything.
 
 Structs whose members depend on the size of other structs, variables with all kinds of values and attributes, some of
-them declared several times, and names declared with typeof. Each file is compiled twice, once the way large files are read.
+them declared several times, names declared with typeof, and enums of any size. Each file is compiled twice, once the way large files are read.
 
 usage: fuzz_decls.py [first seed] [count]
 Failing programs are kept in build/fuzz_decls/<seed>.c. Set HIP_CC to test another binary.
 """
-import os, random, subprocess, sys, tempfile
+import os, random, shutil, subprocess, sys, tempfile
 from concurrent.futures import ThreadPoolExecutor
 
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
@@ -20,7 +20,7 @@ INTS = ["char", "signed char", "unsigned char", "short", "unsigned short", "int"
 class Gen:
     def __init__(self, seed):
         self.r = random.Random(seed)
-        self.structs, self.types, self.out, self.checks, self.objects, self.funcs = [], [], [], [], [], []
+        self.structs, self.types, self.out, self.checks, self.objects, self.funcs, self.arrays = [], [], [], [], [], [], []
 
     def num(self): return self.r.choice([str(self.r.randrange(-5, 300)), hex(self.r.randrange(1 << 31)), "(%d + 2 * %d)" % (self.r.randrange(50), self.r.randrange(9)), "E%d" % self.r.randrange(4), "sizeof(int)", "'x'", "(1 << %d)" % self.r.randrange(20), "~%d" % self.r.randrange(99)])
 
@@ -48,7 +48,11 @@ class Gen:
             elif k < .78: members.append(("p", f"const char *m{i};", f"m{i}"))
             elif k < .84: members.append(("f", f"enum e (*m{i})(enum e, struct later *);", f"m{i}"))
             elif k < .9: members.append(("u", f"union {{ int m{i}; long m{i}x; }};", f"m{i}"))
-            elif self.structs: members.append(("s", f"{r.choice(self.structs)[0]} m{i};", f"m{i}"))
+            elif self.structs and k < .93:
+                a, b = (r.choice(self.structs[-4:])[0] for _ in "ab")
+                members.append(("s", r.choice(["struct {{ {a} x; char y; }} m{i}{d};", "union {{ char c; {a} x; {b} y; }} m{i}{d};", "struct {{ char c; struct {{ {a} x; union {{ {b} y; int z; }}; }} in; }} m{i}{d};"]).format(a=a, b=b, i=i, d=r.choice(["", "", "[3]"])), f"m{i}"))
+            elif self.arrays and k < .96: members.append(("s", f"{r.choice(self.arrays)} m{i}{r.choice(['', '', '[2]'])};", f"m{i}"))
+            elif self.structs: members.append(("s", f"{r.choice(self.structs)[0]} m{i}{r.choice(['', '', '[3]', '[2][2]'])};", f"m{i}"))
         if not members: members = [("i", "int m0;", "m0")]
         body = " ".join(m[1] for m in members)
         packed = r.choice(["", "", "", " __attribute__((packed))", " __attribute__((aligned(16)))"])
@@ -59,7 +63,16 @@ class Gen:
             self.out.append(f"struct s{n} {{ {body} }}{packed};")
             if r.random() < .3: self.out.append(f"typedef struct s{n} a{n};"); self.types.append(f"a{n}")
         self.structs.append((name, members)); self.types.append(name)
+        if r.random() < .3: self.array(n)
+        if r.random() < .15: self.out.append(f"static __typeof__({name}) o{n};"); self.checks.append(f'printf("o{n} %lu\\n", (long)sizeof o{n});')
         self.checks.append(f'printf("{name} %lu %lu\\n", (long)sizeof({name}), (long)_Alignof({name}));')
+
+    def array(self, n):  # a type that is an array of a struct or of such arrays
+        r = self.r
+        of = r.choice(self.arrays + [x[0] for x in self.structs[-3:]])
+        self.out.append(f"typedef {of} l{n}[{r.randrange(1, 4)}]{r.choice(['', '', '[2]'])};")
+        self.arrays.append(f"l{n}"); self.types.append(f"l{n}")
+        self.checks.append(f'printf("l{n} %lu %lu\\n", (long)sizeof(l{n}), (long)_Alignof(l{n}));')
 
     def value(self, members, depth=0):
         r, parts = self.r, []
@@ -100,12 +113,35 @@ class Gen:
         pointers = [name] if k >= .5 and k < .6 else [f"{name}.{m}" for kind, _, m in (members if k >= .68 else []) if kind in "pf"]
         self.checks.append(f'copy(&{name}, sizeof {name});' + "".join(f" pointer((void *){p}, (char *)&{p} - (char *)&{name});" for p in pointers) + f' dump("{name}", &{name}, sizeof {name}, {max(align + [1])});')
 
+    def constant(self, names, depth=2):
+        r, k = self.r, self.r.random()
+        if depth == 0 or k < .3: return r.choice([str(r.randrange(300)), hex(r.randrange(1 << 31)), f"{r.randrange(1 << 31)}u", f"{r.randrange(99)}ull", "'c'", "sizeof(long)", "E2", r.choice(names or ["E3"])])
+        a, b = self.constant(names, depth - 1), self.constant(names, depth - 1)
+        if k < .6: return f"({r.choice(INTS[:-3] + ['unsigned long long', 'long int', 'unsigned short int'])})({a})"
+        if k < .7: return f"({r.choice('-~!+')}{a})"
+        if k < .76: return f"(({a}) {r.choice(['/', '%'])} {r.randrange(1, 40)})"
+        if k < .84: return f"((unsigned long long)({a}) << {r.randrange(40)})"
+        if k < .9: return f"(({a}) {r.choice(['<', '>', '==', '!=', '<=', '>=', '&&', '||'])} ({b}) ? {self.constant(names, 0)} : {r.randrange(99)})"
+        return f"(({a}) {r.choice('|&^')} ({b}))"
+
+    def enum(self, i):
+        r, names, items = self.r, [], []
+        own, uses = r.choice([.1, .6, .95]), r.choice([0, .02, .5])
+        for n in range(r.choice([3, 20, 64, 65, 130, 300])):
+            name = f"K{i}_{n}"
+            items.append(name + (f" = {self.constant(names[-40:] if r.random() < uses else [])}" if r.random() < own else ""))
+            names.append(name)
+        self.out.append(f"enum {'__attribute__((packed)) ' if r.random() < .2 else ''}k{i} {{ {', '.join(items)} }};")
+        self.checks.append(f'printf("k{i} %lu\\n", sizeof(enum k{i}));')
+        self.checks += [f'printf("{n} %llx\\n", (unsigned long long){n});' for n in names]
+
     def text(self):
         r = self.r
         self.out = ["typedef unsigned char u8; typedef unsigned int u32; typedef unsigned long word;", "int printf(const char *, ...);",
                     "enum e { E0, E1, E2 = 40, E3 };", "struct later;", "static const char chars[] = \"characters\";", "static enum e pick(enum e a, struct later *b) { return b ? a : E1; }",
                     "typedef int function(int);", "extern typeof(function) twice;", "extern typeof(twice) twice;"]
         for n in range(r.randrange(5, 45)): (self.struct if r.random() < .4 else self.variable)(n)
+        if r.random() < .4: self.enum(0)
         self.out += ["int twice(int x) { return 2 * x; }", "struct later { int x; };",
                      "static unsigned char bytes[100000];", "static void copy(const void *p, unsigned long n) { for (unsigned long i = 0; i < n; i++) bytes[i] = ((const unsigned char *)p)[i]; }",
                      "static void pointer(const void *p, unsigned long at) { // their values differ, so what they point to is shown",
@@ -149,7 +185,7 @@ def main():
             for s, why in res:
                 if not why: same += 1; continue
                 bad += 1
-                os.replace(f"{d}/{s}.c", f"{keep}/{s}.c") if os.path.exists(f"{d}/{s}.c") and how == "large" else open(f"{keep}/{s}.c", "w").write(Gen(s).text())
+                shutil.copy(f"{d}/{s}.c", f"{keep}/{s}.c")
                 if bad <= 12: print(f"seed {s}, read as a {how} file: {why}", flush=True)
     print(f"{bad} bad, {same} the same as clang's, {refused} refused by clang")
     return bad != 0
