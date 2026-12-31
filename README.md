@@ -64,7 +64,7 @@ These build with HIPcc alone and pass the same tests as their GCC builds:
 - SQLite, Lua, tmux, curl, zlib, zstd and mbedTLS
 - [waytator](https://github.com/faetalize/waytator), a GTK 4 app
 
-Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 13 s, and 1 min 10 s with `-j1000`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
+Linux 7.3 (`x86_64_defconfig` without retpolines, 32-bit programs and suspend) compiles with HIPcc alone, at `-O1`. GNU `ld` links it, because `hip-ld` has no linker scripts yet. A clean `make -j300 KCFLAGS=-O1 vmlinux` with 2,935 C files takes 1 min 11 s, and 1 min 7 s with `-j1000`. It boots in QEMU with 1 to 4 cores and runs simple programs: processes, memory, files, pipes, signals and sockets. The kernel's own test suites have not been run yet, and it has not been started on a real computer.
 
 HIPcc is experimental.
 
