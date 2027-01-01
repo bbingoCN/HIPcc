@@ -119,6 +119,22 @@ struct DeclScratchHdr {
 // Members a worker can hold while it parses nested structs.
 static constexpr uint32_t FIELD_STACK_CAP = 4096u;
 
+// The same for a worker that reads structs, 4 of which share a core. Most structs are small: one of up to MAX_TOKENS can't have more members than that.
+struct StructScratch {
+    static constexpr uint32_t LANES = 4u, FIELDS = 1024u, PARAMS = 256u, MAX_TOKENS = 2u * FIELDS;
+    FieldRec     fields[FIELDS];
+    FuncParamRec params[PARAMS];
+    __device__ __forceinline__ DeclScratchHdr start(DeferredStructDef* structs, uint32_t* num_structs, uint32_t max_structs, uint32_t tu_id) {
+        DeclScratchHdr h{};
+        h.pbuf = params; h.param_cap = PARAMS;
+        h.fbuf = fields; h.field_cap = FIELDS;
+        h.deferred_structs = structs; h.deferred_struct_cnt = num_structs; h.max_deferred_structs = max_structs;
+        h.cur_tu_id = tu_id;
+        h.is_hdr_only = 1u;
+        return h;
+    }
+};
+
 struct DeclScratch {
     uint32_t           field_sp;
     uint32_t           param_sp;
@@ -8848,18 +8864,9 @@ __device__ inline bool run_deferred_struct_parse_fast_dev(
 }
 
 // Phase 3B-Struct Part 1: Parallel field-list parser (slow path for complex/>12-field structs!)
-__device__ inline void run_deferred_struct_parse_dev(
-    const TokenStreamSoA& ts,
-    DeferredStructDef& def,
-    TuEnv& env,
-    DeclScratch* dscr,
-    DeferredStructDef* all_dstr,
-    uint32_t* dstr_cnt,
-    uint32_t max_dstr)
-{
+__device__ inline void run_deferred_struct_parse_dev(const TokenStreamSoA& ts, DeferredStructDef& def, TuEnv& env, DeclScratchHdr* scratch) {
     if (def.done || def.parsed) return;
-    dscr->init(nullptr, all_dstr, dstr_cnt, max_dstr, def.tu_id);
-    parse_struct_body_fields_dev(ts, def, env, (DeclScratchHdr*)dscr);
+    parse_struct_body_fields_dev(ts, def, env, scratch);
     def.parsed = 1;
 }
 

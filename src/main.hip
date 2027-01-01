@@ -1800,10 +1800,10 @@ static bool assemble(const std::string& text, const std::string& path, const Cli
 
 // Compiles files with different -I directories, macro values and outputs as one batch, and answers the requests
 // whose file compiled without a message. .S files are only preprocessed by the GPU; the processor assembles them.
-// link: for a run that others can follow, see RunLink. Then `aside` gets the files that need larger tables than the others, and is for a
-// run of its own with `large`; `again` gets those that have to be compiled again although nothing is wrong with them.
-struct UnitJob { std::vector<DaemonRequest*> reqs; bool large = false; };
-static int run_units(const UnitJob& job, DaemonState& daemon, RunLink* link, std::vector<DaemonRequest*>* aside, std::vector<DaemonRequest*>* repeat) {
+// link: for a run that others can follow, see RunLink. Then `later` gets the files for another run: with `true` those that need larger tables
+// than the others, which is for a run of its own with `large`, and with `false` those that nothing is wrong with.
+struct UnitJob { std::vector<DaemonRequest*> reqs; bool large = false; const void* from = nullptr; }; // from: the run that they have been in
+static int run_units(const UnitJob& job, DaemonState& daemon, RunLink* link, const std::function<void(DaemonRequest*, bool)>& later) {
     const std::vector<DaemonRequest*>& reqs = job.reqs;
     CliOpts all = *reqs[0]->opt; // split_units() put the kind that most are of first
     const bool assembly = !all.asm_inputs.empty();
@@ -1860,8 +1860,8 @@ static int run_units(const UnitJob& job, DaemonState& daemon, RunLink* link, std
         }
         o.may_set_aside = !again && !job.large;
         if (link) {
-            o.unit_aside = [&](uint32_t i) { aside->push_back(left[i]); };
-            o.unit_again = [&](uint32_t i) { repeat->push_back(left[i]); };
+            o.unit_aside = [&](uint32_t i) { later(left[i], true); };
+            o.unit_again = [&](uint32_t i) { later(left[i], false); };
         }
         size_t set_aside = 0;
         o.set_aside = &set_aside;
@@ -1938,6 +1938,7 @@ static int run_daemon_server(const std::string& sock_path) {
     std::mutex mtx;
     std::condition_variable arrived;
     std::deque<std::unique_ptr<DaemonRequest>> queue;
+    std::chrono::steady_clock::time_point last_arrival;
     bool stopping = false;
     std::thread([&] {
         while (true) {
@@ -1948,7 +1949,7 @@ static int run_daemon_server(const std::string& sock_path) {
             const bool ok = r->read();
             std::lock_guard<std::mutex> g(mtx);
             if (ok && r->cmd == DCMD_STOP) stopping = true;
-            if (ok) queue.push_back(std::move(r)); else ::close(cfd);
+            if (ok) { queue.push_back(std::move(r)); last_arrival = std::chrono::steady_clock::now(); } else ::close(cfd);
             arrived.notify_all();
         }
     }).detach();
@@ -1982,6 +1983,12 @@ static int run_daemon_server(const std::string& sock_path) {
         const double ms = std::chrono::duration<double, std::milli>(now - t).count();
         t = now;
         return ms;
+    };
+    // How many of n waiting commands to take. While more keep coming, those that don't fill a batch wait for them, because a batch that isn't
+    // full takes almost as long as one that is.
+    auto whole_batches = [&](size_t n) {
+        const size_t full = daemon.units();
+        return n >= full && std::chrono::steady_clock::now() - last_arrival < std::chrono::milliseconds(5) ? n / full * full : n;
     };
     // Sorts requests into groups that can be compiled together.
     auto group = [&](const std::vector<DaemonRequest*>& reqs, std::deque<UnitJob>& jobs) {
@@ -2018,7 +2025,6 @@ static int run_daemon_server(const std::string& sock_path) {
             bool front_ended = false, ended = false, has_next = false, seen = false;
             uint32_t batches = 0;
             int rc = 0;
-            std::vector<DaemonRequest*> aside, again;
         };
         struct Task { const std::function<void()>* f; bool done = false; };
         auto since = [t = std::chrono::steady_clock::now()] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
@@ -2056,7 +2062,12 @@ static int run_daemon_server(const std::string& sock_path) {
                 arrived.wait(lk, [&] { for (const Run& o : runs) { if (&o == &r) break; if (!o.ended) return false; } return true; });
             };
             r.thread = std::thread([&] {
-                const int rc = run_units(r.job, daemon, &r.link, &r.aside, &r.again);
+                const int rc = run_units(r.job, daemon, &r.link, [&](DaemonRequest* q, bool large) {
+                    std::lock_guard<std::mutex> lk(mtx);
+                    const auto j = std::find_if(jobs.begin(), jobs.end(), [&](const UnitJob& j) { return j.large == large && j.from == &r; });
+                    if (j != jobs.end()) j->reqs.push_back(q); else jobs.push_back({{q}, large, &r});
+                    arrived.notify_all();
+                });
                 std::lock_guard<std::mutex> lk(mtx);
                 r.rc = rc; r.ended = true;
                 arrived.notify_all();
@@ -2077,10 +2088,8 @@ static int run_daemon_server(const std::string& sock_path) {
             }
             for (Run& r : runs) if (r.ended && !r.seen) {
                 r.seen = true;
-                if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms: a run of %zu files has ended with %d; %zu need larger tables, %zu again\n", since(), r.job.reqs.size(), r.rc, r.aside.size(), r.again.size());
+                if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms: a run of %zu files has ended with %d\n", since(), r.job.reqs.size(), r.rc);
                 if (r.rc == RC_NOT_ALIKE) group(r.job.reqs, jobs);
-                if (!r.aside.empty()) jobs.push_back({std::move(r.aside), true});
-                if (!r.again.empty()) jobs.push_back({std::move(r.again)});
             }
             const bool idle = runs.empty() || runs.back().ended;
             if (idle || runs.back().front_ended) {
@@ -2099,12 +2108,14 @@ static int run_daemon_server(const std::string& sock_path) {
                         if (!tasks.empty() || queue.size() > before) continue;
                     }
                     std::vector<DaemonRequest*> fresh;
-                    const size_t take = n >= full ? n / full * full : n;
+                    const size_t take = whole_batches(n);
                     for (auto& r : queue) if (fresh.size() < take && fits(r)) { fresh.push_back(r.get()); work.push_back(std::move(r)); }
                     queue.erase(std::remove(queue.begin(), queue.end(), nullptr), queue.end());
                     lk.unlock();
-                    read_and_group(std::move(fresh), jobs);
+                    std::deque<UnitJob> more;
+                    read_and_group(std::move(fresh), more);
                     lk.lock();
+                    std::move(more.begin(), more.end(), std::back_inserter(jobs));
                     continue;
                 }
                 if (std::all_of(runs.begin(), runs.end(), [](const Run& r) { return r.ended; })) break;
@@ -2135,8 +2146,7 @@ static int run_daemon_server(const std::string& sock_path) {
                 seen = queue.size();
                 arrived.wait_for(g, quiet, [&] { return queue.size() > seen + 64u || stopping; });
             }
-            // More are probably on their way then, and a batch that isn't full takes almost as long as one that is: the rest waits for them.
-            const size_t take = queue.size() >= enough && !stopping ? queue.size() / daemon.units() * daemon.units() : queue.size();
+            const size_t take = stopping ? queue.size() : whole_batches(queue.size());
             while (work.size() < take) { work.push_back(std::move(queue.front())); queue.pop_front(); }
             stop = stopping;
         }
@@ -2158,7 +2168,7 @@ static int run_daemon_server(const std::string& sock_path) {
                 if (!assembly) return run_chain(jobs, work);
                 const UnitJob job = std::move(jobs.front());
                 jobs.pop_front();
-                if (run_units(job, daemon, nullptr, nullptr, nullptr) == RC_NOT_ALIKE) group(job.reqs, jobs);
+                if (run_units(job, daemon, nullptr, {}) == RC_NOT_ALIKE) group(job.reqs, jobs);
                 return 0;
             }, out_s, err_s);
             if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "%s", err_s.c_str());

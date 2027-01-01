@@ -464,33 +464,34 @@ __global__ __launch_bounds__(32, 8) void k_decl_deferred_structs_fast(
     }
 }
 
-// Phase 3B-Struct Part 1B (SLOW PATH): Zero-divergence 1-thread-per-block parser
-__global__ void k_decl_deferred_structs_slow(
-    TokenStreamSoA ts,
-    DeferredStructDef* __restrict__ d_def_structs,
-    const uint32_t* __restrict__ d_slow_structs,
-    uint32_t n_slow,
-    uint32_t* __restrict__ d_def_struct_cnt,
-    uint32_t max_def_structs,
-    uint32_t* __restrict__ d_next_struct,
-    TuEnv* __restrict__ d_envs,
-    DeclScratch* __restrict__ d_decl_scratches)
+// Reads the members of a struct. One of more than StructScratch::MAX_TOKENS goes into the list d_large, d_num_large
+__device__ __forceinline__ void read_struct(const TokenStreamSoA& ts, uint32_t i, DeferredStructDef* d_structs, uint32_t* d_num_structs, uint32_t max_structs,
+                                            TuEnv* d_envs, StructScratch& scratch, uint32_t* d_large, uint32_t* d_num_large) {
+    DeferredStructDef& def = d_structs[i];
+    if (def.done || def.parsed) return;
+    if (def.rbrace - def.lbrace > StructScratch::MAX_TOKENS) { d_large[atomicAdd(d_num_large, 1u)] = i; return; }
+    DeclScratchHdr h = scratch.start(d_structs, d_num_structs, max_structs, def.tu_id);
+    run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], &h);
+}
+// What k_decl_deferred_structs_fast() has left. A core that reads 4 structs takes less than twice as long as with one, because most of
+// the time it waits for memory.
+__global__ __launch_bounds__(StructScratch::LANES) void k_decl_deferred_structs_slow(
+    TokenStreamSoA ts, DeferredStructDef* __restrict__ d_def_structs, const uint32_t* __restrict__ d_slow_structs, uint32_t n_slow, uint32_t* __restrict__ d_def_struct_cnt,
+    uint32_t max_def_structs, uint32_t* __restrict__ d_next_struct, TuEnv* __restrict__ d_envs, StructScratch* __restrict__ d_scratch, uint32_t* __restrict__ d_large, uint32_t* __restrict__ d_num_large)
 {
-    if (n_slow == 0u) return;
-    DeclScratch* my_dscr = &d_decl_scratches[blockIdx.x];
-    uint32_t step = (n_slow > 512u) ? 4u : 1u;
-    while (true) {
-        uint32_t base = atomicAdd(d_next_struct, step);
-        if (base >= n_slow) break;
-        uint32_t end = (base + step < n_slow) ? (base + step) : n_slow;
-        for (uint32_t slot = base; slot < end; slot++) {
-            uint32_t idx = d_slow_structs[slot];
-            DeferredStructDef& def = d_def_structs[idx];
-            if (!def.done && !def.parsed) {
-                run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
-                                              d_def_structs, d_def_struct_cnt, max_def_structs);
-            }
-        }
+    StructScratch& scratch = d_scratch[blockIdx.x * blockDim.x + threadIdx.x];
+    for (uint32_t k; (k = atomicAdd(d_next_struct, 1u)) < n_slow; ) read_struct(ts, d_slow_structs[k], d_def_structs, d_def_struct_cnt, max_def_structs, d_envs, scratch, d_large, d_num_large);
+}
+// The structs of these two that are too large for StructScratch
+__global__ void k_read_large_structs(
+    TokenStreamSoA ts, DeferredStructDef* __restrict__ d_def_structs, const uint32_t* __restrict__ d_large, uint32_t n, uint32_t* __restrict__ d_def_struct_cnt,
+    uint32_t max_def_structs, TuEnv* __restrict__ d_envs, DeclScratch* __restrict__ d_scratch)
+{
+    DeclScratch& scratch = d_scratch[blockIdx.x];
+    for (uint32_t k = blockIdx.x; k < n; k += gridDim.x) {
+        DeferredStructDef& def = d_def_structs[d_large[k]];
+        scratch.init(nullptr, d_def_structs, d_def_struct_cnt, max_def_structs, def.tu_id);
+        run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], (DeclScratchHdr*)&scratch);
     }
 }
 
@@ -575,16 +576,16 @@ __global__ void k_layout_deferred_structs_list(
 }
 
 // Reads the members of the structs that waited for the size of another type, as far as it is known now; with `force`, of all.
-__global__ void k_read_waiting_structs(
+__global__ __launch_bounds__(StructScratch::LANES) void k_read_waiting_structs(
     TokenStreamSoA ts, DeferredStructDef* __restrict__ d_defs, const uint32_t* __restrict__ d_pend, uint32_t n, uint32_t* __restrict__ d_def_cnt,
-    uint32_t max_defs, TuEnv* __restrict__ d_envs, DeclScratch* __restrict__ d_scratch, uint32_t force)
+    uint32_t max_defs, TuEnv* __restrict__ d_envs, StructScratch* __restrict__ d_scratch, uint32_t force, uint32_t* __restrict__ d_large, uint32_t* __restrict__ d_num_large)
 {
-    for (uint32_t i = blockIdx.x; i < n; i += gridDim.x) {
+    const uint32_t worker = blockIdx.x * blockDim.x + threadIdx.x;
+    for (uint32_t i = worker; i < n; i += gridDim.x * blockDim.x) {
         DeferredStructDef& def = d_defs[d_pend[i]];
-        TuEnv& env = d_envs[def.tu_id];
-        if (def.done || def.parsed != STRUCT_WAITS || !(force || struct_can_be_read(ts, def, env))) continue;
+        if (def.done || def.parsed != STRUCT_WAITS || !(force || struct_can_be_read(ts, def, d_envs[def.tu_id]))) continue;
         def.parsed = 0;
-        run_deferred_struct_parse_dev(ts, def, env, &d_scratch[blockIdx.x], d_defs, d_def_cnt, max_defs);
+        read_struct(ts, d_pend[i], d_defs, d_def_cnt, max_defs, d_envs, d_scratch[worker], d_large, d_num_large);
     }
 }
 
@@ -4123,7 +4124,7 @@ struct BackendPool {
     DevBuf rodata, data, drelocs, synth, envs;
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
-    DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
+    DevBuf def_claimed, live_def_idx, slow_structs, struct_scratches, large_structs, pend_a, pend_b;
     DevBuf file_counts, big_inits, top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_cuts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
@@ -4150,7 +4151,7 @@ struct BackendPool {
         csecs.release(); cdata.release(); asm_text.release();
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
-        def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
+        def_claimed.release(); live_def_idx.release(); slow_structs.release(); struct_scratches.release(); large_structs.release(); pend_a.release(); pend_b.release();
         file_counts.release(); big_inits.release(); top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_cuts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
@@ -4269,8 +4270,21 @@ struct ScaleMemory {
 
 // Lays out all deferred structs, one level of by-value nesting per pass: a struct is ready once
 // everything it holds was finished by an earlier pass. `d_cnt` needs two counters.
+// What the kernels that read structs need
+struct StructReaders {
+    StructScratch* d_scratch; uint32_t cores;      // of StructScratch::LANES each
+    DeclScratch* d_large_scratch; uint32_t larges; // for k_read_large_structs()
+    uint32_t* d_large;                             // [0]: how many, then their numbers
+    uint32_t groups(uint32_t n) const { return std::min((n + StructScratch::LANES - 1u) / StructScratch::LANES, cores); }
+    void start() const { HIP_CHECK(hipMemsetAsync(d_large, 0, sizeof(uint32_t))); }
+    void read_large(const TokenStreamSoA& ts, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs) const {
+        uint32_t n = 0u;
+        HIP_CHECK(hipMemcpy(&n, d_large, sizeof(n), hipMemcpyDeviceToHost));
+        if (n) k_read_large_structs<<<std::min(n, larges), 1>>>(ts, d_defs, d_large + 1, n, d_def_cnt, max_defs, d_envs, d_large_scratch);
+    }
+};
 static void layout_all_deferred_structs(
-    BackendPool& P, const TokenStreamSoA& ts, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs, DeclScratch* d_scratch, uint32_t scratches,
+    BackendPool& P, const TokenStreamSoA& ts, DeferredStructDef* d_defs, uint32_t* d_def_cnt, uint32_t max_defs, TuEnv* d_envs, const StructReaders& readers,
     uint32_t* d_cnt, uint32_t first_blocks, uint32_t sm_cnt, uint32_t& passes, uint32_t& first_rem)
 {
     uint32_t* d_in  = P.pend_a.ensure<uint32_t>(max_defs);
@@ -4296,7 +4310,9 @@ static void layout_all_deferred_structs(
     for (uint32_t tag = 3u, stuck = 0u, waiting = cnt[1]; pend > 0u; tag = (tag < 255u) ? tag + 1u : 2u) {
         const bool force = (stuck == 2u);
         if (waiting) {
-            k_read_waiting_structs<<<std::min(pend, scratches), 1>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, d_scratch, force ? 1u : 0u);
+            readers.start();
+            k_read_waiting_structs<<<readers.groups(pend), StructScratch::LANES>>>(ts, d_defs, d_in, pend, d_def_cnt, max_defs, d_envs, readers.d_scratch, force ? 1u : 0u, readers.d_large + 1, readers.d_large);
+            readers.read_large(ts, d_defs, d_def_cnt, max_defs, d_envs);
             const uint32_t now = count_defs(); // unnamed structs in them that have to wait for others are new in the table
             if (now > known) {
                 std::vector<uint32_t> added(now - known);
@@ -4682,8 +4698,7 @@ static uint32_t run_backend_once(
     uint32_t     decl_workers     = (num_tus < max_decl_w) ? num_tus : max_decl_w;
     if (decl_workers < 1) decl_workers = 1;
     uint32_t     struct_workers   = sm_cnt * 32u; // as many as have room for their registers
-    uint32_t     scr_cnt          = (decl_workers > struct_workers) ? decl_workers : struct_workers;
-    DeclScratch* d_decl_scratches = D.decl_scratches.ensure<DeclScratch>(scr_cnt);
+    DeclScratch* d_decl_scratches = D.decl_scratches.ensure<DeclScratch>(decl_workers);
     uint32_t     max_deferred     = files.kinds[0] + num_tus * 512u + 8192u; // and what isn't as plain
     max_deferred *= scale.mul[TBL_DECLS];
     DeferredFuncDecl* d_deferred  = D.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
@@ -4693,6 +4708,7 @@ static uint32_t run_backend_once(
     DeferredGlobalInit* d_def_inits = D.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
     uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
     uint32_t*    d_slow_structs   = D.slow_structs.ensure<uint32_t>(max_def_structs);
+    const StructReaders readers{D.struct_scratches.ensure<StructScratch>((size_t)struct_workers * StructScratch::LANES), struct_workers, d_decl_scratches, decl_workers, D.large_structs.ensure<uint32_t>(max_def_structs + 1u)};
     HIP_CHECK(hipMemsetAsync(d_fcnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     HIP_CHECK(hipMemsetAsync(d_bumps + 8, 0, sizeof(uint32_t) * 32));
 
@@ -4793,10 +4809,10 @@ static uint32_t run_backend_once(
     uint32_t h_n_slow_str   = (h_3a_cnts[10] < max_def_structs) ? h_3a_cnts[10] : max_def_structs;
     if (tr) HIP_CHECK(hipEventRecord(de_3sf));
     if (h_n_slow_str > 0u) {
-        uint32_t sw = (h_n_slow_str < struct_workers) ? h_n_slow_str : struct_workers;
-        k_decl_deferred_structs_slow<<<sw, 1>>>(
-            ts, d_def_structs, d_slow_structs, h_n_slow_str, d_bumps + 10, max_def_structs,
-            d_bumps + 16, d_envs, d_decl_scratches);
+        readers.start();
+        k_decl_deferred_structs_slow<<<readers.groups(h_n_slow_str), StructScratch::LANES>>>(
+            ts, d_def_structs, d_slow_structs, h_n_slow_str, d_bumps + 10, max_def_structs, d_bumps + 16, d_envs, readers.d_scratch, readers.d_large + 1, readers.d_large);
+        readers.read_large(ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs);
     }
     if (tr) HIP_CHECK(hipEventRecord(de_3ss));
     // Phase 3B-Struct Part 2: iterative SysV AMD64 layout
@@ -4804,7 +4820,7 @@ static uint32_t run_backend_once(
     if (h_n_str_pre > 0u) {
         uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
         if (lg0 > sm_cnt * 4u) lg0 = sm_cnt * 4u;
-        layout_all_deferred_structs(D, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_decl_scratches, scr_cnt,
+        layout_all_deferred_structs(D, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, readers,
                                     d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
     }
     k_ao_size_arrays<<<num_tus * 8u, 64>>>(num_tus, d_envs);
