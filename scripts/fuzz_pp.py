@@ -10,6 +10,7 @@ from concurrent.futures import ThreadPoolExecutor
 root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 compiler = os.path.abspath(os.environ.get("HIP_CC", root + "/build/hip-cc"))
 OBJ, FN = ["A", "B", "C", "D"], {"f": 1, "g": 1, "h": 2, "v": -1, "w": -2, "z": 0}  # -n: n - 1 named parameters and ...
+NUM, NUM_FN = ["K", "M", "N"], {"i": 1, "j": 2}  # macros for #if: their bodies are expressions
 INT = ["0", "1", "2", "7", "0x10", "010", "0b11", "1u", "3ul", "-1", "0xffffffffffffffff", "9223372036854775807", "'a'", "'\\377'", "'\\n'", "'ab'", "L'\\x99'"]
 
 
@@ -68,9 +69,28 @@ class Gen:
         va = k < 0
         return f"#define {n}({', '.join(ps + ['...'] * va)}) {self.body(ps + ['__VA_ARGS__'] * va, va)}\n"
 
+    def number(self, params, d=0):
+        """An expression for the body of a macro, not always with the parentheses it should have."""
+        r = self.r
+        k = r.random()
+        if d > 2 or k < 0.35: return r.choice(["1", "2", "7", "0x10", "3u", "undefined_name"] + NUM + params * 3)
+        if k < 0.45: return r.choice("-~!") + self.number(params, d + 1)
+        if k < 0.65:
+            f = r.choice(list(NUM_FN))
+            return f + r.choice(["(", " ("]) + ", ".join(self.number(params, d + 1) for _ in range(NUM_FN[f])) + ")"
+        text = f"{self.number(params, d + 1)} {r.choice(['+', '-', '*', '<<', '>>', '<', '>=', '==', '&', '|', '&&', '||'])} {self.number(params, d + 1)}"
+        if params and r.random() < 0.7: text = re.sub(r"\b[pq]\b", r"(\g<0>)", text)
+        return f"({text})" if r.random() < 0.8 else text
+
+    def define_number(self):
+        n = self.r.choice(NUM + list(NUM_FN))
+        params = ["p", "q"][:NUM_FN.get(n, 0)]
+        return f"#undef {n}\n#define {n}{'(' + ', '.join(params) + ')' if params else ''} {self.number(params)}\n"
+
     def cond(self, d=0):
         r = self.r
         k = r.random()
+        if r.random() < 0.3: return self.number([], d)
         if d > 3 or k < 0.3: return r.choice(INT + OBJ + ["undefined_name", "__LINE__", "__INCLUDE_LEVEL__"])
         if k < 0.42: return r.choice(["defined A", "defined(B)", "!defined C", "defined f", "defined __FILE__", "defined(__has_include)"])
         if k < 0.46: return r.choice(["__has_include(<stdio.h>)", '__has_include("no/such.h")', "__has_attribute(packed)", "__has_attribute(__nope__)", "f(1)", "h(1, 2)", "z()"])
@@ -87,6 +107,7 @@ class Gen:
         out = []
         for _ in range(r.choice([2, 4, 7])):
             k = r.random()
+            if r.random() < 0.2: out.append(self.define_number())
             if k < 0.42: out.append(self.define())
             elif k < 0.75: out.append(self.text())
             elif k < 0.79: out.append("#undef " + r.choice(OBJ + list(FN)) + "\n")

@@ -318,6 +318,8 @@ struct TuEnv {
     uint32_t        num_top_asms;
     uint32_t        has_real_asm;
     DeclHotCache*   hot_cache;      // optional SMEM hot-cache active only during k_decl_pass!
+    SharedText      text;           // of the batch
+    const uint32_t* text_base;      // SharedText::d_base of this file
     const char*     wave_src;       // always points to current wave's ts.d_src!
     const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
@@ -680,11 +682,19 @@ __device__ inline bool tu_find_field(
 // ============================================================
 // Top-Level Symbol Table Lookup & Insert
 // ============================================================
+// Where a place in the shared text would be if the file had a text of its own.
+__device__ __forceinline__ uint32_t tu_place_in_file(const TuEnv& env, uint32_t off) {
+    const uint32_t s = st_segment(env.text, off);
+    return __ldg(env.text_base + s) + off - __ldg(env.text.d_text + s);
+}
 // Is this typedef or constant declared further on in the file than at `name`? Then it isn't known there yet. Names from
 // shared headers and made-up names have other offsets.
 __device__ __forceinline__ bool tu_declared_later(const TuEnv& env, const char* src, const SymRec& s, const char* name) {
-    return env.any_order && (s.kind == SYM_TYPEDEF || s.kind == SYM_ENUMVAL) && s.name_off < 0x40000000u &&
-           name >= src && name < src + 0x40000000 && src + s.name_off > name;
+    if (!env.any_order || (s.kind != SYM_TYPEDEF && s.kind != SYM_ENUMVAL) || s.name_off >= 0x40000000u || name < src || name >= src + 0x40000000) return false;
+    if (src != env.wave_src) return true; // a function of a shared header looks for a name of the file
+    const uint32_t off = (uint32_t)(name - src);
+    if (off / ST_PART == s.name_off / ST_PART && st_segment(env.text, off) == st_segment(env.text, s.name_off)) return s.name_off > off;
+    return tu_place_in_file(env, s.name_off) > tu_place_in_file(env, off);
 }
 static constexpr int32_t SYM_LATER = -2; // tu_find_sym_ro(): there is one, but not for this place
 

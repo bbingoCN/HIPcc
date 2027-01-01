@@ -14,6 +14,7 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <map>
 #include <thread>
 
 // One warp per function
@@ -328,57 +329,128 @@ __global__ void k_clone_pch_envs(
     }
 }
 
-// Multi-Warp Giant-TU Phase 3A Parallel Read-Only Pre-Scanner (GIANT_W=8 warps per giant TU on all cores)
-__global__ __launch_bounds__(32, 10) void k_decl_prescan_giant(
-    TokenStreamSoA ts,
-    const TuDesc* __restrict__ d_tus,
-    const uint32_t* __restrict__ d_giant_tus,
-    uint32_t n_giant,
-    PreDeclItem* __restrict__ d_pre_items,
-    uint32_t pre_cap,
-    uint32_t* __restrict__ d_pre_cnts)
-{
-    uint32_t g = blockIdx.x / GIANT_W;
-    uint32_t w = blockIdx.x % GIANT_W;
-    if (g >= n_giant) return;
-    uint32_t lane = threadIdx.x;
-    uint32_t tu = d_giant_tus[g];
-    uint32_t t_start = d_tus[tu].tok_start;
-    uint32_t t_count = d_tus[tu].tok_count;
-    uint32_t t_end   = t_start + t_count;
-    uint32_t step = t_count / GIANT_W;
-    uint32_t cs = (w == 0u) ? t_start : find_safe_tu_cut_warp(ts, t_start + w * step, t_start, t_end, lane);
-    uint32_t ce = (w + 1u == GIANT_W) ? t_end : find_safe_tu_cut_warp(ts, t_start + (w + 1u) * step, t_start, t_end, lane);
-    uint32_t cnt = 0u;
-    if (cs < ce) {
-        PreDeclItem* my_out = d_pre_items + (size_t)(g * GIANT_W + w) * pre_cap;
-        run_giant_tu_prescan_warp(ts, cs, ce, my_out, pre_cap, cnt, lane);
+// Finds the declarations of the segments, see SharedText. A part is up to PRE_PART tokens of one segment, for one worker.
+static constexpr uint32_t PRE_PART = 2048u;
+struct PrePart { uint32_t seg, k, n; };
+__global__ void k_count_parts(const TuDesc* __restrict__ d_segs, uint32_t n_segs, uint32_t* __restrict__ d_n) {
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s <= n_segs; s += gridDim.x * blockDim.x) d_n[s] = s < n_segs ? std::max(1u, d_segs[s].tok_count / PRE_PART) : 0u;
+}
+__global__ void k_list_parts(const uint32_t* __restrict__ d_first, uint32_t n_segs, PrePart* __restrict__ d_parts) {
+    for (uint32_t s = blockIdx.x * blockDim.x + threadIdx.x; s < n_segs; s += gridDim.x * blockDim.x) {
+        const uint32_t a = d_first[s], n = d_first[s + 1u] - a;
+        for (uint32_t k = 0u; k < n; k++) d_parts[a + k] = {s, k, n};
     }
-    if (lane == 0) d_pre_cnts[g * GIANT_W + w] = cnt;
+}
+// A declaration has two tokens at least, so half of the number of a part's first token is a place for its list.
+__host__ __device__ __forceinline__ uint32_t pre_part_room(uint32_t first_token, uint32_t part) { return first_token / 2u + part * 4u; }
+__global__ __launch_bounds__(32, 10) void k_decl_prescan(TokenStreamSoA ts, const PrePart* __restrict__ d_parts, uint32_t n_parts, uint32_t* __restrict__ d_next, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_place, uint32_t* __restrict__ d_cnts) {
+    __shared__ uint32_t s_part;
+    const uint32_t lane = threadIdx.x;
+    while (true) {
+        if (lane == 0) s_part = atomicAdd(d_next, 1u);
+        __syncwarp();
+        const uint32_t p = s_part;
+        if (p >= n_parts) return;
+        const PrePart part = d_parts[p];
+        const uint32_t start = ts.shared.d_desc[part.seg].tok_start, count = ts.shared.d_desc[part.seg].tok_count, end = start + count, step = count / part.n;
+        const uint32_t from = part.k == 0u ? start : find_safe_tu_cut_warp(ts, start + part.k * step, start, end, lane);
+        const uint32_t to = part.k + 1u == part.n ? end : find_safe_tu_cut_warp(ts, start + (part.k + 1u) * step, start, end, lane);
+        uint32_t cnt = 0u;
+        const uint32_t place = pre_part_room(from, p);
+        if (from < to) run_giant_tu_prescan_warp(ts, from, to, d_items + place, (to - from) / 2u + 4u, cnt, lane);
+        if (lane == 0) { d_place[p] = place; d_cnts[p] = cnt; }
+        __syncwarp();
+    }
+}
+// Moves the lists together. d_first: the number of the first declaration of each part
+__global__ void k_pack_items(const PreDeclItem* __restrict__ d_items, const uint32_t* __restrict__ d_place, const uint32_t* __restrict__ d_cnts, const uint32_t* __restrict__ d_first, uint32_t n_parts, PreDeclItem* __restrict__ d_out) {
+    for (uint32_t p = blockIdx.x; p < n_parts; p += gridDim.x)
+        for (uint32_t i = threadIdx.x; i < d_cnts[p]; i += blockDim.x) d_out[d_first[p] + i] = d_items[d_place[p] + i];
+}
+// How many declarations each entry of SharedText::d_segs has, and each file
+__global__ void k_count_uses(SharedText st, const uint32_t* __restrict__ d_seg_parts, const uint32_t* __restrict__ d_first, uint32_t* __restrict__ d_n) {
+    for (uint32_t k = blockIdx.x * blockDim.x + threadIdx.x; k <= st.n_uses; k += gridDim.x * blockDim.x) {
+        const uint32_t s = k < st.n_uses ? st.d_segs[k] : 0u;
+        d_n[k] = k < st.n_uses ? d_first[d_seg_parts[s + 1u]] - d_first[d_seg_parts[s]] : 0u;
+    }
+}
+__global__ void k_count_windows(SharedText st, const uint32_t* __restrict__ d_use_first, uint32_t num_tus, uint32_t* __restrict__ d_n) {
+    for (uint32_t t = blockIdx.x * blockDim.x + threadIdx.x; t <= num_tus; t += gridDim.x * blockDim.x)
+        d_n[t] = t < num_tus ? (d_use_first[st.d_tu_segs[t + 1u]] - d_use_first[st.d_tu_segs[t]] + PRE_WINDOW - 1u) / PRE_WINDOW : 0u;
+}
+__global__ void k_list_windows(SharedText st, const uint32_t* __restrict__ d_use_first, const uint32_t* __restrict__ d_file_windows, uint32_t num_tus, uint32_t* __restrict__ d_base, uint32_t* __restrict__ d_cnts, uint32_t* __restrict__ d_file_of) {
+    for (uint32_t t = blockIdx.x; t < num_tus; t += gridDim.x) {
+        const uint32_t first = d_use_first[st.d_tu_segs[t]], n = d_use_first[st.d_tu_segs[t + 1u]] - first, w0 = d_file_windows[t], w1 = d_file_windows[t + 1u];
+        for (uint32_t w = w0 + threadIdx.x; w < w1; w += blockDim.x) {
+            const uint32_t at = (w - w0) * PRE_WINDOW;
+            d_base[w] = first + at; d_cnts[w] = std::min(PRE_WINDOW, n - at); d_file_of[w] = t;
+        }
+    }
+}
+// Writes the declarations of all files, each with its number in the file, and counts the kinds that need room elsewhere:
+// d_kinds[0] functions, [1] structs, [2] variables.
+__global__ __launch_bounds__(PRE_WINDOW) void k_file_items(SharedText st, const uint32_t* __restrict__ d_seg_parts, const uint32_t* __restrict__ d_first, const PreDeclItem* __restrict__ d_packed, const uint32_t* __restrict__ d_use_first,
+                                                           const uint32_t* __restrict__ d_base, const uint32_t* __restrict__ d_cnts, const uint32_t* __restrict__ d_file_of, uint32_t n_windows, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_kinds) {
+    __shared__ uint32_t s_use, s_kinds[3];
+    const uint32_t lane = threadIdx.x;
+    for (uint32_t w = blockIdx.x; w < n_windows; w += gridDim.x) {
+        const uint32_t base = d_base[w], n = d_cnts[w], file = d_file_of[w], uses = st.d_tu_segs[file], end = st.d_tu_segs[file + 1u];
+        if (lane == 0) { // the last use that begins at or before the first declaration
+            uint32_t lo = uses, hi = end;
+            while (hi - lo > 1u) { const uint32_t mid = (lo + hi) / 2u; if (d_use_first[mid] <= base) lo = mid; else hi = mid; }
+            s_use = lo;
+            s_kinds[0] = s_kinds[1] = s_kinds[2] = 0u;
+        }
+        __syncthreads();
+        if (lane < n) {
+            const uint32_t at = base + lane;
+            uint32_t lo = s_use, hi = lo + 1u;
+            for (uint32_t step = 1u; hi < end && d_use_first[hi] <= at; step *= 2u) { lo = hi; hi = std::min(hi + step, end); }
+            while (hi - lo > 1u) { const uint32_t mid = (lo + hi) / 2u; if (d_use_first[mid] <= at) lo = mid; else hi = mid; }
+            PreDeclItem it = d_packed[d_first[d_seg_parts[st.d_segs[lo]]] + at - d_use_first[lo]];
+            it.order = at - d_use_first[uses];
+            d_items[at] = it;
+            const uint32_t kind = it.meta >> 24;
+            if (kind == PRE_FUNC || kind == PRE_EXTERN_TYPEOF || kind == PRE_ADDRESSABLE) atomicAdd(&s_kinds[0], 1u);
+            else if (kind == PRE_STRUCT) atomicAdd(&s_kinds[1], 1u);
+            else if (kind == PRE_VAR) atomicAdd(&s_kinds[2], 1u);
+        }
+        __syncthreads();
+        if (lane < 3u && s_kinds[lane]) atomicAdd(&d_kinds[lane], s_kinds[lane]);
+        __syncthreads();
+    }
 }
 
-// The lengths of all asm texts outside of functions in the large files, see measure_top_asm(). d_most: the most room in a file
-__global__ void k_top_asm_measure(TokenStreamSoA ts, uint32_t n_giant, PreDeclItem* __restrict__ d_pre_items, uint32_t pre_cap, const uint32_t* __restrict__ d_pre_cnts, uint32_t* __restrict__ d_room, uint32_t* __restrict__ d_most) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W;
-    if (g >= n_giant) return;
-    PreDeclItem* items = d_pre_items + (size_t)chunk * pre_cap;
+// The declarations of all files of a batch. A window is up to PRE_WINDOW of one file.
+struct FileItems {
+    uint32_t n_items, n_windows, kinds[3], asm_room; // kinds: see k_file_items(). asm_room: the most room that the asm texts outside of functions need in a file
+    PreDeclItem* items;
+    uint32_t *base, *cnts, *file_of; // of each window: its first declaration, how many, the file
+    uint32_t* file_windows;          // [files + 1]: the first window of each file
+};
+
+// The lengths of all asm texts outside of functions, see measure_top_asm(). d_most: the most room in a file
+__global__ void k_top_asm_measure(TokenStreamSoA ts, FileItems f, uint32_t* __restrict__ d_room, uint32_t* __restrict__ d_most) {
+    const uint32_t w = blockIdx.x;
+    if (w >= f.n_windows) return;
+    PreDeclItem* items = f.items + f.base[w];
     uint32_t room = 0u;
-    for (uint32_t i = threadIdx.x; i < d_pre_cnts[chunk]; i += blockDim.x) if (items[i].meta >> 24 == PRE_TOP_ASM) room += measure_top_asm(ts, items[i]);
-    if (room) atomicMax(d_most, atomicAdd(&d_room[g], room) + room);
+    for (uint32_t i = threadIdx.x; i < f.cnts[w]; i += blockDim.x) if (items[i].meta >> 24 == PRE_TOP_ASM) room += measure_top_asm(ts, items[i]);
+    if (room) atomicMax(d_most, atomicAdd(&d_room[f.file_of[w]], room) + room);
 }
 
 // Writes these texts to the places that k_decl_pass has given them.
-__global__ void k_top_asm_copy(TokenStreamSoA ts, const uint32_t* __restrict__ d_giant_tus, uint32_t n_giant, const PreDeclItem* __restrict__ d_pre_items, uint32_t pre_cap, const uint32_t* __restrict__ d_pre_cnts, const TuEnv* __restrict__ d_envs) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W;
-    if (g >= n_giant) return;
-    char* text = d_envs[d_giant_tus[g]].asm_text;
-    const PreDeclItem* items = d_pre_items + (size_t)chunk * pre_cap;
-    for (uint32_t i = threadIdx.x; i < d_pre_cnts[chunk]; i += blockDim.x) {
+__global__ void k_top_asm_copy(TokenStreamSoA ts, FileItems f, const TuEnv* __restrict__ d_envs) {
+    const uint32_t w = blockIdx.x;
+    if (w >= f.n_windows) return;
+    char* text = d_envs[f.file_of[w]].asm_text;
+    const PreDeclItem* items = f.items + f.base[w];
+    for (uint32_t i = threadIdx.x; i < f.cnts[w]; i += blockDim.x) {
         const PreDeclItem& it = items[i];
         if (it.meta >> 24 != PRE_TOP_ASM || !(it.meta & TOP_ASM_COPY)) continue;
-        uint32_t w = it.extra;
-        for (uint32_t t = it.aux0; t < it.aux1; t++) w += decode_asm_str(ts, t, text + w);
-        text[w] = '\n';
+        uint32_t p = it.extra;
+        for (uint32_t t = it.aux0; t < it.aux1; t++) p += decode_asm_str(ts, t, text + p);
+        text[p] = '\n';
     }
 }
 
@@ -405,9 +477,7 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
     DeferredGlobalInit* __restrict__ d_def_inits = nullptr,
     uint32_t* __restrict__ d_def_init_cnt = nullptr,
     uint32_t max_def_inits = 0,
-    const int32_t* __restrict__ d_tu_giant_idx = nullptr,
-    PreDeclItem* __restrict__ d_pre_items = nullptr,
-    const uint32_t* __restrict__ d_pre_cnts = nullptr)
+    FileItems files = {})
 {
     __shared__ DeclHotCache s_hot;
     __shared__ WarpDeclSmem s_ws;
@@ -433,9 +503,6 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
             init_jobs = d_tu_func_counts[tu];
             cnt = init_jobs;
         }
-        int32_t gidx = (d_tu_giant_idx && d_pre_items && d_pre_cnts) ? d_tu_giant_idx[tu] : -1;
-        PreDeclItem* my_pre = (gidx >= 0) ? (d_pre_items + (size_t)gidx * GIANT_W * pre_per_chunk(num_tus)) : nullptr;
-        const uint32_t*    my_pc  = (gidx >= 0) ? (d_pre_cnts  + (size_t)gidx * GIANT_W) : nullptr;
         uint32_t stats3a[3] = {0u, 0u, 0u};
         run_tu_decl_pass_dev_warp(
             ts, d_tus[tu], d_envs[tu], d_raw_jobs + (size_t)tu * max_jobs_per_tu,
@@ -443,7 +510,7 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
             d_deferred, d_deferred_cnt, max_deferred,
             d_def_structs, d_def_struct_cnt, max_def_structs,
             d_def_inits, d_def_init_cnt, max_def_inits,
-            d_trace ? stats3a : nullptr, my_pre, my_pc, pre_per_chunk(num_tus));
+            d_trace ? stats3a : nullptr, files.items, files.base, files.cnts, files.file_windows[tu], files.file_windows[tu + 1u]);
         if (lane == 0) {
             d_envs[tu].hot_cache = nullptr;
             d_tu_func_counts[tu] = cnt;
@@ -962,7 +1029,7 @@ __global__ void k_unplaced_keys(const DeferredGlobalInit* __restrict__ d_inits, 
     const uint32_t i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= n) return;
     const DeferredGlobalInit& di = d_inits[i];
-    d_keys[i] = di.pad[0] == INIT_PLACE ? (uint64_t)di.tu_id << 32 | d_envs[di.tu_id].syms[di.sid].name_off : NOT_UNPLACED;
+    d_keys[i] = di.pad[0] == INIT_PLACE ? (uint64_t)di.tu_id << 32 | di.order : NOT_UNPLACED;
     d_vals[i] = i;
 }
 __global__ void k_place_vars(TokenStreamSoA ts, DeferredGlobalInit* __restrict__ d_inits, TuEnv* __restrict__ d_envs, uint32_t num_tus, const uint64_t* __restrict__ d_keys, const uint32_t* __restrict__ d_order, uint32_t n) {
@@ -1024,6 +1091,41 @@ __global__ __launch_bounds__(32, 7) void k_decl_deferred_inits(
             }
         }
         __syncwarp();
+    }
+}
+
+// Writes the characters of the long strings, one worker for each string. Each lane decodes one of its tokens.
+__global__ __launch_bounds__(256) void k_long_strings(TokenStreamSoA ts, uint32_t n) {
+    __shared__ uint32_t s_count[8], s_sum;
+    if (blockIdx.x >= n) return;
+    const uint32_t lane = threadIdx.x;
+    const LongString s = ts.strings->at[blockIdx.x];
+    if (!s.env) return;
+    uint8_t* const data = s.env->data + s.off;
+    const uint32_t cap = s.env->data_cap, room = s.off < cap ? min(s.room, cap - s.off) : 0u;
+    uint32_t done = 0u;
+    for (uint32_t t = s.first; t < s.end && done < room; t += 256u) {
+        const char* text = nullptr;
+        uint32_t last = 0u, count = 0u;
+        if (t + lane < s.end) {
+            text = ts.d_src + __ldg(ts.d_off + t + lane);
+            const uint32_t len = __ldg(ts.d_len + t + lane);
+            last = len ? len - 1u : 0u;
+            for (uint32_t i = 1u; i < last; count++) next_str_char(text, i, last, 1u);
+        }
+        // How many characters come before those of this lane
+        uint32_t before = count;
+        #pragma unroll
+        for (uint32_t d = 1u; d < 32u; d *= 2u) { const uint32_t up = __shfl_up_sync(0xFFFFFFFFu, before, d); if (lane % 32u >= d) before += up; }
+        if (lane % 32u == 31u) s_count[lane / 32u] = before;
+        __syncthreads();
+        before += done - count;
+        for (uint32_t w = 0u; w < lane / 32u; w++) before += s_count[w];
+        if (lane == 0u) { uint32_t all = 0u; for (uint32_t w = 0u; w < 8u; w++) all += s_count[w]; s_sum = all; }
+        __syncthreads();
+        done += s_sum;
+        for (uint32_t i = 1u; i < last && before < room; before++) data[before] = (uint8_t)next_str_char(text, i, last, 1u);
+        __syncthreads();
     }
 }
 
@@ -4880,7 +4982,7 @@ struct BackendPool {
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
-    DevBuf top_asm_room, giant_tus, tu_giant_idx, pre_items, pre_cnts, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals;
+    DevBuf top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
@@ -4907,7 +5009,7 @@ struct BackendPool {
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
-        top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals}) b->release(); giant_tus.release(); tu_giant_idx.release(); pre_items.release(); pre_cnts.release();
+        top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -5043,17 +5145,12 @@ static void layout_all_deferred_structs(
     }
 }
 
-// Declares most names of the large files, see gpu_decl_any_order.hpp. r: without the tables that only this needs
-static void declare_in_any_order(BackendPool& P, AoRun r, uint32_t workers, uint32_t& items, uint32_t& rounds) {
-    const uint32_t chunks = r.n_files * GIANT_W;
-    std::vector<uint32_t> base(chunks + 1u, 0u);
-    HIP_CHECK(hipMemcpy(base.data() + 1, r.cnts, sizeof(uint32_t) * chunks, hipMemcpyDeviceToHost));
-    for (uint32_t c = 0; c < chunks; c++) base[c + 1u] += base[c];
-    items = base[chunks];
+// Declares most names of the files, see gpu_decl_any_order.hpp. r: without the tables that only this needs
+static void declare_in_any_order(BackendPool& P, AoRun r, const FileItems& f, uint32_t workers, uint32_t& items, uint32_t& rounds) {
+    const uint32_t chunks = r.n_chunks = f.n_windows;
+    items = f.n_items;
+    r.items = f.items; r.base = f.base; r.cnts = f.cnts; r.file_of = f.file_of; r.file_chunks = f.file_windows;
     if (!items) return;
-    uint32_t* d_base = P.ao_base.ensure<uint32_t>(chunks + 1u);
-    HIP_CHECK(hipMemcpy(d_base, base.data(), sizeof(uint32_t) * (chunks + 1u), hipMemcpyHostToDevice));
-    r.base     = d_base;
     r.info     = P.ao_info.ensure<AoItem>(items);
     r.names    = P.ao_names.ensure<AoName>((size_t)items * 2u);
     r.heads    = P.ao_heads.ensure<int32_t>((size_t)r.n_files * 2u * AO_HEADS);
@@ -5086,37 +5183,61 @@ static void declare_in_any_order(BackendPool& P, AoRun r, uint32_t workers, uint
     k_ao_settle<<<settle, 64>>>(r, 1u);
 }
 
-// What k_decl_prescan_giant finds in the files: the numbers of the files, the place of each file in that list or -1, and the
-// declarations with their number for each chunk.
-struct Prescan {
-    uint32_t n = 0u, cap = 0u, asm_room = 0u; // asm_room: the most room that the asm texts outside of functions need in a file
-    uint32_t* files = nullptr;
-    int32_t*  index = nullptr;
-    PreDeclItem* items = nullptr;
-    uint32_t* cnts = nullptr;
-};
-static Prescan prepare_prescan(BackendPool& P, const std::vector<uint32_t>& files, uint32_t num_tus) {
-    Prescan p;
-    p.n = (uint32_t)files.size();
-    if (!p.n) return p;
-    std::vector<int32_t> index(num_tus, -1);
-    for (uint32_t g = 0; g < p.n; g++) index[files[g]] = (int32_t)g;
-    p.cap   = pre_per_chunk(num_tus);
-    p.files = P.giant_tus.ensure<uint32_t>(p.n);
-    p.index = P.tu_giant_idx.ensure<int32_t>(num_tus);
-    p.items = P.pre_items.ensure<PreDeclItem>((size_t)p.n * GIANT_W * p.cap);
-    p.cnts  = P.pre_cnts.ensure<uint32_t>(p.n * GIANT_W);
-    HIP_CHECK(hipMemcpy(p.files, files.data(), sizeof(uint32_t) * p.n, hipMemcpyHostToDevice));
-    HIP_CHECK(hipMemcpy(p.index, index.data(), sizeof(int32_t) * num_tus, hipMemcpyHostToDevice));
-    return p;
-}
-static void run_prescan(BackendPool& P, Prescan& p, const TokenStreamSoA& ts, const TuDesc* d_tus) {
-    if (!p.n) return;
-    k_decl_prescan_giant<<<p.n * GIANT_W, 32>>>(ts, d_tus, p.files, p.n, p.items, p.cap, p.cnts);
-    uint32_t* d_room = P.top_asm_room.ensure<uint32_t>(p.n + 1u);
-    HIP_CHECK(hipMemsetAsync(d_room, 0, sizeof(uint32_t) * (p.n + 1u)));
-    k_top_asm_measure<<<p.n * GIANT_W, 256>>>(ts, p.n, p.items, p.cap, p.cnts, d_room, d_room + p.n);
-    HIP_CHECK(hipMemcpy(&p.asm_room, d_room + p.n, sizeof(uint32_t), hipMemcpyDeviceToHost));
+// Finds the declarations of all files. Each different segment of text is looked at once.
+static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uint32_t num_tus) {
+    FileItems f{};
+    const SharedText& st = ts.shared;
+    const uint32_t cores = (uint32_t)gpu_dev_info().sm_count;
+    auto groups = [&](uint32_t n, uint32_t lanes = 256u) { return std::max(1u, std::min(cores * 16u, (n + lanes - 1u) / lanes)); };
+    auto sums = [&](const uint32_t* in, uint32_t* out, uint32_t n) {
+        size_t bytes = 0;
+        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, bytes, in, out, n));
+        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(P.prim_tmp.ensure<uint8_t>(bytes + 16), bytes, in, out, n));
+        uint32_t all = 0;
+        HIP_CHECK(hipMemcpy(&all, out + n - 1u, sizeof(all), hipMemcpyDeviceToHost));
+        return all;
+    };
+    uint32_t* d_next = P.pre_next.ensure<uint32_t>(4);
+    HIP_CHECK(hipMemsetAsync(d_next, 0, 16));
+    uint32_t* d_seg_n = P.pre_seg_n.ensure<uint32_t>(st.n_segs + 1u);
+    uint32_t* d_seg_parts = P.pre_seg_parts.ensure<uint32_t>(st.n_segs + 1u);
+    k_count_parts<<<groups(st.n_segs + 1u), 256>>>(st.d_desc, st.n_segs, d_seg_n);
+    const uint32_t n_parts = sums(d_seg_n, d_seg_parts, st.n_segs + 1u);
+    PrePart* d_parts = P.pre_parts.ensure<PrePart>(n_parts + 1u);
+    uint32_t* d_place = P.pre_place.ensure<uint32_t>(n_parts + 1u);
+    uint32_t* d_cnts = P.pre_part_n.ensure<uint32_t>(n_parts + 1u);
+    uint32_t* d_first = P.pre_part_first.ensure<uint32_t>(n_parts + 1u);
+    PreDeclItem* d_raw = P.pre_raw.ensure<PreDeclItem>((size_t)pre_part_room(ts.total_tokens, n_parts) + 8u);
+    HIP_CHECK(hipMemsetAsync(d_cnts + n_parts, 0, sizeof(uint32_t)));
+    if (n_parts) {
+        k_list_parts<<<groups(st.n_segs), 256>>>(d_seg_parts, st.n_segs, d_parts);
+        k_decl_prescan<<<std::min(n_parts, cores * 10u), 32>>>(ts, d_parts, n_parts, d_next, d_raw, d_place, d_cnts);
+    }
+    const uint32_t different = sums(d_cnts, d_first, n_parts + 1u);
+    PreDeclItem* d_packed = P.pre_packed.ensure<PreDeclItem>(different + 1u);
+    if (different) k_pack_items<<<std::min(n_parts, cores * 32u), 32>>>(d_raw, d_place, d_cnts, d_first, n_parts, d_packed);
+
+    uint32_t* d_use_n = P.pre_use_n.ensure<uint32_t>(st.n_uses + 1u);
+    uint32_t* d_use_first = P.pre_use_first.ensure<uint32_t>(st.n_uses + 1u);
+    k_count_uses<<<groups(st.n_uses + 1u), 256>>>(st, d_seg_parts, d_first, d_use_n);
+    f.n_items = sums(d_use_n, d_use_first, st.n_uses + 1u);
+    uint32_t* d_win_n = P.pre_win_n.ensure<uint32_t>(num_tus + 1u);
+    f.file_windows = P.pre_file_windows.ensure<uint32_t>(num_tus + 1u);
+    k_count_windows<<<groups(num_tus + 1u), 256>>>(st, d_use_first, num_tus, d_win_n);
+    f.n_windows = sums(d_win_n, f.file_windows, num_tus + 1u);
+    f.items   = P.pre_items.ensure<PreDeclItem>(f.n_items + 1u);
+    f.base    = P.ao_base.ensure<uint32_t>(f.n_windows + 1u);
+    f.cnts    = P.pre_cnts.ensure<uint32_t>(f.n_windows + 1u);
+    f.file_of = P.pre_file_of.ensure<uint32_t>(f.n_windows + 1u);
+    if (!f.n_items) return f;
+    k_list_windows<<<std::min(num_tus, cores * 16u), 64>>>(st, d_use_first, f.file_windows, num_tus, f.base, f.cnts, f.file_of);
+    k_file_items<<<std::min(f.n_windows, cores * 8u), PRE_WINDOW>>>(st, d_seg_parts, d_first, d_packed, d_use_first, f.base, f.cnts, f.file_of, f.n_windows, f.items, d_next + 1);
+    uint32_t* d_room = P.top_asm_room.ensure<uint32_t>(num_tus + 1u);
+    HIP_CHECK(hipMemsetAsync(d_room, 0, sizeof(uint32_t) * (num_tus + 1u)));
+    k_top_asm_measure<<<f.n_windows, 256>>>(ts, f, d_room, d_room + num_tus);
+    HIP_CHECK(hipMemcpy(&f.asm_room, d_room + num_tus, sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(f.kinds, d_next + 1, sizeof(f.kinds), hipMemcpyDeviceToHost));
+    return f;
 }
 
 // Places the variables that are only noted so far, see INIT_PLACE. n: all records in d_inits
@@ -5161,7 +5282,7 @@ static uint32_t build_multi_pch_once(
 
     // Single-slab VRAM allocation for ALL K PCH TuEnvs (per-PCH token average + compact K>=8 sizing!)
     auto ta0 = std::chrono::high_resolution_clock::now();
-    uint32_t avg_pch_toks = out_pch.pch_ts.total_tokens / (K ? K : 1u);
+    uint32_t avg_pch_toks = out_pch.pch_ts.file_tokens / (K ? K : 1u);
     bool small_pch = (avg_pch_toks < 60000u);
     bool wide_pch  = (!small_pch && K >= 8u);
     static ScaleMemory sizes;
@@ -5243,6 +5364,8 @@ static uint32_t build_multi_pch_once(
         e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
         e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
         e.wave_src        = out_pch.pch_ts.d_src;
+        e.text            = out_pch.pch_ts.shared;
+        e.text_base       = e.text.d_base + (size_t)k * e.text.n_segs;
         e.pch_src         = nullptr; // names are marked at the end, by k_tag_pch_env_offsets
     }
     HIP_CHECK(hipMemcpy(out_pch.d_pch_envs, hp.data(), sizeof(TuEnv) * K, hipMemcpyHostToDevice));
@@ -5253,11 +5376,11 @@ static uint32_t build_multi_pch_once(
     uint32_t p_scr_cnt  = (K > p_struct_w) ? K : p_struct_w;
     DeclScratch* d_dscr = P.decl_scratches.ensure<DeclScratch>(p_scr_cnt);
     uint32_t* d_next = P.bumps.ensure<uint32_t>(24); // [8]=tu_next, [9]=def_func_cnt, [10]=def_struct_cnt, [16]=def_struct_next, [17]=def_init_cnt, [18]=def_init_next
-    uint32_t max_pch_def = (out_pch.pch_ts.total_tokens / 8u) + 8192u;
+    uint32_t max_pch_def = (out_pch.pch_ts.file_tokens / 8u) + 8192u;
     if (max_pch_def > 512u * 1024u) max_pch_def = 512u * 1024u;
     max_pch_def *= scale.mul[TBL_DECLS];
     DeferredFuncDecl* d_pch_def = P.deferred_decls.ensure<DeferredFuncDecl>(max_pch_def);
-    uint32_t max_pch_dstr = (out_pch.pch_ts.total_tokens / 16u) + 4096u;
+    uint32_t max_pch_dstr = (out_pch.pch_ts.file_tokens / 16u) + 4096u;
     if (max_pch_dstr > 131072u) max_pch_dstr = 131072u;
     DeferredStructDef* d_pch_dstr = P.deferred_structs.ensure<DeferredStructDef>(max_pch_dstr);
     uint32_t max_pch_dinit = 32768u;
@@ -5271,26 +5394,22 @@ static uint32_t build_multi_pch_once(
         HIP_CHECK(hipEventCreate(&pe2)); HIP_CHECK(hipEventCreate(&pe3));
         HIP_CHECK(hipEventRecord(pe0));
     }
-    std::vector<uint32_t> all_headers(K);
-    for (uint32_t k = 0; k < K; k++) all_headers[k] = k;
-    Prescan pre = prepare_prescan(P, all_headers, K);
-    run_prescan(P, pre, out_pch.pch_ts, d_ptus);
+    const FileItems pre = find_declarations(P, out_pch.pch_ts, K);
     AoRun any{};
-    any.ts = out_pch.pch_ts; any.tus = d_ptus; any.files = pre.files; any.n_files = K;
-    any.items = pre.items; any.cap = pre.cap; any.cnts = pre.cnts; any.envs = (TuEnv*)out_pch.d_pch_envs;
+    any.ts = out_pch.pch_ts; any.n_files = K; any.envs = (TuEnv*)out_pch.d_pch_envs;
     any.jobs = (FuncJob*)out_pch.d_pch_raw_jobs; any.max_jobs = P_JOBS; any.num_jobs = out_pch.d_pch_fcnt;
     any.funcs = d_pch_def; any.num_funcs = d_next + 9; any.max_funcs = max_pch_def;
     any.structs = d_pch_dstr; any.num_structs = d_next + 10; any.max_structs = max_pch_dstr;
     any.inits = d_pch_dinit; any.num_inits = d_next + 17; any.max_inits = max_pch_dinit;
     uint32_t any_items = 0u, any_rounds = 0u;
-    declare_in_any_order(P, any, sm_cnt_p * 6u, any_items, any_rounds);
+    declare_in_any_order(P, any, pre, sm_cnt_p * 6u, any_items, any_rounds);
     k_decl_pass<<<K, 32>>>(
         out_pch.pch_ts, d_ptus, nullptr, K, d_next + 8,
         (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, P_JOBS,
         out_pch.d_pch_fcnt, d_dscr, d_pch_def, d_next + 9, max_pch_def,
         d_pch_dstr, d_next + 10, max_pch_dstr, nullptr,
-        d_pch_dinit, d_next + 17, max_pch_dinit, pre.index, pre.items, pre.cnts);
-    if (pre.asm_room) k_top_asm_copy<<<K * GIANT_W, 256>>>(out_pch.pch_ts, pre.files, K, pre.items, pre.cap, pre.cnts, (TuEnv*)out_pch.d_pch_envs);
+        d_pch_dinit, d_next + 17, max_pch_dinit, pre);
+    if (pre.asm_room) k_top_asm_copy<<<pre.n_windows, 256>>>(out_pch.pch_ts, pre, (TuEnv*)out_pch.d_pch_envs);
     if (tr_p) HIP_CHECK(hipEventRecord(pe1));
     // Phase 3B-Struct: Zero-divergence 1-thread-per-block field parse + iterative SysV AMD64 layout on all cores
     k_decl_deferred_structs<<<p_struct_w, 1>>>(
@@ -5299,7 +5418,7 @@ static uint32_t build_multi_pch_once(
     uint32_t p_passes = 0u, p_rem = 0u; // only the per-file trace reports these
     layout_all_deferred_structs(P, out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, d_dscr, p_scr_cnt,
                                 d_next + 20, sm_cnt_p * 2u, sm_cnt_p, p_passes, p_rem);
-    k_ao_size_arrays<<<K * 8u, 64>>>(pre.files, K, (TuEnv*)out_pch.d_pch_envs);
+    k_ao_size_arrays<<<K * 8u, 64>>>(K, (TuEnv*)out_pch.d_pch_envs);
     uint32_t noted = 0u;
     HIP_CHECK(hipMemcpy(&noted, d_next + 17, sizeof(noted), hipMemcpyDeviceToHost));
     place_noted_vars(P, out_pch.pch_ts, d_pch_dinit, std::min(noted, max_pch_dinit), (TuEnv*)out_pch.d_pch_envs, K);
@@ -5350,7 +5469,7 @@ static uint32_t build_multi_pch_once(
     out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
     if (getenv("HIP_CC_TRACE")) {
         fprintf(stderr, "[TRACE-PCH] Built %u PCHs in %.2fms (fe=%.2fms, decl=%.2fms, pch_toks=%u, pch_src=%.2fMB, max_syms=%u)\n",
-                K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.total_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
+                K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.file_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
         fflush(stderr);
     }
     if (!full) sizes.keep(kind, K, scale);
@@ -5544,9 +5663,9 @@ static uint32_t run_backend_once(
     TokenStreamSoA pch_ts{};
     if (use_pch) pch_ts = pch->pch_ts;
 
-    uint32_t avg_tok = ts.total_tokens / (num_tus ? num_tus : 1);
-    bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.total_tokens > 200000);
-    bool single_giant = (num_tus <= 8 && ts.total_tokens > 200000);
+    const uint32_t avg_tok = (uint32_t)(ts.file_tokens / (num_tus ? num_tus : 1)); // as if each file had its own
+    bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.file_tokens > 200000);
+    bool single_giant = (num_tus <= 8 && ts.file_tokens > 200000);
     static ScaleMemory sizes;
     const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (heavy_tu && num_tus >= 32u ? 4u : 0u);
     if (first) scale = sizes.start(kind, num_tus);
@@ -5610,6 +5729,8 @@ static uint32_t run_backend_once(
         e.cdata_items     = d_all_cdata   + (size_t)t * cdata_cap; e.max_cdata_items = cdata_cap;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
         e.wave_src        = ts.d_src;
+        e.text            = ts.shared;
+        e.text_base       = ts.shared.d_base + (size_t)t * ts.shared.n_segs;
         e.pch_src         = pch_ts.d_src;
         e.stack_bytes     = GPU_STACK_BYTES * scale.mul[TBL_STACK];
     }
@@ -5626,32 +5747,21 @@ static uint32_t run_backend_once(
     uint32_t     struct_workers   = sm_cnt * 16u; // 16 blocks/SM on all cores
     uint32_t     scr_cnt          = (decl_workers > struct_workers) ? decl_workers : struct_workers;
     DeclScratch* d_decl_scratches = P.decl_scratches.ensure<DeclScratch>(scr_cnt);
-    uint32_t     max_deferred     = (ts.total_tokens / 12u) + num_tus * 32u + 8192u;
-    if (max_deferred > 4000000u) max_deferred = 4000000u;
+    const FileItems files = find_declarations(P, ts, num_tus);
+    uint32_t     max_deferred     = files.kinds[0] + num_tus * 512u + 8192u; // and what isn't as plain
     max_deferred *= scale.mul[TBL_DECLS];
     DeferredFuncDecl* d_deferred  = P.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
-    uint32_t     max_def_structs  = (ts.total_tokens / 16u) + num_tus * 16u + 4096u;
-    if (max_def_structs > 1000000u) max_def_structs = 1000000u;
+    uint32_t     max_def_structs  = files.kinds[1] + num_tus * 256u + 4096u;
     DeferredStructDef* d_def_structs = P.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
-    uint32_t     max_def_inits    = num_tus * 1024u + 16384u;
-    if (max_def_inits > 262144u) max_def_inits = 262144u;
+    uint32_t     max_def_inits    = files.kinds[2] + num_tus * 1024u + 16384u;
     DeferredGlobalInit* d_def_inits = P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
     uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
     uint32_t*    d_slow_structs   = P.slow_structs.ensure<uint32_t>(max_def_structs);
     HIP_CHECK(hipMemsetAsync(d_fcnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     HIP_CHECK(hipMemsetAsync(d_bumps + 8, 0, sizeof(uint32_t) * 32));
 
-    // LPT order for Decl pass (largest TUs start first across SMs!) + Select Giant TUs for Multi-Warp Pre-Scan!
+    // The files with the most tokens first
     uint32_t* d_tu_order = nullptr;
-    uint32_t  n_giant = 0u;
-    uint32_t* d_giant_tus = nullptr;
-    int32_t*  d_tu_giant_idx = nullptr;
-    PreDeclItem* d_pre_items = nullptr;
-    uint32_t* d_pre_cnts = nullptr;
-    // From this size on, many workers read the declarations of a file. For less, the steps are not worth their fixed cost.
-    uint32_t giant_thresh = 2000u;
-    if (const char* e = getenv("HIP_CC_LARGE_FILE")) giant_thresh = (uint32_t)atoi(e); // to test tiny programs both ways
-    std::vector<uint32_t> h_giant_tus;
     if (num_tus > 1) {
         uint32_t* d_tk_in  = P.keys_in.ensure<uint32_t>(num_tus);
         uint32_t* d_tk_out = P.keys_out.ensure<uint32_t>(num_tus);
@@ -5663,20 +5773,7 @@ static uint32_t run_backend_once(
         void* dt = P.prim_tmp.ensure<uint8_t>(tb_ds + 16);
         HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(dt, tb_ds, d_tk_in, d_tk_out, d_tv_in, d_tv_out, num_tus));
         d_tu_order = d_tv_out;
-        uint32_t top_n = (num_tus < MAX_GIANT_TUS) ? num_tus : MAX_GIANT_TUS;
-        uint32_t h_top_toks[MAX_GIANT_TUS], h_top_tus[MAX_GIANT_TUS];
-        HIP_CHECK(hipMemcpy(h_top_toks, d_tk_out, sizeof(uint32_t) * top_n, hipMemcpyDeviceToHost));
-        HIP_CHECK(hipMemcpy(h_top_tus,  d_tv_out, sizeof(uint32_t) * top_n, hipMemcpyDeviceToHost));
-        for (uint32_t i = 0; i < top_n; i++) {
-            if (h_top_toks[i] >= giant_thresh) h_giant_tus.push_back(h_top_tus[i]);
-            else break;
-        }
-    } else if (num_tus == 1 && ts.total_tokens >= giant_thresh) {
-        h_giant_tus.push_back(0u);
     }
-    n_giant = (uint32_t)h_giant_tus.size();
-    Prescan pre = prepare_prescan(P, h_giant_tus, num_tus);
-    d_giant_tus = pre.files; d_tu_giant_idx = pre.index; d_pre_items = pre.items; d_pre_cnts = pre.cnts;
 
     bool tr = (getenv("HIP_CC_TRACE") != nullptr);
     // Start background pinned-host alloc NOW (all PCH + Frontend + BackendPool hipMallocs are DONE -> zero lock contention!)
@@ -5702,44 +5799,61 @@ static uint32_t run_backend_once(
             d_envs, d_raw_jobs, MAX_JOBS_TU, d_fcnt, num_tus);
     }
     if (tr) HIP_CHECK(hipEventRecord(de_cl));
-    uint32_t top_asm_room = 0u;
-    if (n_giant > 0u) {
-        run_prescan(P, pre, ts, d_tus);
-        top_asm_room = pre.asm_room;
-        // Known this early, a table that is too small costs next to nothing. In a large batch, the file is set aside later.
-        if (num_tus <= 8u && top_asm_room > MAX_ASM_TXT_TU) {
-            scale.need[TBL_ASM] = (float)(top_asm_room + top_asm_room / 8u) / (float)MAX_ASM_TXT_TU;
-            return 1u << TBL_ASM;
-        }
+    // Known this early, a table that is too small costs next to nothing. In a large batch, the file is set aside later.
+    if (num_tus <= 8u && files.asm_room > MAX_ASM_TXT_TU) {
+        scale.need[TBL_ASM] = (float)(files.asm_room + files.asm_room / 8u) / (float)MAX_ASM_TXT_TU;
+        return 1u << TBL_ASM;
     }
     if (tr) HIP_CHECK(hipEventRecord(de_pre));
-    if (n_giant > 0u && !getenv("HIP_CC_IN_ORDER")) { // to compare the two ways
+    TokenStreamSoA decl_ts = ts;
+    decl_ts.strings = P.long_strings.ensure<LongStrings>(1u);
+    HIP_CHECK(hipMemsetAsync(&decl_ts.strings->n, 0, sizeof(uint32_t)));
+    if (!getenv("HIP_CC_IN_ORDER")) { // to compare the two ways
         AoRun r{};
-        r.ts = ts; r.tus = d_tus; r.files = d_giant_tus; r.n_files = n_giant;
-        r.items = d_pre_items; r.cap = pre_per_chunk(num_tus); r.cnts = d_pre_cnts; r.envs = d_envs;
+        r.ts = ts; r.n_files = num_tus; r.envs = d_envs;
         r.jobs = d_raw_jobs; r.max_jobs = MAX_JOBS_TU; r.num_jobs = d_fcnt;
         r.funcs = d_deferred; r.num_funcs = d_bumps + 9; r.max_funcs = max_deferred;
         r.structs = d_def_structs; r.num_structs = d_bumps + 10; r.max_structs = max_def_structs;
         uint32_t items = 0u, left = 0u, rounds = 0u;
         const auto t0 = std::chrono::high_resolution_clock::now();
         r.inits = d_def_inits; r.num_inits = d_bumps + 17; r.max_inits = max_def_inits;
-        declare_in_any_order(P, r, sm_cnt * 6u, items, rounds);
+        declare_in_any_order(P, r, files, sm_cnt * 6u, items, rounds);
         if (tr && items) {
-            std::vector<uint32_t> n(n_giant * GIANT_W);
-            HIP_CHECK(hipMemcpy(n.data(), d_pre_cnts, sizeof(uint32_t) * n.size(), hipMemcpyDeviceToHost));
+            std::vector<uint32_t> n(files.n_windows), base(files.n_windows), file_of(files.n_windows), per_file(num_tus);
+            HIP_CHECK(hipMemcpy(n.data(), files.cnts, sizeof(uint32_t) * n.size(), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(base.data(), files.base, sizeof(uint32_t) * n.size(), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(file_of.data(), files.file_of, sizeof(uint32_t) * n.size(), hipMemcpyDeviceToHost));
             left = 0u; uint32_t most = 0u;
-            for (uint32_t g = 0; g < n_giant; g++) { uint32_t k = 0u; for (uint32_t c = 0; c < GIANT_W; c++) k += n[g * GIANT_W + c]; left += k; most = std::max(most, k); }
+            for (uint32_t c = 0; c < n.size(); c++) { left += n[c]; most = std::max(most, per_file[file_of[c]] += n[c]); }
+            if (const char* e = getenv("HIP_CC_LEFT")) { // what is left, for HIP_CC_LEFT examples of each kind
+                std::map<std::string, std::pair<uint32_t, std::vector<std::string>>> kinds;
+                std::vector<PreDeclItem> part(PRE_WINDOW);
+                for (uint32_t c = 0; c < n.size(); c++) if (n[c]) {
+                    HIP_CHECK(hipMemcpy(part.data(), files.items + base[c], sizeof(PreDeclItem) * n[c], hipMemcpyDeviceToHost));
+                    for (uint32_t i = 0; i < n[c]; i++) {
+                        const PreDeclItem& it = part[i];
+                        uint32_t at[2] = {}, end = 0;
+                        HIP_CHECK(hipMemcpy(&at[0], ts.d_off + it.start_pos, 4, hipMemcpyDeviceToHost)); HIP_CHECK(hipMemcpy(&end, ts.d_off + std::max(it.end_pos, it.start_pos), 4, hipMemcpyDeviceToHost));
+                        std::string text(std::min<uint32_t>(end > at[0] ? end - at[0] + 1u : 1u, 150u), ' ');
+                        HIP_CHECK(hipMemcpy(&text[0], ts.d_src + at[0], text.size(), hipMemcpyDeviceToHost));
+                        for (char& ch : text) if (ch == '\n') ch = ' ';
+                        auto& k = kinds[std::to_string(it.meta >> 24) + "/" + std::to_string(it.meta >> 16 & 0xFF)];
+                        k.first++; if (k.second.size() < (size_t)atoi(e)) k.second.push_back(text);
+                    }
+                }
+                for (auto& k : kinds) { fprintf(stderr, "[LEFT] kind %s: %u\n", k.first.c_str(), k.second.first); for (auto& t : k.second.second) fprintf(stderr, "    %s\n", t.c_str()); }
+            }
             fprintf(stderr, "[TRACE] in any order: %u of %u declarations in %u rounds, %.2f ms; at most %u are left of one file\n", items - left, items, rounds, std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count(), most);
         }
     }
     k_decl_pass<<<decl_workers, 32>>>(
-        ts, d_tus, d_tu_order, num_tus, d_bumps + 8, d_envs, d_raw_jobs, MAX_JOBS_TU,
+        decl_ts, d_tus, d_tu_order, num_tus, d_bumps + 8, d_envs, d_raw_jobs, MAX_JOBS_TU,
         d_fcnt, d_decl_scratches, d_deferred, d_bumps + 9, max_deferred,
         d_def_structs, d_bumps + 10, max_def_structs,
         tr ? (d_bumps + 24) : nullptr,
         d_def_inits, d_bumps + 17, max_def_inits,
-        d_tu_giant_idx, d_pre_items, d_pre_cnts);
-    if (top_asm_room) k_top_asm_copy<<<n_giant * GIANT_W, 256>>>(ts, d_giant_tus, n_giant, d_pre_items, pre_per_chunk(num_tus), d_pre_cnts, d_envs);
+        files);
+    if (files.asm_room) k_top_asm_copy<<<files.n_windows, 256>>>(ts, files, d_envs);
     if (tr) HIP_CHECK(hipEventRecord(de_3a));
     // Phase 3B-Struct Part 1A (FAST): 32-thread SMEM 12-field zero-divergence parser (256 thr/SM on all cores)
     k_decl_deferred_structs_fast<<<sm_cnt * 8u, 32>>>(
@@ -5768,12 +5882,12 @@ static uint32_t run_backend_once(
         layout_all_deferred_structs(P, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_decl_scratches, scr_cnt,
                                     d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
     }
-    if (n_giant > 0u) k_ao_size_arrays<<<n_giant * 8u, 64>>>(d_giant_tus, n_giant, d_envs);
+    k_ao_size_arrays<<<num_tus * 8u, 64>>>(num_tus, d_envs);
     if (tr) HIP_CHECK(hipEventRecord(de_3s));
     // Phase 3B-Func is now LAZY (runs AFTER BFS on ONLY ~4% live/called functions!)
     if (tr) HIP_CHECK(hipEventRecord(de_3f));
     if (h_ni_pre > 0u) {
-        if (n_giant > 0u) place_noted_vars(P, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
+        place_noted_vars(P, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
         // Multi-warp expansion for giant 2D int-expr arrays (`crc32table_be`) & 1D braced arrays (`avcodec_options`)!
         k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
             ts, d_def_inits, h_ni_pre, d_bumps + 17, max_def_inits, d_envs);
@@ -5794,9 +5908,13 @@ static uint32_t run_backend_once(
         }
         uint32_t init_w = (h_ni_pre < sm_cnt * 6u) ? h_ni_pre : (sm_cnt * 6u);
         k_decl_deferred_inits<<<init_w, 32>>>(
-            ts, d_def_inits, d_init_order, d_bumps + 17, max_def_inits, d_bumps + 18, d_envs,
+            decl_ts, d_def_inits, d_init_order, d_bumps + 17, max_def_inits, d_bumps + 18, d_envs,
             d_deferred, tr ? (d_bumps + 32) : nullptr);
     }
+    uint32_t long_strings = 0u;
+    HIP_CHECK(hipMemcpy(&long_strings, &decl_ts.strings->n, sizeof(uint32_t), hipMemcpyDeviceToHost));
+    long_strings = std::min(long_strings, (uint32_t)LongStrings::MAX);
+    if (long_strings) k_long_strings<<<long_strings, 256>>>(decl_ts, long_strings);
     if (tr) HIP_CHECK(hipEventRecord(de_3i));
     if (out.may_set_aside) {
         HIP_CHECK(hipMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
@@ -5842,8 +5960,8 @@ static uint32_t run_backend_once(
         HIP_CHECK(hipEventElapsedTime(&m3s, de_3a, de_3s));
         HIP_CHECK(hipEventElapsedTime(&m3f, de_3s, de_3f));
         HIP_CHECK(hipEventElapsedTime(&m3i, de_3f, de_3i));
-        fprintf(stderr, "[TRACE] Decl done (%.2fms [cl=%.2f pre=%.2f(g=%u) 3A=%.2f 3Bs=%.2f(n=%u f=%.2f s=%.2f(%u) lay=%.2f(p=%u,r0=%u)) 3Bf=LAZY(raw=%u) 3Bi=%.2f(n=%u)] funcs=%u slow_decl=%uKclk@tu=%u(%u toks,scan=%uK,brk=%u,d=%u))\n",
-                fms, mcl, mpre, n_giant, m3a, m3s, h_n_str_pre, m3sf, m3ss, h_n_slow_str, m3sl, layout_passes, layout_p0_rem, h_n_def_pre, m3i, h_ni_pre, total_funcs, dt[0], dt[1], dt[2], dt[3], dt[4], dt[5]);
+        fprintf(stderr, "[TRACE] Decl done (%.2fms [cl=%.2f pre=%.2f 3A=%.2f 3Bs=%.2f(n=%u f=%.2f s=%.2f(%u) lay=%.2f(p=%u,r0=%u)) 3Bf=LAZY(raw=%u) 3Bi=%.2f(n=%u)] funcs=%u slow_decl=%uKclk@tu=%u(%u toks,scan=%uK,brk=%u,d=%u))\n",
+                fms, mcl, mpre, m3a, m3s, h_n_str_pre, m3sf, m3ss, h_n_slow_str, m3sl, layout_passes, layout_p0_rem, h_n_def_pre, m3i, h_ni_pre, total_funcs, dt[0], dt[1], dt[2], dt[3], dt[4], dt[5]);
         if (h_ni_pre > 0u && it[0] > 0u) {
             char iname[96] = "-";
             if (it[1] < num_tus && it[2] < MAX_SYMS_TU) {

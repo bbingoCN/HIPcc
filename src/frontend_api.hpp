@@ -29,8 +29,8 @@ struct FrontendReport {
 
 // Of the last gpu_run_frontend().
 FrontendReport gpu_frontend_report(const GpuVfs& vfs);
-// "file:line" of an offset in the text that the last gpu_run_frontend() made.
-std::string gpu_frontend_location(const GpuVfs& vfs, const TokenStreamSoA& ts, uint32_t src_off);
+// "file:line" of an offset in the text that the last gpu_run_frontend() made, for file `tu` of the batch.
+std::string gpu_frontend_location(const GpuVfs& vfs, uint32_t tu, uint32_t src_off);
 // Of the last gpu_run_frontend_pchs(); bit k is set if shared header k can't be used.
 uint32_t gpu_frontend_bad_pchs();
 

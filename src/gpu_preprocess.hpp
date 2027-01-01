@@ -185,6 +185,8 @@ struct VfsMacroDef {
     uint8_t  if_kind;        // VmdIfKind
     uint8_t  extra_flags;    // VmdExtraFlags
     uint8_t  _pad_vmd;
+    uint32_t if_bc : 31;         // 1 + where the code for its value in an #if is, or 0 without one
+    uint32_t if_args_apart : 1;  // the parameters are in parentheses there, so that the arguments may be any expression
 };
 
 // Pre-compiled 16-byte #if/#elif bytecode instruction (built ONCE in Pass 0 on all cores)
@@ -206,6 +208,9 @@ enum IfBcOp : uint8_t {
     IBC_TERN_JZ        = 14, // pop cond; if cond==0 -> pc=aux
     IBC_JMP            = 15, // pc=aux
     IBC_HAS            = 16, // __has_include(...) and its relatives: flags = the answer, val/aux/len = the operator's name
+    IBC_CALL           = 17, // ID(...) with its arguments on the stack: val/aux/len = ID, flags = number << 1 | (each is a number, a name or in parentheses)
+    IBC_PARAM          = 18, // the argument number aux of the macro around it
+    IBC_AC             = 19, // _AC(number, suffix) of Linux: flags&1 = the suffix makes it unsigned
 };
 
 struct alignas(16) IfBcInst {
@@ -3992,6 +3997,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
         if (p >= n) break;
 
         unsigned char c = (unsigned char)s[p];
+        if ((c == '+' || c == '-') && p + 1 < n && (unsigned char)s[p + 1] == c) return false; // `++` and `--` are no operators here
         if (expect_val) {
             if (c == '(') {
                 if (osp >= 32) return false;
@@ -4383,165 +4389,20 @@ __device__ __noinline__ bool pp_bc_check_glibc_use(
     return true;
 }
 
-// Outlined cold helper for pp_eval_if_bc: alias-chain & `!IDENT` macro resolution (shrinks pp_eval_if_bc by ~15KB!)
-__device__ __noinline__ bool pp_bc_eval_non_simple_ident_ni(
-    const PpTuState& st, const PpVfsShared& sh, int32_t mid, int64_t& out_v, bool& out_u)
-{
-    const VfsMacroDef* pm = &sh.defs[st.macros[mid].def_id];
-    for (int hop = 0; hop < 2 && pm->num_params < 0 && (pm->extra_flags & VMDX_SINGLE_IDENT); hop++) {
-        const char* ab = sh.text + pm->body_off;
-        uint32_t al = pm->body_len;
-        while (al > 0 && is_space_ch((unsigned char)*ab)) { ab++; al--; }
-        while (al > 0 && is_space_ch((unsigned char)ab[al - 1])) al--;
-        if (al == 0 || !is_ident_start_ch((unsigned char)ab[0])) break;
-        uint32_t q = 1;
-        while (q < al && is_ident_cont_ch((unsigned char)ab[q])) q++;
-        if (q != al) break;
-        uint64_t ah = fnv1a_hash(ab, al);
-        int32_t nmid = pp_bc_lookup_global(st, sh, ab, al, ah);
-        if (nmid < 0) { pm = nullptr; break; }
-        if (nmid == mid) break;
-        mid = nmid;
-        pm = &sh.defs[st.macros[mid].def_id];
-    }
-    if (!pm || pm->num_params >= 0) { out_v = 0; out_u = false; return true; }
-    if (pm->flags & VMD_SIMPLE_INT) {
-        out_v = pm->simple_int_val;
-        out_u = (pm->extra_flags & VMDX_INT_UNSIGNED) != 0;
-        return true;
-    }
-    const char* ab = sh.text + pm->body_off;
-    uint32_t al = pm->body_len;
-    while (al > 0 && is_space_ch((unsigned char)*ab)) { ab++; al--; }
-    while (al > 0 && is_space_ch((unsigned char)ab[al - 1])) al--;
-    // Zero-recursion simple constant-expression evaluator for Linux #if macros like:
-    //   MAX_NUMNODES = (1 << NODES_SHIFT), PAGE_SIZE = (_AC(1,UL) << PAGE_SHIFT),
-    //   SECTIONS_WIDTH = (MAX_PHYSMEM_BITS - SECTION_SIZE_BITS), PAGE_FRAG_CACHE_MAX_SIZE = ...
-    auto eval_simple_atom = [&](const char* s, uint32_t sl, int64_t& av, bool& au, int depth) -> bool {
-        while (sl > 0 && is_space_ch((unsigned char)*s)) { s++; sl--; }
-        while (sl > 0 && is_space_ch((unsigned char)s[sl - 1])) sl--;
-        while (sl >= 2u && s[0] == '(' && s[sl - 1] == ')') {
-            int pd = 0; bool wrap = true;
-            for (uint32_t k = 0; k + 1u < sl; k++) {
-                if (s[k] == '(') pd++;
-                else if (s[k] == ')') { pd--; if (pd == 0) { wrap = false; break; } }
-            }
-            if (!wrap) break;
-            s++; sl -= 2u;
-            while (sl > 0 && is_space_ch((unsigned char)*s)) { s++; sl--; }
-            while (sl > 0 && is_space_ch((unsigned char)s[sl - 1])) sl--;
-        }
-        if (sl == 0) return false;
-        PpIfVal sv{0, false};
-        if (pp_parse_simple_int_lit(s, sl, sv)) { av = sv.val; au = sv.is_u; return true; }
-        // Check Linux _AC(num, UL) (100% verified against active _AC macro definition!)
-        if (sl >= 7u && s[0] == '_' && s[1] == 'A' && s[2] == 'C' && s[3] == '(' && s[sl - 1] == ')') {
-            int32_t acm = pp_bc_lookup_global(st, sh, "_AC", 3u, fnv1a_hash("_AC", 3u));
-            if (acm >= 0) {
-                const VfsMacroDef& amd = sh.defs[st.macros[acm].def_id];
-                if (amd.num_params == 2 && !amd.is_variadic && amd.body_len >= 6u && amd.body_len <= 16u &&
-                    sh.text[amd.body_off] == '_' && sh.text[amd.body_off + 1] == '_' && sh.text[amd.body_off + 2] == 'A' && sh.text[amd.body_off + 3] == 'C') {
-                    uint32_t cpos = 4u;
-                    while (cpos < sl - 1u && s[cpos] != ',') cpos++;
-                    if (cpos < sl - 1u && pp_parse_simple_int_lit(s + 4u, cpos - 4u, sv)) {
-                        av = sv.val; au = sv.is_u;
-                        for (uint32_t q = cpos + 1u; q < sl - 1u; q++) if (s[q] == 'U' || s[q] == 'u') au = true;
-                        return true;
-                    }
-                }
-            }
-            return false;
-        }
-        // Single identifier -> resolve 2 hops of VMDX_SINGLE_IDENT / VMD_SIMPLE_INT (undef => 0!)
-        if (is_ident_start_ch((unsigned char)s[0])) {
-            uint32_t q = 1u;
-            while (q < sl && is_ident_cont_ch((unsigned char)s[q])) q++;
-            if (q == sl) {
-                int32_t cm = pp_bc_lookup_global(st, sh, s, sl, fnv1a_hash(s, sl));
-                if (cm < 0) { av = 0; au = false; return true; }
-                const VfsMacroDef* cmdef = &sh.defs[st.macros[cm].def_id];
-                for (int h = 0; h < 2 && cmdef->num_params < 0 && (cmdef->extra_flags & VMDX_SINGLE_IDENT); h++) {
-                    const char* b2 = sh.text + cmdef->body_off; uint32_t l2 = cmdef->body_len;
-                    while (l2 > 0 && is_space_ch((unsigned char)*b2)) { b2++; l2--; }
-                    while (l2 > 0 && is_space_ch((unsigned char)b2[l2 - 1])) l2--;
-                    int32_t nm = pp_bc_lookup_global(st, sh, b2, l2, fnv1a_hash(b2, l2));
-                    if (nm < 0) { av = 0; au = false; return true; }
-                    if (nm == cm) break;
-                    cm = nm; cmdef = &sh.defs[st.macros[cm].def_id];
-                }
-                if (cmdef->num_params < 0 && (cmdef->flags & VMD_SIMPLE_INT)) {
-                    av = cmdef->simple_int_val; au = (cmdef->extra_flags & VMDX_INT_UNSIGNED) != 0; return true;
-                }
-            }
-        }
-        return false;
-    };
+// The room pp_eval_if_bc works in, in fast memory. A frame is a macro whose value is being worked out.
+struct PpIfStack {
+    static constexpr int VALUES = 32, FRAMES = 12;
+    struct Frame { uint32_t start, pc, def; uint32_t args; }; // start: of its code; args: where its arguments and then its values begin
+    int64_t vals[VALUES];
+    Frame   frames[FRAMES];
+};
 
-    auto eval_simple_bin = [&](const char* s, uint32_t sl, int64_t& rv, bool& ru) -> bool {
-        while (sl > 0 && is_space_ch((unsigned char)*s)) { s++; sl--; }
-        while (sl > 0 && is_space_ch((unsigned char)s[sl - 1])) sl--;
-        while (sl >= 2u && s[0] == '(' && s[sl - 1] == ')') {
-            int pd = 0; bool wrap = true;
-            for (uint32_t k = 0; k + 1u < sl; k++) {
-                if (s[k] == '(') pd++;
-                else if (s[k] == ')') { pd--; if (pd == 0) { wrap = false; break; } }
-            }
-            if (!wrap) break;
-            s++; sl -= 2u;
-            while (sl > 0 && is_space_ch((unsigned char)*s)) { s++; sl--; }
-            while (sl > 0 && is_space_ch((unsigned char)s[sl - 1])) sl--;
-        }
-        if (sl == 0) return false;
-        if (eval_simple_atom(s, sl, rv, ru, 0)) return true;
-        if (sl >= 2u && (s[0] == '!' || s[0] == '~' || s[0] == '-')) {
-            int64_t xv = 0; bool xu = false;
-            if (eval_simple_atom(s + 1u, sl - 1u, xv, xu, 0)) {
-                if (s[0] == '!') { rv = (xv == 0) ? 1 : 0; ru = false; }
-                else if (s[0] == '~') { rv = ~xv; ru = xu; }
-                else { rv = -xv; ru = xu; }
-                return true;
-            }
-        }
-        // Scan for a single top-level binary operator (<<, >>, +, -, *, /, &, |, ^)
-        int pd = 0;
-        int op_pos = -1, op_len = 0, op_cnt = 0;
-        for (uint32_t k = 0; k < sl; k++) {
-            char ch = s[k];
-            if (ch == '(') { pd++; continue; }
-            if (ch == ')') { pd--; if (pd < 0) return false; continue; }
-            if (pd != 0) continue;
-            if (k > 0 && ((ch == '<' && k + 1u < sl && s[k + 1u] == '<') ||
-                          (ch == '>' && k + 1u < sl && s[k + 1u] == '>'))) {
-                op_pos = (int)k; op_len = 2; op_cnt++; k++;
-            } else if (k > 0 && (ch == '+' || ch == '-' || ch == '*' || ch == '/' || ch == '&' || ch == '|' || ch == '^')) {
-                if ((ch == '&' || ch == '|') && k + 1u < sl && s[k + 1u] == ch) return false;
-                if (k + 1u < sl && s[k + 1u] == '=') return false;
-                op_pos = (int)k; op_len = 1; op_cnt++;
-            }
-        }
-        if (op_cnt != 1 || op_pos <= 0 || (uint32_t)(op_pos + op_len) >= sl) return false;
-        int64_t lv = 0, rval = 0; bool lu = false, ru2 = false;
-        if (!eval_simple_atom(s, (uint32_t)op_pos, lv, lu, 0)) return false;
-        if (!eval_simple_atom(s + op_pos + op_len, sl - (uint32_t)(op_pos + op_len), rval, ru2, 0)) return false;
-        ru = lu || ru2;
-        char c0 = s[op_pos];
-        if (op_len == 2) {
-            if (c0 == '<') rv = (int64_t)((uint64_t)lv << ((uint32_t)rval & 63u));
-            else rv = ru ? (int64_t)((uint64_t)lv >> ((uint32_t)rval & 63u)) : (lv >> ((uint32_t)rval & 63u));
-        } else {
-            if (c0 == '+') rv = lv + rval;
-            else if (c0 == '-') rv = lv - rval;
-            else if (c0 == '*') rv = lv * rval;
-            else if (c0 == '/') { if (rval == 0) return false; rv = ru ? (int64_t)((uint64_t)lv / (uint64_t)rval) : (lv / rval); }
-            else if (c0 == '&') rv = lv & rval;
-            else if (c0 == '|') rv = lv | rval;
-            else rv = lv ^ rval;
-        }
-        return true;
-    };
-
-    if (eval_simple_bin(ab, al, out_v, out_u)) return true;
-    return false;
+// Does `_AC(number, suffix)` have its usual meaning, `number ## suffix`?
+__device__ __noinline__ bool pp_bc_plain_ac(const PpTuState& st, const PpVfsShared& sh) {
+    const int32_t mid = pp_bc_lookup_global(st, sh, "_AC", 3u, fnv1a_hash("_AC", 3u));
+    if (mid < 0) return false;
+    const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
+    return m.num_params == 2 && !m.is_variadic && m.body_len >= 6u && m.body_len <= 16u && dev_streq_cstr(sh.text + m.body_off, 4u, "__AC");
 }
 
 // Outlined cold helper for pp_eval_if_bc: IS_ENABLED/IS_BUILTIN/IS_MODULE/IS_REACHABLE (shrinks pp_eval_if_bc by ~15KB!)
@@ -4590,42 +4451,84 @@ __device__ __noinline__ bool pp_bc_eval_kcfg_ni(
 // Ultra-fast Pre-Compiled #if/#elif Bytecode VM (compact small enough for the instruction cache)
 // Are the operands in bc[pc, end), which are skipped, there once macros are expanded?
 __device__ __noinline__ bool pp_bc_skipped_ok_ni(const PpTuState& st, const PpVfsShared& sh, const char* vfs_data, const IfBcInst* bc, uint32_t pc, uint32_t end) {
-    for (; pc < end; pc++) {
-        const IfBcInst inst = bc[pc];
-        if (inst.op == IBC_CALL_KCFG) pc++; // its second word is a hash
-        if (inst.op != IBC_PUSH_IDENT && inst.op != IBC_CALL_UNDEF_CHK) continue;
-        const int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
-        if (mid < 0) { if (inst.op == IBC_CALL_UNDEF_CHK) return false; continue; }
-        const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
-        if (m.num_params < 0 && (inst.op == IBC_CALL_UNDEF_CHK || !(m.flags & VMD_SIMPLE_INT))) return false;
+    static constexpr uint32_t MOST = 16u;
+    uint32_t macros[MOST], n = 0u; // the ones in there, whose code is looked at, too
+    for (uint32_t c = 0u;; c++) {
+        for (; pc < end; pc++) {
+            const IfBcInst inst = bc[pc];
+            if (inst.op == IBC_END) break;
+            if (inst.op == IBC_CALL_KCFG) pc++; // its second word is a hash
+            const bool call = inst.op == IBC_CALL_UNDEF_CHK || inst.op == IBC_CALL;
+            if (inst.op != IBC_PUSH_IDENT && !call) continue;
+            const int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
+            if (mid < 0) { if (call) return false; continue; }
+            const uint32_t def = st.macros[mid].def_id;
+            const VfsMacroDef& m = sh.defs[def];
+            if (call ? m.num_params < 0 : m.num_params >= 0 || (m.flags & VMD_SIMPLE_INT)) { if (call) return false; continue; }
+            if (inst.op == IBC_CALL_UNDEF_CHK) continue;
+            if (call && m.num_params != inst.flags >> 1) return false;
+            if (m.extra_flags & VMDX_FUNC_CONST_INT) continue;
+            if (!m.if_bc) return false;
+            bool known = false;
+            for (uint32_t k = 0u; k < n; k++) known |= macros[k] == def;
+            if (known) continue;
+            if (n == MOST) return false;
+            macros[n++] = def;
+        }
+        if (c == n) return true;
+        bc = sh.if_bc + (sh.defs[macros[c]].if_bc - 1u); pc = 0u; end = UINT32_MAX;
+        vfs_data = sh.text;
     }
-    return true;
 }
 
 __device__ __noinline__ bool pp_eval_if_bc(
-    const PpTuState& st, const PpVfsShared& sh, const char* vfs_data,
+    const PpTuState& st, const PpVfsShared& sh, const char* file_text,
     PpIfFastCache& fc, uint32_t bc_off, int64_t& out_val,
-    int64_t* __restrict__ vals)
+    PpIfStack& room)
 {
+    static constexpr int VALUES = PpIfStack::VALUES;
+    int64_t* const vals = room.vals;
+    const char* vfs_data = file_text; // where the names in the code are: the files, or the text of the macros
     const IfBcInst* bc = sh.if_bc + bc_off;
     uint32_t is_u = 0u;
-    int sp = 0;
-    uint32_t pc = 0;
+    int sp = 0, depth = 0; // depth: how many macros we are in
+    uint32_t pc = 0, args = 0u;
+    // Goes on with the value of a macro, whose nargs arguments are on the stack.
+    auto enter = [&](uint32_t def, uint32_t nargs) {
+        if (depth >= PpIfStack::FRAMES) return false;
+        for (int k = 1; k <= depth; k++) if (room.frames[k - 1].def == def) return false; // its own name is no macro in there
+        room.frames[depth++] = {(uint32_t)(bc - sh.if_bc), pc, def, args};
+        bc = sh.if_bc + (sh.defs[def].if_bc - 1u); pc = 0u; args = (uint32_t)sp - nargs;
+        vfs_data = sh.text;
+        return true;
+    };
 
     while (true) {
         IfBcInst inst = bc[pc++];
         uint8_t op = inst.op;
-        if (op == IBC_END) break;
+        if (op == IBC_END) {
+            if (depth == 0) break;
+            const PpIfStack::Frame f = room.frames[--depth];
+            const uint32_t at = args; // its value takes the place of its arguments
+            if (sp < 1) return false;
+            sp--;
+            vals[at] = vals[sp];
+            is_u = (is_u & ~(1u << at)) | ((is_u >> sp & 1u) << at);
+            sp = (int)at + 1;
+            bc = sh.if_bc + f.start; pc = f.pc; args = f.args;
+            vfs_data = depth ? sh.text : file_text;
+            continue;
+        }
         switch (op) {
             case IBC_PUSH_INT: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 vals[sp] = (int64_t)inst.val;
                 if (inst.flags & 1u) is_u |= (1u << sp); else is_u &= ~(1u << sp);
                 sp++;
                 break;
             }
             case IBC_PUSH_DEFINED: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 bool is_def = (pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) >= 0);
                 if (inst.flags & 1u) is_def = !is_def;
                 vals[sp] = is_def ? 1 : 0;
@@ -4634,7 +4537,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 break;
             }
             case IBC_PUSH_IDENT: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
                     vals[sp] = 0; is_u &= ~(1u << sp); sp++;
@@ -4647,17 +4550,13 @@ __device__ __noinline__ bool pp_eval_if_bc(
                         if (dm.extra_flags & VMDX_INT_UNSIGNED) is_u |= (1u << sp); else is_u &= ~(1u << sp);
                         sp++;
                     } else {
-                        int64_t nv = 0; bool nu = false;
-                        if (!pp_bc_eval_non_simple_ident_ni(st, sh, mid, nv, nu)) return false;
-                        vals[sp] = nv;
-                        if (nu) is_u |= (1u << sp); else is_u &= ~(1u << sp);
-                        sp++;
+                        if (!dm.if_bc || !enter(st.macros[mid].def_id, 0u)) return false;
                     }
                 }
                 break;
             }
             case IBC_CALL_GNUC_PRQ: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 if (!(fc.mid_gnuc_prereq >= 0 && st.macros[fc.mid_gnuc_prereq].undef_epoch == UINT32_MAX &&
                       fc.mid_gnuc >= 0 && st.macros[fc.mid_gnuc].undef_epoch == UINT32_MAX &&
                       fc.mid_gnuc_minor >= 0 && st.macros[fc.mid_gnuc_minor].undef_epoch == UINT32_MAX)) {
@@ -4669,7 +4568,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 break;
             }
             case IBC_CALL_KCFG: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 uint64_t h_mod = bc[pc++].val;
                 int64_t res = 0;
                 if (!pp_bc_eval_kcfg_ni(st, sh, vfs_data, fc, inst, h_mod, res)) return false;
@@ -4679,7 +4578,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 break;
             }
             case IBC_CALL_PFX_PASTE: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 if (!(fc.mid_glibc_use >= 0 && st.macros[fc.mid_glibc_use].undef_epoch == UINT32_MAX)) {
                     if (!pp_bc_check_glibc_use(st, sh, fc)) return false;
                 }
@@ -4699,7 +4598,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 break;
             }
             case IBC_HAS: { // the answer, unless the program has redefined the operator
-                const int32_t mid = sp < 16 ? pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) : -1;
+                const int32_t mid = sp < VALUES ? pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val) : -1;
                 if (mid < 0) return false;
                 const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
                 if (m.body_len != inst.len || !dev_streq(sh.text + m.body_off, m.body_len, vfs_data + inst.aux, inst.len)) return false;
@@ -4707,7 +4606,7 @@ __device__ __noinline__ bool pp_eval_if_bc(
                 break;
             }
             case IBC_CALL_UNDEF_CHK: {
-                if (sp >= 16) return false;
+                if (sp >= VALUES) return false;
                 int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
                 if (mid < 0) {
                     return false;
@@ -4721,6 +4620,32 @@ __device__ __noinline__ bool pp_eval_if_bc(
                         return false;
                     }
                 }
+                break;
+            }
+            case IBC_CALL: {
+                const uint32_t n = inst.flags >> 1;
+                const int32_t mid = pp_bc_lookup_global(st, sh, vfs_data + inst.aux, inst.len, inst.val);
+                if (mid < 0 || sp < (int)n) return false;
+                const VfsMacroDef& m = sh.defs[st.macros[mid].def_id];
+                if ((m.flags & VMD_FUNC_CONST) && (m.extra_flags & VMDX_FUNC_CONST_INT)) {
+                    sp -= (int)n;
+                    if (sp >= VALUES) return false;
+                    vals[sp] = m.simple_int_val;
+                    if (m.extra_flags & VMDX_INT_UNSIGNED) is_u |= (1u << sp); else is_u &= ~(1u << sp);
+                    sp++;
+                } else if (!m.if_bc || m.num_params != (int)n || !((inst.flags & 1u) || m.if_args_apart) || !enter(st.macros[mid].def_id, n)) return false;
+                break;
+            }
+            case IBC_PARAM: {
+                if (sp >= VALUES) return false;
+                vals[sp] = vals[args + inst.aux];
+                is_u = (is_u & ~(1u << sp)) | ((is_u >> (args + inst.aux) & 1u) << sp);
+                sp++;
+                break;
+            }
+            case IBC_AC: { // the number is on the stack
+                if (sp < 1 || !pp_bc_plain_ac(st, sh)) return false;
+                if (inst.flags & 1u) is_u |= 1u << (sp - 1);
                 break;
             }
             case IBC_UNARY: {
@@ -6587,6 +6512,11 @@ __device__ __noinline__ bool pp_parse_line_directive_ni(
     return ok;
 }
 
+__device__ __noinline__ void pp_rec_if_bc_deps_ni(
+    const PpTuState& lst, const PpVfsShared& sh, const char* vfs_data,
+    const PpIfFastCache& if_fc, uint32_t bc_off, uint32_t rec_entry_epoch,
+    HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps, bool& rec_ok);
+
 __device__ __noinline__ void run_pp_skeleton_one(
     uint32_t tu,
     int32_t root_fid,
@@ -6614,7 +6544,7 @@ __device__ __noinline__ void run_pp_skeleton_one(
     bool skip_tmpl_blob = false,
     uint32_t* d_p1_prof = nullptr,
     PpP1HdrCache p1h = {},
-    int64_t* s_if_vals = nullptr,
+    PpIfStack* s_if_vals = nullptr,
     PpIfFbCache iffb = {})
 {
     // Deeper stacks than those of k_pp_skeleton_fast.
@@ -7186,51 +7116,14 @@ __device__ __noinline__ void run_pp_skeleton_one(
                     uint64_t prev_fk = t_if_fb;
                     int64_t bc_val = 0;
                     if (sh.if_bc && bd.macro_def_id != UINT32_MAX &&
-                        pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, s_if_vals)) {
+                        pp_eval_if_bc(st, sh, vfs.d_data, if_fc, bd.macro_def_id, bc_val, *s_if_vals)) {
                         cond = (bc_val != 0);
                         if (p_dc) (*p_dc)++;
                         if (rec_this_if) {
                             if (rec_child_inc || rec_had_undef) {
                                 rec_ok = false;
                             } else {
-                                // Record external macro dependencies of all bytecode ops in this #if!
-                                const IfBcInst* bc = sh.if_bc + bd.macro_def_id;
-                                for (uint32_t q = 0; rec_ok; q++) {
-                                    IfBcInst bi = bc[q];
-                                    if (bi.op == IBC_END) break;
-                                    if (bi.op == IBC_PUSH_DEFINED || bi.op == IBC_PUSH_IDENT || bi.op == IBC_CALL_UNDEF_CHK) {
-                                        int32_t mid = pp_bc_lookup_global(st, sh, vfs.d_data + bi.aux, bi.len, bi.val);
-                                        if (mid >= 0) {
-                                            const VfsMacroDef& dm = sh.defs[st.macros[mid].def_id];
-                                            if (bi.op == IBC_PUSH_IDENT && dm.num_params < 0 && !(dm.flags & VMD_SIMPLE_INT)) {
-                                                rec_ok = false; // alias chain -> abort conservatively
-                                            } else if (st.macros[mid].def_epoch <= rec_entry_epoch) {
-                                                rec_push_dep(bi.val, st.macros[mid].def_id);
-                                            }
-                                        } else {
-                                            rec_push_dep(bi.val, UINT32_MAX);
-                                        }
-                                    } else if (bi.op == IBC_CALL_GNUC_PRQ) {
-                                        // __GNUC__ / __GNUC_MINOR__ / __GNUC_PREREQ are constant in glibc/Linux headers, still verify!
-                                        if (if_fc.mid_gnuc >= 0 && st.macros[if_fc.mid_gnuc].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc].def_id].name_hash, st.macros[if_fc.mid_gnuc].def_id);
-                                        if (if_fc.mid_gnuc_minor >= 0 && st.macros[if_fc.mid_gnuc_minor].def_epoch <= rec_entry_epoch)
-                                            rec_push_dep(sh.defs[st.macros[if_fc.mid_gnuc_minor].def_id].name_hash, st.macros[if_fc.mid_gnuc_minor].def_id);
-                                    } else if (bi.op == IBC_CALL_KCFG) {
-                                        uint64_t h_mod = bc[++q].val;
-                                        int32_t m1 = pp_bc_lookup_global(st, sh, vfs.d_data + bi.aux, bi.len, bi.val);
-                                        if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
-                                        else rec_push_dep(bi.val, UINT32_MAX);
-                                        int32_t m2 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, h_mod, false);
-                                        if (m2 >= 0) { if (st.macros[m2].def_epoch <= rec_entry_epoch) rec_push_dep(h_mod, st.macros[m2].def_id); }
-                                        else rec_push_dep(h_mod, UINT32_MAX);
-                                        if (bi.flags == IFK_IS_REACHABLE) rec_ok = false;
-                                    } else if (bi.op == IBC_CALL_PFX_PASTE) {
-                                        int32_t m1 = pp_bc_lookup_joined(st, sh, vfs.d_data + bi.aux, bi.len, bi.val, true);
-                                        if (m1 >= 0) { if (st.macros[m1].def_epoch <= rec_entry_epoch) rec_push_dep(bi.val, st.macros[m1].def_id); }
-                                        else rec_push_dep(bi.val, UINT32_MAX);
-                                    }
-                                }
+                                pp_rec_if_bc_deps_ni(st, sh, vfs.d_data, if_fc, bd.macro_def_id, rec_entry_epoch, rec_deps, rec_ndeps, P1_MAX_REC_DEPS, rec_ok);
                             }
                         }
                     } else {
@@ -7333,13 +7226,13 @@ __global__ void k_pp_build_template(
     uint32_t* __restrict__ d_tmpl_fids,
     const PpFileErr* __restrict__ d_file_err)
 {
-    __shared__ int64_t    s_if_vals[16];
+    __shared__ PpIfStack  s_if_vals;
     PpScratch scr{d_scr, 0, scr_sz};
     uint32_t nc = 0;
     run_pp_skeleton_one(0, -1, true, vfs, sh, d_tmpl_state[0], scr,
                         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_file_pure_guard,
                         d_predef_ids, num_predefs, d_tmpl_chunks, max_tmpl_chunks, nc,
-                        d_file_err, nullptr, nullptr, nullptr, d_tmpl_fids, false, nullptr, {}, s_if_vals);
+                        d_file_err, nullptr, nullptr, nullptr, d_tmpl_fids, false, nullptr, {}, &s_if_vals);
     *d_tmpl_nchunks = nc;
 }
 
@@ -7500,6 +7393,71 @@ struct IfBcCompiler {
     const GpuVfs* vfs;
     int32_t     fid;
     bool        unsigned_char;
+    // For the value of a macro:
+    const VfsMacroDef*   macro  = nullptr;
+    const VfsMacroParam* params = nullptr;
+    bool                 apart  = true; // each parameter is in parentheses
+
+    // Is data[s, e) a number, a name, a call, or in parentheses? Only then can its value stand for it wherever it is.
+    __device__ bool whole(uint32_t s, uint32_t e) const {
+        while (s < e && is_space_ch((unsigned char)data[s])) s++;
+        while (e > s && is_space_ch((unsigned char)data[e - 1u])) e--;
+        if (s >= e) return false;
+        while (s < e && is_ident_cont_ch((unsigned char)data[s])) s++;
+        while (s < e && is_space_ch((unsigned char)data[s])) s++;
+        if (s == e) return true;
+        if (data[s] != '(') return false;
+        for (int open = 0; s < e; s++) {
+            if (data[s] == '(') open++;
+            else if (data[s] == ')' && --open == 0) return s + 1u == e;
+        }
+        return false;
+    }
+    // `( arg, arg )` at p, without the first parenthesis
+    __device__ bool arguments(int depth, uint32_t& n, bool& all_whole) {
+        n = 0u; all_whole = true;
+        skip_ws();
+        if (p < end && data[p] == ')') { p++; return ok; }
+        while (true) {
+            const uint32_t s = p;
+            parse_expr(depth + 1);
+            if (!ok || ++n > 8u) return false;
+            all_whole &= whole(s, p);
+            skip_ws();
+            if (p >= end || (data[p] != ',' && data[p] != ')')) return false;
+            if (data[p++] == ')') return ok;
+        }
+    }
+    // `_AC(number, suffix)`, whose parts are pasted
+    __device__ bool linux_constant() {
+        skip_ws();
+        const uint32_t s = p;
+        while (p < end && is_ident_cont_ch((unsigned char)data[p])) p++;
+        PpIfVal v{0, false};
+        const int32_t param = param_of(s, p);
+        if (param < 0 && !pp_parse_simple_int_lit(data + s, p - s, v)) return false;
+        skip_ws();
+        if (p >= end || data[p++] != ',') return false;
+        skip_ws();
+        bool u = false;
+        const uint32_t from = p;
+        for (; p < end && is_ident_cont_ch((unsigned char)data[p]); p++) {
+            if (data[p] == 'U' || data[p] == 'u') u = true;
+            else if (data[p] != 'L' && data[p] != 'l') return false;
+        }
+        skip_ws();
+        if (p == from || p >= end || data[p++] != ')') return false;
+        if (param >= 0) emit(IBC_PARAM, 0u, 0u, (uint32_t)param); else emit(IBC_PUSH_INT, v.is_u ? 1u : 0u, (uint64_t)v.val);
+        emit(IBC_AC, u ? 1u : 0u);
+        return ok;
+    }
+    __device__ int32_t param_of(uint32_t s, uint32_t e) const {
+        for (int32_t k = 0; macro && k < macro->num_params; k++) {
+            const VfsMacroParam& q = params[macro->param_start + k];
+            if (q.len == e - s && dev_streq(data + q.off, q.len, data + s, e - s)) return k;
+        }
+        return -1;
+    }
 
     __device__ void skip_ws() {
         while (p < end) {
@@ -7534,6 +7492,7 @@ struct IfBcCompiler {
             if ((c == '<' || c == '>') && (nx == c || nx == '=')) return false;
             if ((c == '&' || c == '|') && nx == c) return false;
             if ((c == '=' || c == '!') && nx == '=') return false;
+            if ((c == '+' || c == '-') && nx == c) { ok = false; return false; } // `++` and `--` are no operators here
         }
         p += olen;
         return true;
@@ -7629,6 +7588,16 @@ struct IfBcCompiler {
             if (p < end && (data[p] == '\\' || data[p] == '\'')) { ok = false; return; } // line-spliced, or the prefix of a character
             uint32_t nl = p - ns;
             if (nl > 65535u) { ok = false; return; }
+            if (const int32_t k = param_of(ns, p); k >= 0) {
+                uint32_t l = ns, r = p;
+                while (l > 0u && is_space_ch((unsigned char)data[l - 1u])) l--;
+                while (r < end && is_space_ch((unsigned char)data[r])) r++;
+                apart &= l > macro->body_off && data[l - 1u] == '(' && r < end && data[r] == ')';
+                if (r < end && data[r] == '(') { ok = false; return; } // the argument is called
+                emit(IBC_PARAM, 0u, 0u, (uint32_t)k);
+                return;
+            }
+            if (macro && nl == 7u && dev_streq_cstr(data + ns, 7u, "defined")) { ok = false; return; }
             if (nl == 7u && c == 'd' && dev_streq_cstr(data + ns, 7u, "defined")) {
                 skip_ws();
                 bool par = false;
@@ -7648,6 +7617,7 @@ struct IfBcCompiler {
             }
             const uint8_t bi = pp_builtin_id(data + ns, nl);
             if (bi != PPB_NONE && bi < PPB_HAS_INCLUDE) { ok = false; return; }
+            if (macro && bi != PPB_NONE && bi != PPB_HAS_BUILTIN && bi != PPB_HAS_ATTRIBUTE) { ok = false; return; } // depends on the file that uses it
             if (bi != PPB_NONE) { has(bi, h, ns, nl); return; }
             skip_ws();
             if (p < end && data[p] == '(') {
@@ -7732,8 +7702,19 @@ struct IfBcCompiler {
                     }
                     ok = false; return;
                 }
-                // 4) Other function-like call (e.g. __glibc_has_attribute(...), __glibc_clang_prereq(...), __has_builtin(...)):
-                // emits IBC_CALL_UNDEF_CHK -> resolves in O(1) if undefined or VMDX_FUNC_CONST_INT, else clean fallback!
+                // 4) Any other call, with the values of its arguments if they are expressions
+                {
+                    const uint32_t after = p, before = cnt;
+                    const bool was_apart = apart;
+                    uint32_t n = 0u;
+                    bool all_whole = true;
+                    p = arg_s;
+                    if (nl == 3u && dev_streq_cstr(data + ns, 3u, "_AC")) { if (linux_constant() && p == after) return; }
+                    else if (arguments(depth, n, all_whole) && p == after) { emit(IBC_CALL, (uint8_t)(n << 1 | (all_whole ? 1u : 0u)), h, ns, (uint16_t)nl); return; }
+                    ok = true; p = after; cnt = before; apart = was_apart;
+                    if (macro) { ok = false; return; }
+                }
+                // An argument that is no expression, as in __glibc_has_attribute(name): fine if the macro doesn't use it
                 emit(IBC_CALL_UNDEF_CHK, 0u, h, ns, (uint16_t)nl);
                 return;
             }
@@ -7747,6 +7728,7 @@ struct IfBcCompiler {
         skip_ws();
         if (!ok || p >= end) { ok = false; return; }
         char c = data[p];
+        if ((c == '+' || c == '-') && p + 1 < end && data[p + 1] == c) { ok = false; return; }
         if (c == '+') { p++; parse_unary(depth + 1); return; }
         if (c == '-') { p++; parse_unary(depth + 1); emit(IBC_UNARY, 1u); return; }
         if (c == '~') { p++; parse_unary(depth + 1); emit(IBC_UNARY, 2u); return; }
@@ -7833,6 +7815,29 @@ struct IfBcCompiler {
         if (ok && match_op("?", 1)) ok = false; // the type depends on both operands, which jumps can't express
     }
 };
+
+// The same for the values of macros, where they can stand for the macro in any expression.
+__global__ void k_vfs_compile_macros(
+    GpuVfs vfs, VfsMacroDef* __restrict__ d_defs, uint32_t num_defs, const VfsMacroParam* __restrict__ d_params, const char* __restrict__ d_text,
+    IfBcInst* __restrict__ d_if_bc, uint32_t* __restrict__ d_bc_bump, uint32_t max_if_bc, bool unsigned_char)
+{
+    const uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
+    if (id >= num_defs) return;
+    VfsMacroDef& m = d_defs[id];
+    if (m.body_len == 0u || m.body_len > 256u || (m.flags & (VMD_HAS_HASH | VMD_SIMPLE_INT)) || m.is_variadic || m.num_params > 8) return;
+    IfBcInst tmp[32];
+    IfBcCompiler comp{d_text, m.body_off, m.body_off + m.body_len, tmp, 0u, 31u, true, &vfs, -1, unsigned_char, &m, d_params};
+    if (!comp.whole(comp.p, comp.end)) return;
+    comp.parse_expr(0);
+    comp.skip_ws();
+    if (!comp.ok || comp.p != comp.end || comp.cnt == 0u) return;
+    tmp[comp.cnt++] = {0ULL, 0u, 0u, IBC_END, 0u};
+    const uint32_t base = atomicAdd(d_bc_bump, comp.cnt);
+    if (base + comp.cnt > max_if_bc) return;
+    for (uint32_t k = 0; k < comp.cnt; k++) d_if_bc[base + k] = tmp[k];
+    m.if_args_apart = comp.apart;
+    m.if_bc = base + 1u;
+}
 
 __global__ void k_vfs_compile_ifs(
     GpuVfs vfs,
@@ -8005,16 +8010,33 @@ __device__ __noinline__ void pp_rec_if_bc_deps_ni(
     const PpIfFastCache& if_fc, uint32_t bc_off, uint32_t rec_entry_epoch,
     HdrCacheDep* rec_deps, uint32_t& rec_ndeps, uint32_t max_deps, bool& rec_ok)
 {
-    const IfBcInst* bc = sh.if_bc + bc_off;
+    // The code of the condition, and then of the macros in it
+    static constexpr uint32_t MOST = 32u;
+    uint32_t code[MOST], n_code = 1u;
+    code[0] = bc_off;
+    const char* const file_text = vfs_data;
+    auto add_macro = [&](const VfsMacroDef& m) {
+        for (uint32_t k = 0u; k < n_code; k++) if (code[k] == m.if_bc - 1u) return;
+        if (n_code < MOST) code[n_code++] = m.if_bc - 1u; else rec_ok = false;
+    };
+    for (uint32_t c = 0u; c < n_code; c++)
     for (uint32_t q = 0; rec_ok; q++) {
+        const IfBcInst* bc = sh.if_bc + code[c];
+        vfs_data = c ? sh.text : file_text;
         IfBcInst bi = bc[q];
         if (bi.op == IBC_END) break;
-        if (bi.op == IBC_PUSH_DEFINED || bi.op == IBC_PUSH_IDENT || bi.op == IBC_CALL_UNDEF_CHK) {
+        if (bi.op == IBC_AC) {
+            const int32_t mid = pp_bc_lookup_global(lst, sh, "_AC", 3u, fnv1a_hash("_AC", 3u));
+            if (mid < 0) rec_ok = false;
+            else if (lst.macros[mid].def_epoch <= rec_entry_epoch) pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, sh.defs[lst.macros[mid].def_id].name_hash, lst.macros[mid].def_id);
+        } else if (bi.op == IBC_PUSH_DEFINED || bi.op == IBC_PUSH_IDENT || bi.op == IBC_CALL_UNDEF_CHK || bi.op == IBC_CALL) {
             int32_t mid = pp_bc_lookup_global(lst, sh, vfs_data + bi.aux, bi.len, bi.val);
             if (mid >= 0) {
                 const VfsMacroDef& dm = sh.defs[lst.macros[mid].def_id];
-                if (bi.op == IBC_PUSH_IDENT && dm.num_params < 0 && !(dm.flags & VMD_SIMPLE_INT)) rec_ok = false;
-                else if (lst.macros[mid].def_epoch <= rec_entry_epoch)
+                if (bi.op == IBC_PUSH_IDENT ? dm.num_params < 0 && !(dm.flags & VMD_SIMPLE_INT) : bi.op == IBC_CALL && !(dm.extra_flags & VMDX_FUNC_CONST_INT)) {
+                    if (dm.if_bc) add_macro(dm); else rec_ok = false;
+                }
+                if (lst.macros[mid].def_epoch <= rec_entry_epoch)
                     pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, lst.macros[mid].def_id);
             } else pp_rec_push_dep_h(rec_deps, rec_ndeps, max_deps, rec_ok, bi.val, UINT32_MAX);
         } else if (bi.op == IBC_CALL_GNUC_PRQ) {
@@ -8177,7 +8199,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
-    __shared__ int64_t              s_if_vals[16];
+    __shared__ PpIfStack            s_if_vals;
     __shared__ PpIncFrame           inc_stk[PP_MAX_INC_DEPTH];
     __shared__ uint32_t             if_endif_stk[PP_MAX_IF_DEPTH];
     __shared__ uint32_t             s_tu;
@@ -9119,7 +9141,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
-    __shared__ int64_t              s_if_vals[16];
+    __shared__ PpIfStack            s_if_vals;
     __shared__ uint32_t             s_tu;
 
     uint32_t wid  = blockIdx.x;
@@ -9167,7 +9189,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
                                 d_dirs, total_dirs, d_fdir_start, d_fdir_end, d_fbase_nl, d_file_pure_guard,
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
-                                d_file_err, d_gap_sub_cnt, d_gap_sub_off, d_vfs_subchunks, nullptr, skip_tmpl, d_p1_prof, p1h, s_if_vals, iffb);
+                                d_file_err, d_gap_sub_cnt, d_gap_sub_off, d_vfs_subchunks, nullptr, skip_tmpl, d_p1_prof, p1h, &s_if_vals, iffb);
             pp_note_time(d_p1_prof, 24u, t0);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
@@ -10578,11 +10600,11 @@ __global__ void k_pp_gather_chunks(
         uint32_t len = d_chunk_out_len[cid];
         uint32_t dst_off = d_chunk_out_off[cid];
         char* dst = d_pp_buf + dst_off;
+        if (len == 0) continue;
         if (d_chunks[cid].flags & CHK_TU_END) {
             if (lane == 0) dst[0] = '\0';
             continue;
         }
-        if (len == 0) continue;
         uint64_t stag = d_chunk_stage_off[cid];
         uint32_t hi   = (uint32_t)(stag >> 32);
         const char* src = nullptr;
@@ -10781,7 +10803,10 @@ __global__ void k_pp_recheck_dups(
 
 #include "pp_host_expand.hpp"
 
+#include "gpu_shared_text.hpp"
+
 struct GpuPpCache {
+    StBufs shared;
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
@@ -10846,6 +10871,7 @@ struct GpuPpCache {
         std::vector<uint2>              lex_err;  // offset in the text, PpErr
         uint32_t                        num_tus = 0, total_chunks = 0;
         const char*                     d_text = nullptr;
+        SharedText                      shared;
     } report;
     uint32_t bad_pchs = 0;
     bool units = false; // the files are units, see VfsUnit
@@ -10870,7 +10896,7 @@ struct GpuPpCache {
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
         tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
-        if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
+        shared.release(); if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
         num_pch_states = 0;
         pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
@@ -11554,11 +11580,12 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
                 vfs, sh, d_tstate, d_dirs, d_owner_fid, d_fbase_nl, d_gbloom, d_mbloom,
                 d_if_list, h_num_ifs, d_cnts + 13, d_fscr, fscr_sz, d_cnts + 14);
             // Pass 0.5d: Pre-compile remaining unfolded #if/#elif into 16B bytecode!
-            uint32_t max_if_bc = h_num_ifs * 16u + 4096u;
+            uint32_t max_if_bc = h_num_ifs * 16u + C.num_vmd_defs * 6u + 4096u;
             IfBcInst* d_if_bc = C.if_bc.ensure<IfBcInst>(max_if_bc);
             HIP_CHECK(hipMemset(d_cnts + 15, 0, sizeof(uint32_t)));
             k_vfs_compile_ifs<<<(h_num_ifs + 127u) / 128u, 128u>>>(
                 vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc, d_owner_fid, C.unsigned_char);
+            if (C.num_vmd_defs) k_vfs_compile_macros<<<(C.num_vmd_defs + 127u) / 128u, 128u>>>(vfs, d_defs, C.num_vmd_defs, d_params, d_text, d_if_bc, d_cnts + 15, max_if_bc, C.unsigned_char);
         }
         if (getenv("HIP_CC_TRACE")) {
             HIP_CHECK(hipMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), hipMemcpyDeviceToHost));
@@ -11692,7 +11719,8 @@ inline bool run_gpu_preprocessor_once(
     TokenStreamSoA& ts,
     double& out_ms,
     bool save_as_pchs,
-    const int8_t* d_tu_pch_id)
+    const int8_t* d_tu_pch_id,
+    bool whole) // the text of each file by itself, instead of what they share
 {
     GpuPpCache& C = g_pp_cache;
     C.init_events();
@@ -12126,13 +12154,16 @@ inline bool run_gpu_preprocessor_once(
     }
     if (tr) hipEventRecord(et2);
 
-    size_t tb2 = 0;
-    HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb2, d_cout_len, d_cout_off, total_chunks + 1));
-    d_tmp = C.prim_tmp.ensure<uint8_t>(tb2 + 16);
-    HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb2, d_cout_len, d_cout_off, total_chunks + 1));
-
     uint32_t total_pp_bytes = 0;
-    HIP_CHECK(hipMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), hipMemcpyDeviceToHost));
+    const StSources sources{vfs.d_data, sh.tmpl_pp_buf, hc.buf, d_stage_buf, (const char*)C.counted.ptr};
+    if (whole) {
+        size_t tb2 = 0;
+        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb2, d_cout_len, d_cout_off, total_chunks + 1));
+        d_tmp = C.prim_tmp.ensure<uint8_t>(tb2 + 16);
+        HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb2, d_cout_len, d_cout_off, total_chunks + 1));
+        HIP_CHECK(hipMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        ts.shared = SharedText{};
+    } else total_pp_bytes = share_text(C.shared, C.prim_tmp, sources, d_flat_chunks, total_chunks, d_cout_len, d_cout_off, d_stage_off, d_tu_coff, num_tus, ts.shared);
 
     if (total_pp_bytes + 64u > ts.src_cap) {
         if (ts.d_src) hipFree(ts.d_src);
@@ -12142,6 +12173,7 @@ inline bool run_gpu_preprocessor_once(
     ts.src_size = total_pp_bytes;
     C.report.total_chunks = total_chunks;
     C.report.d_text = ts.d_src;
+    C.report.shared = ts.shared;
 
     // Coalesced warp-per-chunk gather into contiguous ts.d_src!
     if (total_chunks > 0) {
@@ -12149,7 +12181,8 @@ inline bool run_gpu_preprocessor_once(
             vfs.d_data, sh.tmpl_pp_buf, hc.buf, d_stage_buf,
             d_flat_chunks, d_cout_len, d_cout_off, d_stage_off, total_chunks, (const char*)C.counted.ptr, ts.d_src);
     }
-    k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
+    if (whole) k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
+    else finish_shared_text(C.shared, ts.d_src, total_pp_bytes, num_tus, ts.shared);
 
     HIP_CHECK(hipEventRecord(C.e1));
     HIP_CHECK(hipEventSynchronize(C.e1));
@@ -12220,9 +12253,10 @@ inline void run_gpu_preprocessor(
     TokenStreamSoA& ts,
     double& out_ms,
     bool save_as_pchs = false,
-    const int8_t* d_tu_pch_id = nullptr)
+    const int8_t* d_tu_pch_id = nullptr,
+    bool whole = false)
 {
-    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, save_as_pchs, d_tu_pch_id)) {}
+    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, save_as_pchs, d_tu_pch_id, whole)) {}
 }
 
 // Fast Tier-2 PCH macro-state refresh (when .c files changed while PCH headers are unchanged):

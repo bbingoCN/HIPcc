@@ -438,6 +438,38 @@ struct TuDesc {
     char     error_msg[128];
 };
 
+// A long string in the value of a variable, whose characters k_long_strings writes: a file with embedded data can have
+// hundreds of thousands of them.
+struct LongString {
+    struct TuEnv* env;           // null: not needed after all
+    uint32_t first, end;         // the tokens
+    uint32_t off, room;          // where it goes in env->data, and the most characters
+};
+struct LongStrings {
+    static constexpr uint32_t MAX = 4096u, TOKENS = 64u; // from so many tokens on, a string is long
+    uint32_t   n;
+    LongString at[MAX];
+};
+
+// The text of a batch, which its files share: see gpu_shared_text.hpp. Each different segment of text is there once.
+static constexpr uint32_t ST_PART = 64u;
+struct SharedText {
+    uint32_t  n_segs = 0u;          // different segments
+    uint32_t  n_uses = 0u;          // entries of d_segs
+    uint32_t* d_tu_segs = nullptr;  // [files + 1]: the first entry of each file in d_segs
+    uint32_t* d_segs = nullptr;     // the segments of the files, in order
+    uint32_t* d_text = nullptr;     // [n_segs + 1]: where each begins in d_src
+    uint32_t* d_part = nullptr;     // [size / ST_PART + 1]: the segment that the first byte of each part belongs to
+    uint32_t* d_base = nullptr;     // [file * n_segs + segment]: where it begins in the text that the file would have by itself
+    TuDesc*   d_desc = nullptr;     // [n_segs]: tok_start and tok_count
+};
+
+__device__ __forceinline__ uint32_t st_segment(const SharedText& st, uint32_t off) {
+    uint32_t s = __ldg(st.d_part + off / ST_PART);
+    while (__ldg(st.d_text + s + 1u) <= off) s++;
+    return s;
+}
+
 struct TokenStreamSoA {
     char*     d_src;        // contiguous preprocessed source buffer for all TUs
     uint32_t  src_size;
@@ -452,6 +484,9 @@ struct TokenStreamSoA {
     uint32_t* d_line;       // [total_tokens] line number within TU
     uint32_t  total_tokens;
     uint32_t  cap_tokens;
+    unsigned long long file_tokens = 0; // of all files together, each counted by itself
+    SharedText shared;
+    LongStrings* strings = nullptr; // where declarations note long strings; null for everybody else, who writes them at once
 };
 
 // ============================================================

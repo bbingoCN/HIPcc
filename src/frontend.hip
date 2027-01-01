@@ -7,33 +7,65 @@
 #include <immintrin.h>
 #endif
 
-// Sets the bit of each file whose preprocessed text has UNIT_MARK in it.
-__global__ void k_find_unit_marks(const char* __restrict__ d_src, uint32_t size, const TuDesc* __restrict__ d_tus, uint32_t num_tus, uint32_t* __restrict__ d_found) {
+// Notes the segments whose text has UNIT_MARK in it, and then the files with one of them.
+__global__ void k_find_unit_marks(TokenStreamSoA ts, uint32_t* __restrict__ d_segs) {
     static constexpr char MARK[] = UNIT_MARK;
     static constexpr uint32_t LEN = sizeof(MARK) - 1u;
-    const uint32_t* words = (const uint32_t*)d_src;
-    for (uint32_t w = blockIdx.x * blockDim.x + threadIdx.x; w < size / 4u; w += gridDim.x * blockDim.x) {
+    const uint32_t* words = (const uint32_t*)ts.d_src;
+    for (uint32_t w = blockIdx.x * blockDim.x + threadIdx.x; w < ts.src_size / 4u; w += gridDim.x * blockDim.x) {
         const uint32_t v = words[w];
         for (uint32_t k = 0; k < 4u; k++) { // the mark can start up to 3 bytes before a word
             const uint32_t part = (uint8_t)MARK[k] | (uint32_t)(uint8_t)MARK[k + 1u] << 8 | (uint32_t)(uint8_t)MARK[k + 2u] << 16 | (uint32_t)(uint8_t)MARK[k + 3u] << 24;
-            if (v != part || w * 4u < k || w * 4u - k + LEN > size) continue;
+            if (v != part || w * 4u < k || w * 4u - k + LEN > ts.src_size) continue;
             const uint32_t at = w * 4u - k;
             bool same = true;
-            for (uint32_t i = 0; i < LEN && same; i++) same = d_src[at + i] == MARK[i];
-            if (!same) continue;
-            for (uint32_t t = 0; t < num_tus; t++) if (at >= d_tus[t].pp_off && at < d_tus[t].pp_off + d_tus[t].pp_len) atomicOr(&d_found[t / 32u], 1u << (t % 32u));
+            for (uint32_t i = 0; i < LEN && same; i++) same = ts.d_src[at + i] == MARK[i];
+            if (same) d_segs[st_segment(ts.shared, at)] = 1u;
         }
     }
 }
-std::vector<uint32_t> gpu_find_unit_marks(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tus) {
+__global__ void k_files_with_marks(SharedText st, const uint32_t* __restrict__ d_segs, uint32_t num_tus, uint32_t* __restrict__ d_found) {
+    for (uint32_t t = blockIdx.x; t < num_tus; t += gridDim.x)
+        for (uint32_t k = st.d_tu_segs[t] + threadIdx.x; k < st.d_tu_segs[t + 1u]; k += blockDim.x) if (d_segs[st.d_segs[k]]) atomicOr(&d_found[t / 32u], 1u << (t % 32u));
+}
+std::vector<uint32_t> gpu_find_unit_marks(const TokenStreamSoA& ts, const TuDesc*, uint32_t num_tus) {
     std::vector<uint32_t> found((num_tus + 31u) / 32u);
-    static uint32_t* d_found = nullptr;
-    static size_t cap = 0;
-    if (found.size() > cap) { if (d_found) hipFree(d_found); cap = found.size() + 32u; HIP_CHECK(hipMalloc(&d_found, cap * 4u)); }
+    if (!ts.shared.n_segs) return found;
+    static PpDevBuf bits, segs;
+    uint32_t* d_found = bits.ensure<uint32_t>(found.size());
+    uint32_t* d_segs = segs.ensure<uint32_t>(ts.shared.n_segs);
     HIP_CHECK(hipMemsetAsync(d_found, 0, found.size() * 4u));
-    k_find_unit_marks<<<1024, 256>>>(ts.d_src, ts.src_size, d_tus, num_tus, d_found);
+    HIP_CHECK(hipMemsetAsync(d_segs, 0, sizeof(uint32_t) * ts.shared.n_segs));
+    k_find_unit_marks<<<1024, 256>>>(ts, d_segs);
+    k_files_with_marks<<<std::min(num_tus, 256u), 256>>>(ts.shared, d_segs, num_tus, d_found);
     HIP_CHECK(hipMemcpy(found.data(), d_found, found.size() * 4u, hipMemcpyDeviceToHost));
     return found;
+}
+
+// The number of tokens that each file would have by itself, and all of them.
+__global__ void k_count_file_tokens(SharedText st, TuDesc* __restrict__ d_tus, uint32_t num_tus, unsigned long long* __restrict__ d_all) {
+    for (uint32_t t = blockIdx.x; t < num_tus; t += gridDim.x) {
+        uint32_t n = 0u;
+        for (uint32_t k = st.d_tu_segs[t] + threadIdx.x; k < st.d_tu_segs[t + 1u]; k += blockDim.x) n += st.d_desc[st.d_segs[k]].tok_count;
+        if (threadIdx.x == 0u) { d_tus[t].tok_start = 0u; d_tus[t].tok_count = 0u; }
+        __syncthreads();
+        if (n) { atomicAdd(&d_tus[t].tok_count, n); atomicAdd(d_all, (unsigned long long)n); }
+        __syncthreads();
+    }
+}
+// The tokens of a batch, and what its files have of them.
+static void tokenize_shared_text(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, double& dfa_ms, double& tok_ms, double& idx_ms) {
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, dfa_ms, tok_ms, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
+    if (getenv("HIP_CC_TRACE")) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", dfa_ms, tok_ms, ts.total_tokens); fflush(stderr); }
+    run_gpu_structural_indexer(ts, ts.shared.d_desc, ts.shared.n_segs, idx_ms);
+    static PpDevBuf all;
+    unsigned long long* d_all = all.ensure<unsigned long long>(1);
+    HIP_CHECK(hipMemsetAsync(d_all, 0, sizeof(*d_all)));
+    k_count_file_tokens<<<std::min(num_tus, 512u), 128>>>(ts.shared, d_tus, num_tus, d_all);
+    unsigned long long n = 0;
+    HIP_CHECK(hipMemcpy(&n, d_all, sizeof(n), hipMemcpyDeviceToHost));
+    ts.file_tokens = n;
+    if (getenv("HIP_CC_TRACE")) { fprintf(stderr, "[TRACE] shared text: %u segments used %u times, %u of %llu tokens, %.2f MB\n", ts.shared.n_segs, ts.shared.n_uses, ts.total_tokens, n, ts.src_size / 1048576.0); fflush(stderr); }
 }
 
 void gpu_run_frontend(
@@ -47,16 +79,15 @@ void gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
     run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
     prof.total_pp_bytes = ts.src_size;
-    if (const char* path = getenv("HIP_CC_DUMP_PP")) { // the preprocessed text of the whole batch, for debugging
+    if (const char* path = getenv("HIP_CC_DUMP_PP")) { // the text of the batch with a zero after each segment, for debugging: path.0, path.1, ...
+        static int batches = 0;
         std::vector<char> text(ts.src_size);
         HIP_CHECK(hipMemcpy(text.data(), ts.d_src, ts.src_size, hipMemcpyDeviceToHost));
-        for (char& c : text) if (c == PP_PAINT || c == PP_SEP || c == '\0') c = ' ';
-        if (FILE* f = fopen(path, "w")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
+        for (char& c : text) if (c == PP_PAINT || c == PP_SEP) c = ' ';
+        if (FILE* f = fopen((std::string(path) + "." + std::to_string(batches++)).c_str(), "w")) { fwrite(text.data(), 1, text.size(), f); fclose(f); }
     }
     if (tr) { fprintf(stderr, "[TRACE] PP done (%.2fms, pp_bytes=%u)\n", prof.gpu_preprocess_ms, ts.src_size); fflush(stderr); }
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
-    if (tr) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, ts.total_tokens); fflush(stderr); }
-    run_gpu_structural_indexer(ts, d_tus, num_tus, prof.gpu_struct_idx_ms);
+    tokenize_shared_text(ts, d_tus, num_tus, prof.gpu_lex_dfa_ms, prof.gpu_lex_tok_ms, prof.gpu_struct_idx_ms);
     prof.total_tokens = ts.total_tokens;
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
 }
@@ -69,7 +100,7 @@ void gpu_run_frontend_pchs(
 {
     double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
     run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
-    run_gpu_data_parallel_lexer(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
+    tokenize_shared_text(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, m_idx);
     // Each file that uses a shared header with an error or a #warning in it has to show that itself.
     const GpuPpCache::Report& R = g_pp_cache.report;
     uint32_t bad = 0;
@@ -78,7 +109,6 @@ void gpu_run_frontend_pchs(
     if (!R.lex_err.empty()) bad = ~0u;
     if (g_pp_cache.units) bad |= gpu_find_unit_marks(pch_ts, d_pch_tus, num_pchs)[0];
     g_pp_cache.bad_pchs = bad;
-    run_gpu_structural_indexer(pch_ts, d_pch_tus, num_pchs, m_idx);
     out_ms = m_pp + m_dfa + m_tok + m_idx;
 }
 
@@ -122,8 +152,6 @@ namespace {
 struct ReportReader {
     const GpuVfs& vfs;
     GpuPpCache&   C = g_pp_cache;
-    std::vector<uint32_t> cout_off;
-    std::vector<uint32_t> tu_off;
 
     std::string bytes(const char* d, size_t n) const {
         std::string s(n, '\0');
@@ -175,21 +203,31 @@ struct ReportReader {
         }
         return d;
     }
-    // The file and line of a place in the preprocessed text.
-    void locate(uint32_t off, FrontendDiag& d) {
-        const uint32_t n = C.report.total_chunks;
-        if (cout_off.empty()) {
-            cout_off.resize(n + 1);
-            tu_off.resize(C.report.num_tus + 1);
-            HIP_CHECK(hipMemcpy(cout_off.data(), C.cout_off.ptr, sizeof(uint32_t) * (n + 1), hipMemcpyDeviceToHost));
-            HIP_CHECK(hipMemcpy(tu_off.data(), C.tu_coff_final.ptr, sizeof(uint32_t) * tu_off.size(), hipMemcpyDeviceToHost));
-        }
-        const uint32_t cid = (uint32_t)(std::upper_bound(cout_off.begin(), cout_off.end(), off) - cout_off.begin()) - 1u;
+    StPlaces places;
+    const StPlaces& all_places() {
+        if (places.text.empty()) places.read(C.shared, C.report.shared, (const uint32_t*)C.cout_off.ptr, C.report.total_chunks, C.report.num_tus);
+        return places;
+    }
+    // The files whose text has this place.
+    const std::vector<uint32_t>& files_with(uint32_t off) {
+        const StPlaces& p = all_places();
+        const uint32_t s = p.segment(off);
+        std::vector<uint32_t>& out = files_of[s];
+        if (!out.empty()) return out;
+        for (uint32_t t = 0; t < C.report.num_tus; t++) if (std::find(p.segs.begin() + p.tu_segs[t], p.segs.begin() + p.tu_segs[t + 1], s) != p.segs.begin() + p.tu_segs[t + 1]) out.push_back(t);
+        return out;
+    }
+    std::unordered_map<uint32_t, std::vector<uint32_t>> files_of;
+
+    // The file and line of a place in the preprocessed text of d.tu.
+    bool locate(uint32_t off, FrontendDiag& d) {
+        uint32_t cid = 0, in = 0;
+        if (!all_places().find(d.tu, off, cid, in)) return false;
         const PpChunk c = chunk(cid);
-        d.tu   = c.tu_id;
         d.file = file(c.file_id);
-        const std::string before = bytes(C.report.d_text + cout_off[cid], off - cout_off[cid]);
+        const std::string before = bytes(C.report.d_text + off - in, in);
         d.line = c.line_start + (uint32_t)std::count(before.begin(), before.end(), '\n');
+        return true;
     }
 };
 }
@@ -235,15 +273,18 @@ FrontendReport gpu_frontend_report(const GpuVfs& vfs) {
         std::vector<uint32_t> shown(R.num_tus, 0u);
         for (const uint2& e : errs) {
             FrontendDiag d{0, true, "", 0, PP_MESSAGES[e.y]};
-            rd.locate(e.x, d);
-            if (stopped[d.tu] || shown[d.tu]++ >= 10u) continue;
             if (e.y != PPE_OPEN_STR && e.y != PPE_OPEN_CHR && e.y != PPE_EMPTY_CHR) {
                 std::string t = rd.bytes(R.d_text + e.x, 40);
                 size_t k = e.y == PPE_STRAY ? 1 : 0;
                 while (e.y != PPE_STRAY && k < t.size() && (pp_is_name_cont((unsigned char)t[k]) || t[k] == '.')) k++;
                 d.text += " '" + t.substr(0, k) + "'";
             }
-            out.diags.push_back(d);
+            for (uint32_t t : rd.files_with(e.x)) {
+                if (stopped[t] || shown[t]++ >= 10u) continue;
+                d.tu = t;
+                rd.locate(e.x, d);
+                out.diags.push_back(d);
+            }
         }
     }
     return out;
@@ -265,18 +306,10 @@ std::vector<std::vector<int32_t>> gpu_frontend_included_files(uint32_t num_tus) 
     return out;
 }
 
-std::string gpu_frontend_location(const GpuVfs& vfs, const TokenStreamSoA& ts, uint32_t src_off) {
-    GpuPpCache& C = g_pp_cache;
-    const uint32_t n = C.report.total_chunks;
-    std::vector<uint32_t> off(n + 1);
-    HIP_CHECK(hipMemcpy(off.data(), C.cout_off.ptr, sizeof(uint32_t) * (n + 1), hipMemcpyDeviceToHost));
-    const uint32_t c = (uint32_t)(std::upper_bound(off.begin(), off.end(), src_off) - off.begin());
-    if (c == 0 || c > n) return "";
-    PpChunk k;
-    HIP_CHECK(hipMemcpy(&k, (const PpChunk*)C.flat_chunks.ptr + (c - 1), sizeof(k), hipMemcpyDeviceToHost));
-    const ReportReader rd{vfs};
-    const std::string text = rd.bytes(ts.d_src + off[c - 1], src_off - off[c - 1]);
-    return rd.file(k.file_id) + ":" + std::to_string(k.line_start + std::count(text.begin(), text.end(), '\n'));
+std::string gpu_frontend_location(const GpuVfs& vfs, uint32_t tu, uint32_t src_off) {
+    ReportReader rd{vfs};
+    FrontendDiag d{tu, true, "", 0, ""};
+    return rd.locate(src_off, d) ? d.file + ":" + std::to_string(d.line) : "";
 }
 
 // The two bytes in front of each chunk, the nearer one in the low half. Zero for a chunk without two.
@@ -306,7 +339,7 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
                              bool no_markers, bool macros, std::vector<std::string>& out)
 {
     double ms = 0;
-    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, ms);
+    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, ms, false, nullptr, true);
     GpuPpCache& C = g_pp_cache;
     ReportReader rd{vfs};
     out.assign(num_tus, "");

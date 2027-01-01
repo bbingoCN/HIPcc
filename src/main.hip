@@ -963,7 +963,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         launch_bg_pin();
         bg_reg_started = true;
         int n_slots = (num_waves > 1) ? 2 : 1;
-        bg_reg_thr = std::thread([&]() {
+        bg_reg_thr = std::thread([&, n_slots]() { // a copy: the thread outlives this function
             if (bg_pin_thr.joinable()) bg_pin_thr.join();
             for (int s = 0; s < n_slots; s++) {
                 if (h_pinned[s]) {
@@ -1221,7 +1221,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         gpu_run_backend(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
                                (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id);
         if (obj_out.error.empty()) break;
-        const std::string at = obj_out.error_off != UINT32_MAX ? gpu_frontend_location(vfs, ts, obj_out.error_off) : "";
+        const std::string at = obj_out.error_off != UINT32_MAX ? gpu_frontend_location(vfs, (uint32_t)obj_out.error_tu, obj_out.error_off) : "";
         fprintf(stderr, "%s: error: %s: %s\n", at.empty() ? "hip-cc" : at.c_str(), all_rel_names[members[obj_out.error_tu]].c_str(), obj_out.error.c_str());
         std::vector<bool> bad_obj(w_count, false);
         bad_obj[obj_out.error_tu] = true;

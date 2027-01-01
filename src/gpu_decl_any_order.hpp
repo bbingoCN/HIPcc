@@ -1,5 +1,5 @@
 #pragma once
-// Declares most names of a large file with many workers at the same time, in any order.
+// Declares most names of a file with many workers at the same time, in any order.
 //
 // One worker that goes through the declarations in order always knows what a name means. Here, a table of all names comes
 // first, each with its position in the file, and then everything is declared whose parts are known, in rounds. A correct
@@ -16,7 +16,7 @@
 // The steps: k_ao_enter, k_ao_classify, k_ao_offsets, k_ao_tags, k_ao_round (several times), k_ao_rest, k_ao_finish.
 // Included by backend.hip after gpu_decl_pass.hpp.
 
-static constexpr uint32_t AO_HEADS = 16384u, AO_BLOOM_WORDS = 1024u, AO_PACKS = 63u, AO_MAX_ROUNDS = 12u;
+static constexpr uint32_t AO_HEADS = 16384u, AO_BLOOM_WORDS = 8192u, AO_PACKS = 63u, AO_MAX_ROUNDS = 12u;
 static constexpr uint32_t AO_NONE = UINT32_MAX;
 
 enum AoFlags : uint32_t {
@@ -38,16 +38,19 @@ struct AoPacks { uint32_t n, start; struct { uint32_t item, align; } at[AO_PACKS
 
 struct AoRun {
     TokenStreamSoA ts;
-    const TuDesc* tus; const uint32_t* files; uint32_t n_files; // the large files
-    PreDeclItem* items; uint32_t cap; uint32_t* cnts;           // of each chunk
-    const uint32_t* base;                                       // number of the first item of each chunk
+    uint32_t n_files, n_chunks;  // a chunk is up to PRE_WINDOW declarations of one file
+    PreDeclItem* items;          // of all files
+    const uint32_t* base;        // of each chunk: its first item,
+    uint32_t* cnts;              // how many it has,
+    const uint32_t* file_of;     // and its file
+    const uint32_t* file_chunks; // [n_files + 1]: the first chunk of each file
     TuEnv* envs;
     AoItem* info; AoName* names; int32_t* heads; uint32_t* bloom; AoCounts* counts; AoPacks* packs;
     FuncJob* jobs; uint32_t max_jobs; uint32_t* num_jobs;
     DeferredFuncDecl* funcs; uint32_t* num_funcs; uint32_t max_funcs;
     DeferredStructDef* structs; uint32_t* num_structs; uint32_t max_structs;
     DeferredGlobalInit* inits; uint32_t* num_inits; uint32_t max_inits;
-    uint32_t* rest;     // for k_ao_rest(): chunk << 16 | number of the item
+    uint32_t* rest;     // for k_ao_rest(): chunk << 8 | number of the item
     uint32_t* progress; // [0]: left to try, [1]: done in this round, [2]: entries in rest, [3]: the next of them
 };
 
@@ -63,7 +66,7 @@ __device__ inline void ao_name_tokens(const TokenStreamSoA& ts, const PreDeclIte
     const uint8_t* kinds = ts.d_kind;
     tag = name = AO_NONE;
     if (kind == PRE_FWD_TAG) tag = it.aux0;
-    else if (kind == PRE_ENUM) tag = it.aux0;
+    else if (kind == PRE_ENUM) { tag = it.aux0; if (it.meta >> 18 & 1u) name = it.aux1; }
     else if (kind == PRE_FUNC || kind == PRE_VAR) name = it.aux0;
     else if (kind == PRE_ADDRESSABLE) name = it.start_pos;
     else if (kind == PRE_EXTERN_TYPEOF) {
@@ -84,6 +87,13 @@ __device__ inline void ao_name_tokens(const TokenStreamSoA& ts, const PreDeclIte
         for (uint32_t p = it.start_pos; p + 2u < it.end_pos; p++) { // `(*name)(...)`
             if (__ldg(kinds + p) != TK_LPAREN || __ldg(kinds + p + 1u) != TK_STAR) continue;
             for (p += 2u; p < it.end_pos && __ldg(kinds + p) != TK_RPAREN; p++) if (__ldg(kinds + p) == TK_IDENT) { name = p; return; }
+            return;
+        }
+        for (uint32_t p = it.start_pos + 2u; p + 3u < it.end_pos; p++) { // `type name(...)`, `type (name)(...)`
+            if (__ldg(kinds + p) != TK_LPAREN) continue;
+            const uint8_t before = __ldg(kinds + p - 2u);
+            if (__ldg(kinds + p + 1u) == TK_IDENT && __ldg(kinds + p + 2u) == TK_RPAREN && __ldg(kinds + p + 3u) == TK_LPAREN) name = p + 1u;
+            else if (__ldg(kinds + p - 1u) == TK_IDENT && before != TK_TYPEDEF && before != TK_EXTENSION && before != TK_CONST && before != TK_VOLATILE && before != TK_STRUCT && before != TK_UNION && before != TK_ENUM) name = p - 1u;
             return;
         }
     } else if (kind == PRE_EXTERN_VAR) {
@@ -107,14 +117,15 @@ __device__ __forceinline__ uint32_t ao_bloom_bit(uint64_t h) { return (uint32_t)
 
 // Puts all names into lists by their hash, and notes the names that are declared where only k_decl_pass understands it.
 __global__ __launch_bounds__(32) void k_ao_enter(AoRun r) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W, lane = threadIdx.x;
-    if (g >= r.n_files) return;
+    const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
+    if (chunk >= r.n_chunks) return;
+    const uint32_t g = r.file_of[chunk];
     const TokenStreamSoA& ts = r.ts;
     int32_t* heads = r.heads + (size_t)g * 2u * AO_HEADS;
     uint32_t* bloom = r.bloom + (size_t)g * AO_BLOOM_WORDS;
     AO_FOR_ITEMS(r, chunk, i, lane) {
         if (i >= i_n) continue;
-        const PreDeclItem it = r.items[(size_t)chunk * r.cap + i];
+        const PreDeclItem it = r.items[r.base[chunk] + i];
         const uint32_t n = r.base[chunk] + i, kind = it.meta >> 24;
         uint32_t tok[2];
         ao_name_tokens(ts, it, tok[0], tok[1]);
@@ -151,10 +162,11 @@ __global__ __launch_bounds__(32) void k_ao_enter(AoRun r) {
 
 // Decides what can be declared in any order, and counts what it needs.
 __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W, lane = threadIdx.x;
-    if (g >= r.n_files) return;
+    const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
+    if (chunk >= r.n_chunks) return;
+    const uint32_t g = r.file_of[chunk];
     const TokenStreamSoA& ts = r.ts;
-    const TuEnv& env = r.envs[r.files[g]];
+    const TuEnv& env = r.envs[g];
     const int32_t* heads = r.heads + (size_t)g * 2u * AO_HEADS;
     const uint32_t* bloom = r.bloom + (size_t)g * AO_BLOOM_WORDS;
     uint32_t total[3] = {};
@@ -162,7 +174,7 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
         uint32_t need[3] = {}, flags = 0u;
         const uint32_t n = r.base[chunk] + i;
         if (i < i_n) {
-            const PreDeclItem it = r.items[(size_t)chunk * r.cap + i];
+            const PreDeclItem it = r.items[r.base[chunk] + i];
             const uint32_t kind = it.meta >> 24, sub = it.meta >> 16 & 0xFFu;
             // Calls f(number, what) for each other declaration of the name k of this item. False if a shared header has the name.
             auto others = [&](uint32_t k, auto&& f) {
@@ -183,7 +195,8 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                 const uint32_t b = ao_bloom_bit(__ldg(ts.d_val + name));
                 const bool elsewhere = __ldg(bloom + b / 32u) >> (b % 32u) & 1u;
                 bool good = false, mine = true; // can be done in any order; this is the one that counts
-                if (kind == PRE_TYPEDEF || kind == PRE_STRUCT) good = others(1u, [&](uint32_t e, uint32_t) { mine &= e > me; }) && mine;
+                if (kind == PRE_TYPEDEF) good = others(1u, [&](uint32_t e, uint32_t) { mine &= e > me; }); // any others say the same
+                else if (kind == PRE_STRUCT || kind == PRE_ENUM) good = others(1u, [&](uint32_t e, uint32_t) { mine &= e > me; }) && mine;
                 else if (kind == PRE_FUNC) {
                     const uint32_t own = r.names[me].what;
                     uint32_t bodies = (own & AO_VALUE) != 0u, all = own >> 16;
@@ -207,7 +220,8 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                     }) && same && values <= 1u && special == ((best_what & AO_SPECIAL) != 0u) && (rank(best_what) < 2u || externs == 1u);
                     mine = best == me;
                 }
-                if (good) flags |= !mine ? AO_DONE : kind == PRE_VAR ? AO_NAME | AO_REST : AO_NAME | AO_TRY;
+                if (good && kind == PRE_ENUM) flags |= AO_NAME;
+                else if (good) flags |= !mine ? AO_DONE : kind == PRE_VAR ? AO_NAME | AO_REST : AO_NAME | AO_TRY;
             }
             if (kind == PRE_STRUCT && !(sub & 4u)) flags |= AO_TRY;
             if (kind == PRE_ENUM) {
@@ -219,11 +233,12 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                     first = depth == 0 && k == TK_COMMA;
                     depth += (k == TK_LPAREN) - (k == TK_RPAREN);
                 }
-                flags |= AO_TRY | constants << 8;
+                if (name == AO_NONE || (flags & AO_NAME)) flags |= AO_TRY;
+                flags |= constants << 8;
                 need[0] = constants;
             }
             need[0] += (flags & AO_TAG ? 1u : 0u) + (flags & AO_NAME ? 1u : 0u);
-            need[1] = (flags & AO_TAG) || (kind == PRE_STRUCT && !(sub & 2u) && (flags & AO_NAME)) ? 1u : 0u;
+            need[1] = (flags & AO_TAG) || ((kind == PRE_STRUCT ? !(sub & 2u) : kind == PRE_ENUM && it.aux0 == AO_NONE) && (flags & AO_NAME)) ? 1u : 0u;
             need[2] = kind == PRE_FUNC && (flags & AO_NAME) && sub == 2u && it.aux1 > it.end_pos ? 1u : 0u;
         }
         uint32_t before[3];
@@ -244,20 +259,20 @@ struct AoPackState { uint8_t pack_align, pack_sp, pack_stk[8]; };
 __global__ __launch_bounds__(32) void k_ao_offsets(AoRun r) {
     const uint32_t g = blockIdx.x, lane = threadIdx.x;
     if (g >= r.n_files) return;
-    TuEnv& env = r.envs[r.files[g]];
+    TuEnv& env = r.envs[g];
     AoPacks& packs = r.packs[g];
     AoPackState state{};
     if (lane == 0) {
         if (env.num_types < TID_FIRST_CUSTOM) tu_init_builtin_types(env);
-        AoCounts at = {env.num_syms, env.num_types, r.num_jobs[r.files[g]], 0u};
-        for (uint32_t c = g * GIANT_W; c < (g + 1u) * GIANT_W; c++) {
+        AoCounts at = {env.num_syms, env.num_types, r.num_jobs[g], 0u};
+        for (uint32_t c = r.file_chunks[g]; c < r.file_chunks[g + 1u]; c++) {
             const AoCounts n = r.counts[c];
             r.counts[c] = at;
             at.syms += n.syms; at.types += n.types; at.jobs += n.jobs;
         }
         env.num_syms = at.syms; env.num_types = at.types; // past the end, the batch is compiled again with larger tables
         if (at.jobs > r.max_jobs) { env.overflow |= 1u << TBL_JOBS; at.jobs = r.max_jobs; }
-        r.num_jobs[r.files[g]] = at.jobs;
+        r.num_jobs[g] = at.jobs;
         env.any_order       = 1u;
         env.single_threaded = 0u;
         env.sym_hash_ro     = 0u;
@@ -267,8 +282,8 @@ __global__ __launch_bounds__(32) void k_ao_offsets(AoRun r) {
         for (int k = 0; k < 8; k++) state.pack_stk[k] = env.pack_stk[k];
     }
     __syncwarp();
-    for (uint32_t c = g * GIANT_W; c < (g + 1u) * GIANT_W; c++) {
-        const PreDeclItem* items = r.items + (size_t)c * r.cap;
+    for (uint32_t c = r.file_chunks[g]; c < r.file_chunks[g + 1u]; c++) {
+        const PreDeclItem* items = r.items + r.base[c];
         for (uint32_t i0 = 0u, n = __ldg(r.cnts + c); i0 < n; i0 += 32u) {
             uint32_t found = __ballot_sync(0xFFFFFFFFu, i0 + lane < n && __ldg(&items[i0 + lane].meta) >> 24 == PRE_PRAGMA);
             if (lane != 0) continue;
@@ -286,18 +301,19 @@ __global__ __launch_bounds__(32) void k_ao_offsets(AoRun r) {
 
 // Creates all tags, so that whatever comes next can refer to them.
 __global__ __launch_bounds__(32) void k_ao_tags(AoRun r) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W, lane = threadIdx.x;
-    if (g >= r.n_files) return;
+    const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
+    if (chunk >= r.n_chunks) return;
+    const uint32_t g = r.file_of[chunk];
     const TokenStreamSoA& ts = r.ts;
-    TuEnv& env = r.envs[r.files[g]];
+    TuEnv& env = r.envs[g];
     const AoCounts at = r.counts[chunk];
     AO_FOR_ITEMS(r, chunk, i, lane) {
         if (i >= i_n) continue;
         AoItem& info = r.info[r.base[chunk] + i];
         info.sid += at.syms; info.tid += at.types; info.job += at.jobs;
-        const PreDeclItem it = r.items[(size_t)chunk * r.cap + i];
+        const PreDeclItem it = r.items[r.base[chunk] + i];
         const uint32_t kind = it.meta >> 24, sub = it.meta >> 16 & 0xFFu;
-        const bool has_type = (info.flags & AO_TAG) || (kind == PRE_STRUCT && !(sub & 2u) && (info.flags & AO_NAME));
+        const bool has_type = (info.flags & AO_TAG) || ((kind == PRE_STRUCT ? !(sub & 2u) : kind == PRE_ENUM && it.aux0 == AO_NONE) && (info.flags & AO_NAME));
         if (kind == PRE_ENUM) info.job = 0u;
         if (!has_type || info.tid >= env.max_types) continue;
         const uint8_t kw = kind == PRE_FWD_TAG ? (uint8_t)it.start_pos : kind == PRE_ENUM ? (uint8_t)TK_ENUM : sub & 1u ? (uint8_t)TK_UNION : (uint8_t)TK_STRUCT;
@@ -354,6 +370,11 @@ __device__ inline bool ao_next_constant(const TokenStreamSoA& ts, uint32_t& p, u
     if (p >= end) return false;
     name = p++;
     s = e = 0u;
+    while (p < end && __ldg(ts.d_kind + p) == TK_ATTRIBUTE) {
+        int depth = 0;
+        do { p++; const uint8_t k = p < end ? __ldg(ts.d_kind + p) : (uint8_t)TK_RPAREN; depth += (k == TK_LPAREN) - (k == TK_RPAREN); } while (p < end && depth > 0);
+        p++;
+    }
     if (p >= end || __ldg(ts.d_kind + p) != TK_ASSIGN) return true;
     s = e = p + 1u;
     for (int depth = 0; e < end; e++) {
@@ -371,19 +392,28 @@ __device__ inline void ao_add_constant(const TokenStreamSoA& ts, TuEnv& env, uin
     env.syms[sid] = c;
     tu_link_sym(env, env.sym_hash, sid);
 }
-__device__ inline void ao_finish_enum(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it, const AoRange& range) {
-    uint32_t tid = 0u;
-    if (it.aux0 == AO_NONE || !tu_lookup_tag_tid(env, ts.d_src, __ldg(ts.d_val + it.aux0), ts.d_src + __ldg(ts.d_off + it.aux0), __ldg(ts.d_len + it.aux0), tid)) return;
+// The symbol of the first constant of an enum: its tag and its name come first.
+__device__ __forceinline__ uint32_t ao_first_constant(const AoItem& info) { return info.sid + (info.flags & AO_TAG ? 1u : 0u) + (info.flags & AO_NAME ? 1u : 0u); }
+__device__ inline void ao_finish_enum(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it, const AoItem& info, const AoRange& range) {
+    uint32_t tid = info.tid;
+    if (it.aux0 == AO_NONE ? !(info.flags & AO_NAME) || tid >= env.max_types : !tu_lookup_tag_tid(env, ts.d_src, __ldg(ts.d_val + it.aux0), ts.d_src + __ldg(ts.d_off + it.aux0), __ldg(ts.d_len + it.aux0), tid)) return;
     set_enum_type(env.types[tid], range.negative, range.lowest, range.highest, (it.meta >> 17 & 1u) != 0u);
     __threadfence();
     env.types[tid].is_complete = 1;
+    const uint32_t sid = ao_first_constant(info) - 1u, name = it.aux1;
+    if (!(info.flags & AO_NAME) || sid >= env.max_syms) return;
+    SymRec s{};
+    s.name_hash = __ldg(ts.d_val + name); s.name_off = __ldg(ts.d_off + name); s.name_len = __ldg(ts.d_len + name);
+    s.type_id = tid; s.kind = SYM_TYPEDEF; s.is_defined = 1;
+    env.syms[sid] = s;
+    tu_link_sym(env, env.sym_hash, sid);
 }
 
 // Declares the constants of an enum. False if one depends on a name that isn't known, or needs more than the simple
 // evaluation; it goes on from there the next time. Large enums are left to ao_large_enum().
 __device__ inline bool ao_enum(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it, AoItem& info) {
     if (info.flags >> 8 > 64u) return false;
-    const uint32_t first_sid = info.sid + (info.flags & AO_TAG ? 1u : 0u);
+    const uint32_t first_sid = ao_first_constant(info);
     AoRange range;
     int64_t next = 0;
     bool large = false; // next is above INT64_MAX
@@ -399,7 +429,7 @@ __device__ inline bool ao_enum(const TokenStreamSoA& ts, TuEnv& env, const PreDe
         }
         range.add(next, large);
     }
-    ao_finish_enum(ts, env, it, range);
+    ao_finish_enum(ts, env, it, info, range);
     return true;
 }
 
@@ -419,7 +449,7 @@ static __device__ __noinline__ bool ao_any_value(const TokenStreamSoA& ts, TuEnv
 // Like ao_enum(), for any size and expression, with all lanes. Most constants of a large enum have a value of their own, so
 // each lane works one out. If one needs another of the same group, the group is done in order.
 __device__ inline bool ao_large_enum(const TokenStreamSoA& ts, TuEnv& env, const PreDeclItem& it, AoItem& info, AoGroup& group, uint32_t lane) {
-    const uint32_t first_sid = info.sid + (info.flags & AO_TAG ? 1u : 0u);
+    const uint32_t first_sid = ao_first_constant(info);
     AoRange range;
     int64_t next = 0;
     bool large = false;
@@ -457,17 +487,18 @@ __device__ inline bool ao_large_enum(const TokenStreamSoA& ts, TuEnv& env, const
         if (lane == 0 && info.job < done) info.job = done;
         __syncwarp();
     }
-    if (lane == 0) ao_finish_enum(ts, env, it, range);
+    if (lane == 0) ao_finish_enum(ts, env, it, info, range);
     return true;
 }
 
 // Tries everything that isn't done yet.
 __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
     __shared__ uint32_t s_sum;
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W, lane = threadIdx.x;
-    if (g >= r.n_files) return;
+    const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
+    if (chunk >= r.n_chunks) return;
+    const uint32_t g = r.file_of[chunk];
     const TokenStreamSoA& ts = r.ts;
-    const uint32_t tu = r.files[g], below = (1u << lane) - 1u;
+    const uint32_t tu = g, below = (1u << lane) - 1u;
     TuEnv& env = r.envs[tu];
     const AoPacks& packs = r.packs[g];
     uint32_t left = 0u, done = 0u;
@@ -476,7 +507,7 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
         const bool open = info && (info->flags & (AO_TRY | AO_DONE)) == AO_TRY;
         if (!__ballot_sync(0xFFFFFFFFu, open)) continue;
         PreDeclItem it{};
-        if (open) it = r.items[(size_t)chunk * r.cap + i];
+        if (open) it = r.items[r.base[chunk] + i];
         const uint32_t kind = it.meta >> 24, sub = it.meta >> 16 & 0xFFu;
         const uint32_t name = open ? r.names[(size_t)(r.base[chunk] + i) * 2u + 1u].tok : AO_NONE;
         const uint32_t name_sid = open ? info->sid + (info->flags & AO_TAG ? 1u : 0u) : 0u;
@@ -495,7 +526,8 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
                 const uint16_t q = (uint16_t)it.meta;
                 const uint16_t all = (uint16_t)(info->flags >> 8); // what any of its declarations says
                 const bool has_body = sub == 2u && it.aux1 > it.end_pos, gnu_inline = (q & SF_EXTERN) && (q & SF_INLINE), local = (q & SF_STATIC) || gnu_inline;
-                if (d >= r.max_funcs || name_sid >= env.max_syms) { if (d < r.max_funcs) r.funcs[d] = {tu, 0u, 0u, 0u, 0u, UINT32_MAX, 0, 1, 0}; good = true; s.name_len = 0u; } // the batch is compiled again
+                if (d >= r.max_funcs || name_sid >= env.max_syms) { if (d < r.max_funcs) r.funcs[d] = {tu, 0u, 0u, 0u, 0u, UINT32_MAX, 0, 1, 0}; good = true; s.name_len = 0u; // the batch is compiled again. Until then, the place of the function has something harmless
+                    if (has_body && info->job < r.max_jobs) { FuncJob j{}; j.tu_id = tu; j.sym_id = env.max_syms - 1u; j.func_flags = 1u; r.jobs[(size_t)tu * r.max_jobs + info->job] = j; } }
                 else {
                     s.type_id = UINT32_MAX; s.kind = SYM_FUNC; s.declared_static = all & SF_STATIC ? 1 : 0;
                     s.linkage = has_body ? (all & SF_STATIC || gnu_inline ? LINK_STATIC : LINK_GLOBAL) : all & SF_STATIC ? LINK_STATIC : LINK_EXTERN;
@@ -592,7 +624,7 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
         }
         if (open && kind == PRE_ENUM) good = ao_enum(ts, env, it, *info);
 
-        if (good && (info->flags & AO_NAME) && s.name_len && name_sid < env.max_syms) {
+        if (good && kind != PRE_ENUM && (info->flags & AO_NAME) && s.name_len && name_sid < env.max_syms) {
             env.syms[name_sid] = s;
             tu_link_sym(env, env.sym_hash, name_sid);
         }
@@ -610,14 +642,14 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
 // Lists what is left for k_ao_rest().
 __global__ __launch_bounds__(32) void k_ao_list(AoRun r) {
     const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
-    if (chunk / GIANT_W >= r.n_files) return;
+    if (chunk >= r.n_chunks) return;
     AO_FOR_ITEMS(r, chunk, i, lane) {
         const uint32_t mask = __ballot_sync(0xFFFFFFFFu, i < i_n && ((r.info[r.base[chunk] + i].flags & (AO_REST | AO_DONE)) == AO_REST ||
-                                                             ((r.info[r.base[chunk] + i].flags & (AO_TRY | AO_DONE)) == AO_TRY && r.items[(size_t)chunk * r.cap + i].meta >> 24 == PRE_ENUM)));
+                                                             ((r.info[r.base[chunk] + i].flags & (AO_TRY | AO_DONE)) == AO_TRY && r.items[r.base[chunk] + i].meta >> 24 == PRE_ENUM)));
         if (!mask) continue;
         uint32_t at = lane == 0 ? atomicAdd(&r.progress[2], (uint32_t)__popc(mask)) : 0u;
         at = __shfl_sync(0xFFFFFFFFu, at, 0);
-        if (mask >> lane & 1u) r.rest[at + (uint32_t)__popc(mask & ((1u << lane) - 1u))] = chunk << 16 | i;
+        if (mask >> lane & 1u) r.rest[at + (uint32_t)__popc(mask & ((1u << lane) - 1u))] = chunk << 8 | i;
     }
 }
 
@@ -631,8 +663,8 @@ __global__ __launch_bounds__(32) void k_ao_rest(AoRun r, uint32_t n) {
         if (lane == 0) s_next = atomicAdd(&r.progress[3], 1u);
         __syncwarp();
         if (s_next >= n) return;
-        const uint32_t at = r.rest[s_next], chunk = at >> 16, i = at & 0xFFFFu, tu = r.files[chunk / GIANT_W];
-        const PreDeclItem it = r.items[(size_t)chunk * r.cap + i];
+        const uint32_t at = r.rest[s_next], chunk = at >> 8, i = at & 0xFFu, tu = r.file_of[chunk];
+        const PreDeclItem it = r.items[r.base[chunk] + i];
         AoItem& info = r.info[r.base[chunk] + i];
         bool good = false;
         if (it.meta >> 24 == PRE_ENUM) good = ao_large_enum(r.ts, r.envs[tu], it, info, s_group, lane);
@@ -648,11 +680,12 @@ __global__ __launch_bounds__(32) void k_ao_rest(AoRun r, uint32_t n) {
 
 // Makes the unused entries harmless, and leaves only what isn't done in the lists for k_decl_pass.
 __global__ __launch_bounds__(32) void k_ao_finish(AoRun r) {
-    const uint32_t chunk = blockIdx.x, g = chunk / GIANT_W, lane = threadIdx.x;
-    if (g >= r.n_files) return;
+    const uint32_t chunk = blockIdx.x, lane = threadIdx.x;
+    if (chunk >= r.n_chunks) return;
+    const uint32_t g = r.file_of[chunk];
     const TokenStreamSoA& ts = r.ts;
-    TuEnv& env = r.envs[r.files[g]];
-    PreDeclItem* items = r.items + (size_t)chunk * r.cap;
+    TuEnv& env = r.envs[g];
+    PreDeclItem* items = r.items + r.base[chunk];
     uint32_t kept = 0u;
     AO_FOR_ITEMS(r, chunk, i, lane) {
         PreDeclItem it{};
@@ -666,7 +699,8 @@ __global__ __launch_bounds__(32) void k_ao_finish(AoRun r) {
                 SymRec none{};
                 none.kind = SYM_TAG; none.type_id = TID_I32;
                 const uint32_t first = info.sid + (info.flags & AO_TAG ? 1u : 0u), n = (info.flags & AO_NAME ? 1u : 0u) + (kind == PRE_ENUM ? info.flags >> 8 : 0u);
-                for (uint32_t k = kind == PRE_ENUM ? info.job : 0u; k < n && first + k < env.max_syms; k++) env.syms[first + k] = none;
+                const uint32_t constants = ao_first_constant(info) - first;
+                for (uint32_t k = 0u; k < n && first + k < env.max_syms; k++) if (kind != PRE_ENUM || k < constants || k - constants >= info.job) env.syms[first + k] = none;
                 if (kind == PRE_ENUM && (info.flags & AO_TAG) && info.tid < env.max_types) env.types[info.tid].is_complete = 1;
             }
             if (kind == PRE_EXTERN_TYPEOF && ao_same_name(ts, it.aux0, it.aux0 + 2u)) { // `extern typeof(x) x;` says nothing if there is an x
@@ -685,11 +719,11 @@ __global__ __launch_bounds__(32) void k_ao_finish(AoRun r) {
 }
 
 // The sizes of arrays of structs, after all structs have theirs.
-__global__ __launch_bounds__(64) void k_ao_size_arrays(const uint32_t* __restrict__ d_files, uint32_t n_files, TuEnv* __restrict__ d_envs) {
+__global__ __launch_bounds__(64) void k_ao_size_arrays(uint32_t n_files, TuEnv* __restrict__ d_envs) {
     constexpr uint32_t PARTS = 8u;
     const uint32_t g = blockIdx.x / PARTS;
     if (g >= n_files) return;
-    TuEnv& env = d_envs[d_files[g]];
+    TuEnv& env = d_envs[g];
     for (uint32_t t = blockIdx.x % PARTS * blockDim.x + threadIdx.x; t < env.num_types && t < env.max_types; t += PARTS * blockDim.x) size_array(env, t);
 }
 
@@ -697,7 +731,7 @@ __global__ __launch_bounds__(64) void k_ao_size_arrays(const uint32_t* __restric
 __global__ void k_ao_settle(AoRun r, uint32_t single_threaded) {
     const uint32_t g = blockIdx.x * blockDim.x + threadIdx.x;
     if (g >= r.n_files) return;
-    TuEnv& env = r.envs[r.files[g]];
+    TuEnv& env = r.envs[g];
     env.settled_syms = env.num_syms; env.settled_types = env.num_types;
     env.single_threaded = single_threaded;
 }

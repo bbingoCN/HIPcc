@@ -2,7 +2,7 @@
 """Random declarations outside of functions: hip-cc and clang must agree on the size, place and value of everything.
 
 Structs whose members depend on the size of other structs, variables with all kinds of values and attributes, some of
-them declared several times, names declared with typeof, and enums of any size. Each file is compiled twice, once the way large files are read.
+them declared several times, names declared with typeof, and enums of any size. Each file is compiled twice, once with one worker for all declarations.
 
 usage: fuzz_decls.py [first seed] [count]
 Failing programs are kept in build/fuzz_decls/<seed>.c. Set HIP_CC to test another binary.
@@ -143,7 +143,7 @@ class Gen:
         for n in range(r.randrange(5, 45)): (self.struct if r.random() < .4 else self.variable)(n)
         if r.random() < .4: self.enum(0)
         self.out += ["int twice(int x) { return 2 * x; }", "struct later { int x; };",
-                     "static unsigned char bytes[100000];", "static void copy(const void *p, unsigned long n) { for (unsigned long i = 0; i < n; i++) bytes[i] = ((const unsigned char *)p)[i]; }",
+                     "static unsigned char bytes[1 << 24];", "static void copy(const void *p, unsigned long n) { for (unsigned long i = 0; i < n; i++) bytes[i] = ((const unsigned char *)p)[i]; }",
                      "static void pointer(const void *p, unsigned long at) { // their values differ, so what they point to is shown",
                      '    printf(p == (void *)pick ? "pick " : p ? "\'%s\' " : "0 ", (const char *)p);', "    for (int i = 0; i < 8; i++) bytes[at + i] = 0;", "}",
                      "static void dump(const char *name, const void *p, unsigned long n, unsigned long align) {", '    printf("%s %lu %d:", name, n, (int)((unsigned long)p % align));',
@@ -168,7 +168,7 @@ def main():
         with ThreadPoolExecutor(6) as ex: ref = list(ex.map(lambda s: sh([clang, "-w", "-O0", "-fuse-ld=lld", f"{d}/{s}.c", "-o", f"{d}/{s}.ref"]), seeds))
         good = [s for s, x in zip(seeds, ref) if x[0] == 0]
         refused += len(seeds) - len(good)
-        for how, env in (("small", {"HIP_CC_LARGE_FILE": "99999999"}), ("large", {"HIP_CC_LARGE_FILE": "1"})):
+        for how, env in (("any order", {}), ("in order", {"HIP_CC_IN_ORDER": "1"})):
             os.makedirs(f"{d}/{how}", exist_ok=True)
             log = sh([compiler, "-w", "--outdir", f"{d}/{how}"] + [f"{d}/{s}.c" for s in good], env, 120)[1].decode(errors="replace")
 
@@ -186,7 +186,7 @@ def main():
                 if not why: same += 1; continue
                 bad += 1
                 shutil.copy(f"{d}/{s}.c", f"{keep}/{s}.c")
-                if bad <= 12: print(f"seed {s}, read as a {how} file: {why}", flush=True)
+                if bad <= 12: print(f"seed {s}, {how}: {why}", flush=True)
     print(f"{bad} bad, {same} the same as clang's, {refused} refused by clang")
     return bad != 0
 

@@ -58,7 +58,7 @@ struct InitList {
         const bool wide = (cur.ts->d_flags[cur.pos + n] & TF_WIDE) != 0;
         if (wide ? et.size < 2 : (et.kind != TY_I8 && et.kind != TY_U8)) return false;
         const bool braced = n == 1u;
-        while (cur.kind(n) == TK_STR) n++;
+        n = cur.after_strings(cur.pos + n) - cur.pos;
         if (!braced) return cur.kind(n) != TK_LBRACK && cur.kind(n) != TK_PLUS && cur.kind(n) != TK_MINUS;
         if (cur.kind(n) == TK_COMMA) n++;
         return cur.kind(n) == TK_RBRACE;
