@@ -127,10 +127,10 @@ void gpu_pp_refresh_pch_states(
         h_ptus[k].vfs_file_id = synth_pch_fids[k];
     }
     TuDesc* d_ptus = nullptr;
-    HIP_CHECK(hipMalloc(&d_ptus, sizeof(TuDesc) * K));
+    HIP_CHECK(gpu_malloc(&d_ptus, sizeof(TuDesc) * K));
     HIP_CHECK(hipMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, hipMemcpyHostToDevice));
     run_gpu_pp_refresh_pch_states(vfs, d_ptus, K, out_ms);
-    hipFree(d_ptus);
+    gpu_free(d_ptus);
 }
 
 void gpu_frontend_invalidate_pp_cache() {

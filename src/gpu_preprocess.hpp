@@ -7821,22 +7821,23 @@ __global__ void k_vfs_compile_macros(
     GpuVfs vfs, VfsMacroDef* __restrict__ d_defs, uint32_t num_defs, const VfsMacroParam* __restrict__ d_params, const char* __restrict__ d_text,
     IfBcInst* __restrict__ d_if_bc, uint32_t* __restrict__ d_bc_bump, uint32_t max_if_bc, bool unsigned_char)
 {
-    const uint32_t id = blockIdx.x * blockDim.x + threadIdx.x;
-    if (id >= num_defs) return;
+    // Each worker needs a whole stack, so there are not as many as macros.
+    for (uint32_t id = blockIdx.x * blockDim.x + threadIdx.x; id < num_defs; id += gridDim.x * blockDim.x) {
     VfsMacroDef& m = d_defs[id];
-    if (m.body_len == 0u || m.body_len > 256u || (m.flags & (VMD_HAS_HASH | VMD_SIMPLE_INT)) || m.is_variadic || m.num_params > 8) return;
+    if (m.body_len == 0u || m.body_len > 256u || (m.flags & (VMD_HAS_HASH | VMD_SIMPLE_INT)) || m.is_variadic || m.num_params > 8) continue;
     IfBcInst tmp[32];
     IfBcCompiler comp{d_text, m.body_off, m.body_off + m.body_len, tmp, 0u, 31u, true, &vfs, -1, unsigned_char, &m, d_params};
-    if (!comp.whole(comp.p, comp.end)) return;
+    if (!comp.whole(comp.p, comp.end)) continue;
     comp.parse_expr(0);
     comp.skip_ws();
-    if (!comp.ok || comp.p != comp.end || comp.cnt == 0u) return;
+    if (!comp.ok || comp.p != comp.end || comp.cnt == 0u) continue;
     tmp[comp.cnt++] = {0ULL, 0u, 0u, IBC_END, 0u};
     const uint32_t base = atomicAdd(d_bc_bump, comp.cnt);
     if (base + comp.cnt > max_if_bc) return;
     for (uint32_t k = 0; k < comp.cnt; k++) d_if_bc[base + k] = tmp[k];
     m.if_args_apart = comp.apart;
     m.if_bc = base + 1u;
+    }
 }
 
 __global__ void k_vfs_compile_ifs(
@@ -10683,13 +10684,13 @@ struct PpDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) HIP_CHECK(hipFree(ptr));
-            HIP_CHECK(hipMalloc(&ptr, bytes));
+            if (ptr) HIP_CHECK(gpu_free(ptr));
+            HIP_CHECK(gpu_malloc(&ptr, bytes));
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { hipFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { gpu_free(ptr); ptr = nullptr; cap = 0; } }
 };
 
 // Two-stage miss deduplication + TRUE super-heavy-first LPT bucketing (top ~1% stragglers launch at t=0.00ms!)
@@ -10801,7 +10802,7 @@ __global__ void k_pp_recheck_dups(
 #include "gpu_shared_text.hpp"
 
 struct GpuPpCache {
-    StBufs shared[2]; // see gpu_frontend_use_slot()
+    StBufs shared[3]; // see gpu_frontend_use_slot()
     int    slot = 0;
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
@@ -11267,11 +11268,11 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     uint32_t *d_vnl = nullptr, *d_vdcnt = nullptr, *d_vdoff = nullptr;
     uint32_t *d_vnl_pre = C.chunk_nl.ensure<uint32_t>(vchunks + 1);
     uint8_t  *d_chunk_st = C.chunk_st.ensure<uint8_t>(vchunks + 1);
-    HIP_CHECK(hipMalloc(&d_vdfa,     sizeof(uint64_t) * vchunks));
-    HIP_CHECK(hipMalloc(&d_vdfa_pre, sizeof(uint64_t) * vchunks));
-    HIP_CHECK(hipMalloc(&d_vnl,      sizeof(uint32_t) * (vchunks + 1)));
-    HIP_CHECK(hipMalloc(&d_vdcnt,    sizeof(uint32_t) * (vchunks + 1)));
-    HIP_CHECK(hipMalloc(&d_vdoff,    sizeof(uint32_t) * (vchunks + 1)));
+    HIP_CHECK(gpu_malloc(&d_vdfa,     sizeof(uint64_t) * vchunks));
+    HIP_CHECK(gpu_malloc(&d_vdfa_pre, sizeof(uint64_t) * vchunks));
+    HIP_CHECK(gpu_malloc(&d_vnl,      sizeof(uint32_t) * (vchunks + 1)));
+    HIP_CHECK(gpu_malloc(&d_vdcnt,    sizeof(uint32_t) * (vchunks + 1)));
+    HIP_CHECK(gpu_malloc(&d_vdoff,    sizeof(uint32_t) * (vchunks + 1)));
     HIP_CHECK(hipMemset(d_vnl + vchunks, 0, sizeof(uint32_t)));
     HIP_CHECK(hipMemset(d_vdcnt + vchunks, 0, sizeof(uint32_t)));
 
@@ -11301,8 +11302,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 
     uint32_t* d_dir_keys = nullptr;
     int32_t*  d_owner_fid = nullptr;
-    HIP_CHECK(hipMalloc(&d_dir_keys,  sizeof(uint32_t) * (total_dirs + 1)));
-    HIP_CHECK(hipMalloc(&d_owner_fid, sizeof(int32_t)  * (total_dirs + 1)));
+    HIP_CHECK(gpu_malloc(&d_dir_keys,  sizeof(uint32_t) * (total_dirs + 1)));
+    HIP_CHECK(gpu_malloc(&d_owner_fid, sizeof(int32_t)  * (total_dirs + 1)));
     HIP_CHECK(hipMemset(d_owner_fid, 0xFF, sizeof(int32_t) * (total_dirs + 1)));
 
     k_vfs_dir_emit<<<vgrid, 256>>>(vfs.d_data, vn, d_vdfa_pre, d_vnl_pre, d_vdcnt, d_vdoff, vchunks, d_dirs, d_dir_keys);
@@ -11315,8 +11316,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     }
     if (tr0) hipEventRecord(p0e[1]);
 
-    hipFree(d_vdfa); hipFree(d_vdfa_pre); hipFree(d_vnl);
-    hipFree(d_vdcnt); hipFree(d_vdoff); hipFree(d_dir_keys);
+    gpu_free(d_vdfa); gpu_free(d_vdfa_pre); gpu_free(d_vnl);
+    gpu_free(d_vdcnt); gpu_free(d_vdoff); gpu_free(d_dir_keys);
 
     uint32_t num_predefs = 0;
     VfsMacroDef*   d_defs   = nullptr;
@@ -11512,7 +11513,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, C.unsigned_char, {}, C.assembler, C.has_mark_byte ? nullptr : d_digits};
     PpTuState*  d_tstate  = C.tmpl_state.ensure<PpTuState>(1);
     PpChunk*    d_tchunks = nullptr;
-    HIP_CHECK(hipMalloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
+    HIP_CHECK(gpu_malloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
     while (true) { // again with larger tables if one was full
     uint32_t tmpl_max_macros = pp_macros_per_tu(linux_hdrs);
     C.tmpl_hash_cap   = want_hash_cap;
@@ -11553,7 +11554,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     }
     sh.notes = {}; // the #ifs that are folded next report nothing
     uint32_t* d_reinc_tmpl = nullptr;
-    HIP_CHECK(hipMalloc(&d_reinc_tmpl, once_words * sizeof(uint32_t)));
+    HIP_CHECK(gpu_malloc(&d_reinc_tmpl, once_words * sizeof(uint32_t)));
     HIP_CHECK(hipMemset(d_reinc_tmpl, 0, once_words * sizeof(uint32_t)));
     if (tr0) hipEventRecord(p0e[5]);
 
@@ -11587,15 +11588,15 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             HIP_CHECK(hipMemset(d_cnts + 15, 0, sizeof(uint32_t)));
             k_vfs_compile_ifs<<<(h_num_ifs + 127u) / 128u, 128u>>>(
                 vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc, d_owner_fid, C.unsigned_char);
-            if (C.num_vmd_defs) k_vfs_compile_macros<<<(C.num_vmd_defs + 127u) / 128u, 128u>>>(vfs, d_defs, C.num_vmd_defs, d_params, d_text, d_if_bc, d_cnts + 15, max_if_bc, C.unsigned_char);
+            if (C.num_vmd_defs) k_vfs_compile_macros<<<std::min((C.num_vmd_defs + 127u) / 128u, (uint32_t)gpu_dev_info().sm_count * 2u), 128u>>>(vfs, d_defs, C.num_vmd_defs, d_params, d_text, d_if_bc, d_cnts + 15, max_if_bc, C.unsigned_char);
         }
         if (getenv("HIP_CC_TRACE")) {
             HIP_CHECK(hipMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), hipMemcpyDeviceToHost));
         }
     }
-    hipFree(d_owner_fid);
-    hipFree(d_tmpl_fids);
-    hipFree(d_reinc_tmpl);
+    gpu_free(d_owner_fid);
+    gpu_free(d_tmpl_fids);
+    gpu_free(d_reinc_tmpl);
 
     uint32_t tmpl_nc = 0;
     HIP_CHECK(hipMemcpy(&tmpl_nc, d_cnts + 4, sizeof(uint32_t), hipMemcpyDeviceToHost));
@@ -11831,9 +11832,9 @@ inline bool run_gpu_preprocessor_once(
     uint32_t* d_p1_prof = nullptr;
     uint32_t* d_fb_diag = nullptr;
     if (tr) {
-        HIP_CHECK(hipMalloc(&d_p1_prof, 40 * sizeof(uint32_t)));
+        HIP_CHECK(gpu_malloc(&d_p1_prof, 40 * sizeof(uint32_t)));
         HIP_CHECK(hipMemset(d_p1_prof, 0, 40 * sizeof(uint32_t)));
-        HIP_CHECK(hipMalloc(&d_fb_diag, 4 * sizeof(uint32_t)));
+        HIP_CHECK(gpu_malloc(&d_fb_diag, 4 * sizeof(uint32_t)));
         HIP_CHECK(hipMemset(d_fb_diag, 0, 4 * sizeof(uint32_t)));
         HIP_CHECK(hipMemset((uint32_t*)C.p1_hdr_bumps.ptr + 2, 0, 2 * sizeof(uint32_t)));
     }
@@ -11870,7 +11871,7 @@ inline bool run_gpu_preprocessor_once(
             fprintf(stderr, "[TRACE-PP-P1-FB] h_num_fb=%u/%u first(fid=%u reason=%u dir=%u iffb_st=%u txt=\"%s\")\n",
                     h_num_fb, num_tus, fd[0], fd[1], fd[2], fd[3], dtxt);
         }
-        hipFree(d_fb_diag);
+        gpu_free(d_fb_diag);
     }
     if (h_num_fb > 0) {
         k_pp_clone_template<<<h_num_fb, 256>>>(
@@ -11895,7 +11896,7 @@ inline bool run_gpu_preprocessor_once(
                 skel_workers, ms(tp1, tp2), ms(tp2, std::chrono::high_resolution_clock::now()), t[1] / std::max(t[2], 1u), t[0], t[2], t[5] / std::max(t[6], 1u), t[4], t[6], t[13], t[14], t[15], t[16], t[17], t[9] / std::max(t[10], 1u), t[8], t[10]);
     }
     if (pp_grow_tables(vfs, d_states, num_tus, max_macros_per_tu, max_chunks_per_tu)) {
-        if (d_p1_prof) hipFree(d_p1_prof);
+        if (d_p1_prof) gpu_free(d_p1_prof);
         return false;
     }
     if (!pp_read_notes(sh.notes, C.report.notes)) { pp_reset_header_caches(vfs); return false; }
@@ -12144,7 +12145,7 @@ inline bool run_gpu_preprocessor_once(
         };
         if (!num_misses) run.stage_cap = C.stage_buf.cap;
         if (!pp_finish_expand(run, h_tu_coff, load_bases, base, C.report.exp_err)) {
-            if (d_p1_prof) hipFree(d_p1_prof);
+            if (d_p1_prof) gpu_free(d_p1_prof);
             pp_reset_header_caches(vfs);
             HIP_CHECK(hipMemset(C.hcache_state.ptr, 0, sizeof(uint32_t) * (size_t)C.hcache_buckets * 2u));
             HIP_CHECK(hipMemset(C.hcache_bumps.ptr, 0, sizeof(uint32_t) * 16));
@@ -12168,9 +12169,9 @@ inline bool run_gpu_preprocessor_once(
     } else total_pp_bytes = share_text(C.shared[C.slot], C.prim_tmp, sources, d_flat_chunks, total_chunks, d_cout_len, d_cout_off, d_stage_off, d_tu_coff, num_tus, ts.shared);
 
     if (total_pp_bytes + 64u > ts.src_cap) {
-        if (ts.d_src) hipFree(ts.d_src);
+        if (ts.d_src) gpu_free(ts.d_src);
         ts.src_cap = total_pp_bytes + (total_pp_bytes >> 3) + 65536u;
-        HIP_CHECK(hipMalloc(&ts.d_src, ts.src_cap));
+        HIP_CHECK(gpu_malloc(&ts.d_src, ts.src_cap));
     }
     ts.src_size = total_pp_bytes;
     C.report.total_chunks = total_chunks;
@@ -12239,7 +12240,7 @@ inline bool run_gpu_preprocessor_once(
             if (C.p1_hdr_bumps.ptr) HIP_CHECK(hipMemcpy(p1b, C.p1_hdr_bumps.ptr, sizeof(p1b), hipMemcpyDeviceToHost));
             fprintf(stderr, "[TRACE-PP-P1] slow_tu=%uKclk@fid=%u[%s] (gap=%uKclk def=%uKclk inc=%uKclk if=%uKclk[dir=%u fb=%u fbKclk=%u maxFb=%uKclk:\"%s\"] dirs=%u gapB=%u chunks=%u p1hdr[hit=%u fill=%u acts=%u])\n",
                     p1[0], p1[1], p1_path, p1[2], p1[3], p1[4], p1[5], p1[9], p1[10], p1[11], p1[12], fb_txt, p1[6], p1[7], p1[8], p1b[2], p1b[3], p1b[0]);
-            hipFree(d_p1_prof);
+            gpu_free(d_p1_prof);
         }
         fflush(stderr);
         hipEventDestroy(et0); hipEventDestroy(et1); hipEventDestroy(et2); hipEventDestroy(et3);

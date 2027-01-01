@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include <map>
 #include <stdint.h>
 #include <string>
 #include <string_view>
@@ -267,6 +268,22 @@ struct Predefines {
         } else t += " 1";
         add(t);
         return "";
+    }
+
+    // The macro that a -D (its text) or -U ("-UNAME") option is about
+    static std::string option_name(const std::string& opt) {
+        const std::string t = opt.rfind("-U", 0) == 0 ? opt.substr(2) : opt;
+        return t.substr(0, name_len(t));
+    }
+    // The options that turn the macros `from` into `to`. Only for macros without parameters.
+    static std::vector<std::string> options_between(const Predefines& from, const Predefines& to) {
+        std::map<std::string, std::string> a, b;
+        for (const Macro& m : from.list) a[m.name] = m.text;
+        for (const Macro& m : to.list) b[m.name] = m.text;
+        std::vector<std::string> r;
+        for (const auto& [name, text] : a) if (!b.count(name)) r.push_back("-U" + name);
+        for (const auto& [name, text] : b) if (const auto it = a.find(name); it == a.end() || it->second != text) r.push_back(name + "=" + text.substr(std::min(text.size(), name.size() + 1)));
+        return r;
     }
 
     std::string source() const {

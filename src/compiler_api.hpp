@@ -3,6 +3,7 @@
 #include <vector>
 #include <string>
 #include <functional>
+#include <memory>
 #include <fcntl.h>
 #include <unistd.h>
 #include <sys/uio.h>
@@ -188,11 +189,10 @@ void gpu_build_multi_pch(
 
 void gpu_release_multi_pch(GpuPchContext& pch);
 
-void gpu_run_backend(
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out,
-    uint32_t compile_flags = 0,
-    const GpuPchContext* pch = nullptr,
-    const int8_t* d_tu_pch_id = nullptr);
+// The back end has two halves. This one is done when it returns; `prof`, `out` and everything else have to stay until the second has run.
+// Halves can run at the same time if they are of two batches with a different `slot`, 0 or 1.
+// `compile_flags`: of each file. Those in CF_SHARED have to be the same for all.
+struct BackendRun;
+std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
+                                              const std::vector<uint32_t>& compile_flags, const GpuPchContext* pch, const int8_t* d_tu_pch_id, int slot);
+void gpu_finish_backend(BackendRun& run); // the functions and the object files. For one batch at a time

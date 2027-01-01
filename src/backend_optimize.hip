@@ -10,10 +10,10 @@ struct Room {
     void* ptr = nullptr; size_t cap = 0;
     template <class T> T* get(size_t n) {
         const size_t bytes = std::max<size_t>(n * sizeof(T), 16);
-        if (bytes > cap) { if (ptr) HIP_CHECK(hipFree(ptr)); cap = bytes + bytes / 8; HIP_CHECK(hipMalloc(&ptr, cap)); }
+        if (bytes > cap) { if (ptr) HIP_CHECK(gpu_free(ptr)); cap = bytes + bytes / 8; HIP_CHECK(gpu_malloc(&ptr, cap)); }
         return (T*)ptr;
     }
-    void release() { if (ptr) hipFree(ptr); ptr = nullptr; cap = 0; }
+    void release() { if (ptr) gpu_free(ptr); ptr = nullptr; cap = 0; }
 } lens, state;
 }
 

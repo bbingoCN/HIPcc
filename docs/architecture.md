@@ -23,9 +23,9 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 
 `main.hip` handles options, batches and the daemon. `frontend.hip` and `backend.hip` run the stages in order. `client.c` is the small program that talks to the daemon. `backend_parse_c99.hip` and `backend_parse_kernel.hip` are the two versions of the function parser, in files of their own because they take the longest to build.
 
-While the back end (declarations and everything after them) compiles one batch, the front end already works on the next one, in a thread and a stream of its own. See `two_at_once` in `main.hip`.
+Three batches are in work at a time: one in the front end, one in the first half of the back end (declarations) and one in the second (functions and everything after them). Each part has its own thread and stream, so the cores that one part leaves idle while it waits for its slowest workers do the work of the others. See `overlap` in `main.hip`. GPU memory comes from `gpu_memory.hpp`, because freeing it with HIP would make each thread wait for all three.
 
-The daemon merges commands for one file each that wait at the same moment, see `run_units()` in `main.hip`. `.S` files are preprocessed as a batch of their own, and the CPU assembles them. A file that fails or prints something in a batch is compiled again on its own, so that messages and exit codes are the same as without merging.
+The daemon merges commands for one file each that wait at the same moment, see `run_units()` in `main.hip`. They can differ in macros, include directories and options such as `-fPIC`, `-mcmodel` or an extra `-include`: what a file has for itself becomes text in front of it, or flags in its `TuEnv`. `.S` files are preprocessed as a batch of their own, and the CPU assembles them. A file that fails or prints something in a batch is compiled again on its own, so that messages and exit codes are the same as without merging.
 
 ## Things to know before changing it
 

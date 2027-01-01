@@ -891,13 +891,13 @@ struct LexDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) HIP_CHECK(hipFree(ptr));
-            HIP_CHECK(hipMalloc(&ptr, bytes));
+            if (ptr) HIP_CHECK(gpu_free(ptr));
+            HIP_CHECK(gpu_malloc(&ptr, bytes));
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { hipFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { gpu_free(ptr); ptr = nullptr; cap = 0; } }
 };
 
 struct GpuLexCache {
@@ -979,23 +979,23 @@ inline void run_gpu_data_parallel_lexer(
     ts.total_tokens = total_tokens;
 
     if (total_tokens > ts.cap_tokens) {
-        if (ts.d_kind) hipFree(ts.d_kind);
-        if (ts.d_off) hipFree(ts.d_off);
-        if (ts.d_len) hipFree(ts.d_len);
-        if (ts.d_val) hipFree(ts.d_val);
-        if (ts.d_flags) hipFree(ts.d_flags);
-        if (ts.d_match) hipFree(ts.d_match);
-        if (ts.d_depth) hipFree(ts.d_depth);
-        if (ts.d_line) hipFree(ts.d_line);
+        if (ts.d_kind) gpu_free(ts.d_kind);
+        if (ts.d_off) gpu_free(ts.d_off);
+        if (ts.d_len) gpu_free(ts.d_len);
+        if (ts.d_val) gpu_free(ts.d_val);
+        if (ts.d_flags) gpu_free(ts.d_flags);
+        if (ts.d_match) gpu_free(ts.d_match);
+        if (ts.d_depth) gpu_free(ts.d_depth);
+        if (ts.d_line) gpu_free(ts.d_line);
         // Allocate 12.5% headroom so subsequent waves NEVER reallocate TokenStreamSoA!
         ts.cap_tokens = total_tokens + (total_tokens >> 3) + 65536u;
-        HIP_CHECK(hipMalloc(&ts.d_kind,  sizeof(uint8_t)  * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_off,   sizeof(uint32_t) * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_len,   sizeof(uint32_t) * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_val,   sizeof(uint64_t) * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_flags, sizeof(uint16_t) * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_match, sizeof(uint32_t) * ts.cap_tokens));
-        HIP_CHECK(hipMalloc(&ts.d_depth, sizeof(int32_t)  * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_kind,  sizeof(uint8_t)  * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_off,   sizeof(uint32_t) * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_len,   sizeof(uint32_t) * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_val,   sizeof(uint64_t) * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_flags, sizeof(uint16_t) * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_match, sizeof(uint32_t) * ts.cap_tokens));
+        HIP_CHECK(gpu_malloc(&ts.d_depth, sizeof(int32_t)  * ts.cap_tokens));
         ts.d_line = nullptr; // unused (saves ~400MB/wave on Linux!)
     }
 

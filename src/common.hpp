@@ -1,5 +1,6 @@
 #pragma once
 #include "gpu.hpp"
+#include "gpu_memory.hpp"
 #include <stdint.h>
 #include <stddef.h>
 #include <stdio.h>
@@ -89,6 +90,7 @@ enum CompileFlags : uint32_t {
     CF_REWRITE       = 1u << 7, // -O2, with CF_OPTIMIZE: also rewrite code to leave out needless copies. Work in progress
     CF_IMPLICIT_FUNC = 1u << 5, // a function can be called without a declaration, as in C89
     CF_KERNEL_PIC    = 1u << 4, // -fpic with CF_KERNEL_MODEL: symbols are addressed relative to the code, still without a GOT
+    CF_SHARED        = CF_UNSIGNED_CHAR | CF_SHORT_WCHAR | CF_OPTIMIZE | CF_REWRITE, // all files of a batch have the same
 };
 
 // ============================================================

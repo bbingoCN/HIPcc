@@ -267,16 +267,16 @@ struct PersistentVfsSlab {
     char* ensure(size_t bytes) {
         size_t need = bytes + 1024;
         if (need > cap) {
-            if (d_base) HIP_CHECK(hipFree(d_base));
+            if (d_base) HIP_CHECK(gpu_free(d_base));
             size_t alloc_sz = (need < 64ULL * 1024 * 1024) ? (64ULL * 1024 * 1024) : (need + (need >> 2));
-            HIP_CHECK(hipMalloc(&d_base, alloc_sz));
+            HIP_CHECK(gpu_malloc(&d_base, alloc_sz));
             cap = alloc_sz;
         }
         gen++;
         return d_base + ((size_t)(gen & 15u) * 64u);
     }
     void release() {
-        if (d_base) { hipFree(d_base); d_base = nullptr; cap = 0; }
+        if (d_base) { gpu_free(d_base); d_base = nullptr; cap = 0; }
     }
 };
 
@@ -361,11 +361,18 @@ struct DaemonVfsSnapshot {
 // What one file of a merged batch has for itself, see UnitOpts in main.hip.
 struct VfsUnit {
     std::vector<std::string> inc_dirs; // after the -I directories that all share
-    std::vector<std::string> defines;  // -D options, sorted: those that not all files have
+    std::vector<std::string> defines;  // -D and -U options, sorted: those that not all files have
+    std::vector<std::string> force_includes; // after the -include files that all share
+    bool precompiled = true;           // may use the headers that are compiled once for many files
     std::string names() const {        // of these macros
         std::string r;
-        for (const auto& d : defines) r += d.substr(0, Predefines::name_len(d)) + '\n';
+        for (const auto& d : defines) r += Predefines::option_name(d) + '\n';
         return r;
+    }
+    static std::string source(const std::string& option) {
+        Predefines one;
+        one.apply(option);
+        return "#undef " + Predefines::option_name(option) + "\n" + one.source();
     }
 };
 
@@ -1185,7 +1192,7 @@ struct HostVfsBuilder {
     std::set<std::string> own_macros_in_forced(const std::vector<int32_t>& force_fids) const {
         std::set<std::string> found;
         std::unordered_set<std::string> names;
-        for (const VfsUnit& u : units) for (const auto& d : u.defines) names.insert(d.substr(0, Predefines::name_len(d)));
+        for (const VfsUnit& u : units) for (const auto& d : u.defines) names.insert(Predefines::option_name(d));
         std::unordered_set<int32_t> seen;
         std::vector<int32_t> todo = force_fids;
         while (!names.empty() && !todo.empty()) {
@@ -1203,20 +1210,30 @@ struct HostVfsBuilder {
         }
         return found;
     }
-    // A unit is a file in memory that defines its macros and includes the C file.
-    void add_unit_files(const std::vector<std::string>& tu_paths, const std::vector<std::pair<int, int>>& ranges, std::vector<int32_t>& ids) {
+    // A unit is a file in memory that defines its macros and includes its -include files and the C file. `own_forced`: the former, by unit
+    void add_unit_files(const std::vector<std::string>& tu_paths, const std::vector<std::pair<int, int>>& ranges, std::vector<int32_t>& ids,
+                        std::vector<std::vector<int32_t>>& own_forced, std::queue<int32_t>& bfs) {
+        own_forced.resize(ids.size());
         std::unordered_map<int32_t, int> uses;
         for (int32_t f : ids) uses[f]++;
         for (size_t i = 0; i < ids.size(); i++) {
             if (ids[i] < 0) continue;
             std::string text;
             for (const auto& d : units[i].defines) {
-                Predefines one;
-                const std::string err = one.apply(d);
+                const std::string err = Predefines().apply(d);
                 if (!err.empty()) option_errors.push_back(err);
-                text += "#undef " + d.substr(0, Predefines::name_len(d)) + "\n" + one.source();
+                text += VfsUnit::source(d);
             }
-            text += "#include \"" + std::string(paths_buf.data() + files[(size_t)ids[i]].path_off, files[(size_t)ids[i]].path_len) + "\"\n";
+            auto include = [&](int32_t f) { text += "#include \"" + std::string(paths_buf.data() + files[(size_t)f].path_off, files[(size_t)f].path_len) + "\"\n"; };
+            for (const auto& fi : units[i].force_includes) {
+                const int32_t f = load_file(make_abs(fi), -1, bfs);
+                if (f < 0) { option_errors.push_back(fi + ": No such file or directory"); continue; }
+                display_names.resize(files.size());
+                if (display_names[(size_t)f].empty()) display_names[(size_t)f] = fi;
+                own_forced[i].push_back(f);
+                include(f);
+            }
+            include(ids[i]);
             const int32_t f = add_virtual_file(VIRTUAL_FILE_PREFIX "unit_" + std::to_string(i) + ".c", text);
             files[(size_t)f].guard_off = (uint32_t)ranges[i].first;
             files[(size_t)f].guard_len = (uint32_t)(ranges[i].second - ranges[i].first);
@@ -1512,7 +1529,7 @@ struct HostVfsBuilder {
 
         for (uint32_t t = 0; t < nt; t++) {
             uint32_t cur = 0;
-            if (tu_fids[t] < 0) continue;
+            if (tu_fids[t] < 0 || (!units.empty() && !units[t].precompiled)) continue;
             if (!units.empty()) {
                 const auto [it, is_new] = starts.emplace(units[t].names(), (uint32_t)nodes.size());
                 if (is_new) { nodes.push_back(nodes[0]); nodes.back().kids.clear(); }
@@ -1570,14 +1587,12 @@ struct HostVfsBuilder {
             for (uint32_t t = 0; t < nt && !units.empty(); t++) {
                 if (plan.tu_pch_id[t] != pid) continue;
                 for (const auto& d : units[t].defines) {
-                    const std::string name = d.substr(0, Predefines::name_len(d));
+                    const std::string name = Predefines::option_name(d);
                     const auto it = values.emplace(name, d).first;
                     if (it->second != d) it->second = name + "=" + UNIT_MARK_VALUE;
                 }
             }
-            Predefines macros;
-            for (const auto& v : values) macros.apply(v.second);
-            vsrc = macros.source();
+            for (const auto& v : values) vsrc += VfsUnit::source(v.second);
             for (int32_t h : seq) {
                 std::string path(paths_buf.c_str() + files[h].path_off, files[h].path_len);
                 vsrc += "#include \"" + path + "\"\n";
@@ -1803,7 +1818,8 @@ struct HostVfsBuilder {
         for (size_t i = 0; i < tu_file_ids.size(); i++)
             if (tu_file_ids[i] >= 0 && display_names[(size_t)tu_file_ids[i]].empty()) display_names[(size_t)tu_file_ids[i]] = tu_paths[i] == "-" ? "<stdin>" : tu_paths[i];
         const std::vector<int32_t> c_files = tu_file_ids;
-        if (!units.empty()) add_unit_files(tu_paths, unit_dirs, tu_file_ids);
+        std::vector<std::vector<int32_t>> own_forced;
+        if (!units.empty()) add_unit_files(tu_paths, unit_dirs, tu_file_ids, own_forced, bfs);
 
         built_force_fids.clear();
         for (auto& fi : force_includes) {
@@ -1845,8 +1861,10 @@ struct HostVfsBuilder {
             if (!macros_in_forced.empty()) return tu_file_ids; // these units can't be merged
         }
         for (size_t i = 0; i < units.size(); i++) if (c_files[i] >= 0) { // the unit's file starts with what the C file starts with
-            file_leading_incs[(size_t)tu_file_ids[i]] = file_leading_incs[(size_t)c_files[i]];
-            file_direct_incs[(size_t)tu_file_ids[i]] = {c_files[i]};
+            auto &leading = file_leading_incs[(size_t)tu_file_ids[i]], &direct = file_direct_incs[(size_t)tu_file_ids[i]];
+            leading = direct = own_forced[i];
+            for (int32_t f : file_leading_incs[(size_t)c_files[i]]) leading.push_back(f);
+            direct.push_back(c_files[i]);
         }
 
         if (out_pch_plan && max_pchs > 0) {
@@ -1954,7 +1972,7 @@ struct HostVfsBuilder {
         if (slab) {
             d_slab = slab->ensure(upload_total_bytes);
         } else {
-            HIP_CHECK(hipMalloc(&d_slab, upload_total_bytes));
+            HIP_CHECK(gpu_malloc(&d_slab, upload_total_bytes));
         }
         HIP_CHECK(hipMemcpy(d_slab, upload_ptr, upload_total_bytes, hipMemcpyHostToDevice));
 
@@ -1991,7 +2009,7 @@ struct HostVfsBuilder {
     }
 
     static void free_gpu(GpuVfs& v) {
-        if (v.d_data) hipFree(v.d_data);
+        if (v.d_data) gpu_free(v.d_data);
         memset(&v, 0, sizeof(v));
     }
 

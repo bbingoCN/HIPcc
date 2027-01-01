@@ -15,9 +15,7 @@ struct PpMirror {
     template <typename T>
     T* get(T* dev) {
         if (!dev) return nullptr;
-        hipDeviceptr_t base = nullptr;
-        size_t size = 0;
-        HIP_CHECK(hipMemGetAddressRange(&base, &size, (hipDeviceptr_t)dev));
+        const auto [base, size] = gpu_memory().around(dev);
         Copy& c = copies[(uintptr_t)base];
         if (!c.data || c.size != size) {
             c.size = size;

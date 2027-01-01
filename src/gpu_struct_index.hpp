@@ -274,13 +274,13 @@ struct IdxDevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) HIP_CHECK(hipFree(ptr));
-            HIP_CHECK(hipMalloc(&ptr, bytes));
+            if (ptr) HIP_CHECK(gpu_free(ptr));
+            HIP_CHECK(gpu_malloc(&ptr, bytes));
             cap = bytes;
         }
         return (T*)ptr;
     }
-    void release() { if (ptr) { hipFree(ptr); ptr = nullptr; cap = 0; } }
+    void release() { if (ptr) { gpu_free(ptr); ptr = nullptr; cap = 0; } }
 };
 
 struct GpuIdxCache {

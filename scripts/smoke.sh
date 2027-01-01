@@ -148,13 +148,21 @@ printf '#define SEVEN 7\n#ifdef __ASSEMBLER__\n.macro seven\n mov $SEVEN, %%eax\
 printf '#include "both.h"\nint in_c(void) { return seven() == 7; }\n' > $d/both_c.c
 printf '#include "both.h"\n.globl in_as\nin_as: seven\n ret\n.section .note.GNU-stack,"",@progbits\n' > $d/both_as.S
 echo 'int in_c(void), in_as(void); int main(void) { return !(in_c() && in_as() == 7); }' > $d/both_main.c
+# Options that change the code or what is predefined: in one batch with the others, a file becomes the same object as on its own.
+kinds=("" "-mcmodel=kernel -fno-PIE" "-fno-PIC" "-fPIC" "-ffreestanding" "-mno-sse" "-include extra.h" "-include extra.h -D__PIC__=9" "-D__KERNEL__ -fshort-wchar")
+printf '#pragma GCC visibility push(hidden)\n#define EXTRA 1\n' > $d/extra.h
+printf '#include "big.h"\n#ifndef __PIC__\n#define __PIC__ 0\n#endif\n#ifdef __code_model_kernel__\n#define MODEL 1\n#else\n#define MODEL 0\n#endif\n#ifndef EXTRA\n#define EXTRA 0\n#endif\n' > $d/kind.h
+for i in $(seq 30); do
+    printf '#include "kind.h"\nextern int there; typedef __builtin_va_list list;\nint k%d(int n, ...) { list l; __builtin_va_start(l, n); int v = __builtin_va_arg(l, int); __builtin_va_end(l); return v + there + __PIC__ * 2 + MODEL * 32 + __STDC_HOSTED__ * 64 + EXTRA * 128 + (int)sizeof(L"ab"); }\n' $i > $d/k$i.c
+done
 # Small batches, so that some files are done when another one turns out to be broken
-export HIP_CC_DAEMON_SOCK=$d/sock; HIP_CC_UNITS=8 "$(realpath "${HIP_CC:-./build/hip-cc}")" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
+alone=$(realpath "${HIP_CC:-./build/hip-cc}"); export HIP_CC_DAEMON_SOCK=$d/sock; HIP_CC_UNITS=8 "$alone" --daemon --daemon-sock $d/sock > /dev/null 2> $d/daemon.log & 
 for i in $(seq 100); do [ -S $d/sock ] && break; sleep 0.05; done
 (cd $d && for i in $(seq 40); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/f$i.d -c f$i.c -o out/f$i.o > out/f$i.log 2>&1 & done
  for i in $(seq 24); do m=; [ $((i % 2)) = 1 ] && m=-DMAYBE; timeout 20 "$client" -DNAME=$i $m "-DEQ(a,b)=((a) == (b))" -I$d/own1 -c g$i.c -o out/g$i.o > out/g$i.log 2>&1 & done
  for i in $(seq 4); do timeout 20 "$client" -DNAME=$i $(for k in 1 2 3 4 5 6 7 8; do echo "-include own$((k % 2 + 1))/own.h"; done) -include forced.h -c h$i.c -o out/h$i.o > out/h$i.log 2>&1 & done
  for i in $(seq 6); do timeout 20 "$client" -DNAME=$i -I$d/own$((i % 2 + 1)) -MMD -MF out/s$i.d -c s$i.S -o out/s$i.o > out/s$i.log 2>&1 & done
+ for i in $(seq 30); do timeout 20 "$client" ${kinds[i % 9]} -MMD -MF out/k$i.d -c k$i.c -o out/k$i.o > out/k$i.log 2>&1 & done
  for i in broken_as warned_as; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.S -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done
  for i in broken warned bad_asm; do { timeout 20 "$client" -DNAME=0 -I$d/own1 -c $i.c -o out/$i.o > out/$i.log 2>&1; echo $? > out/$i.rc; } & done; wait)
 (cd $d && timeout 20 "$client" main.c out/[fgh]*.o out/s[1-6].o -o exe > link.log 2>&1 && ./exe) || { bad=1; echo "FAIL merged: the program: $(cat $d/out/[fghs]*.log $d/link.log | head -3)"; }
@@ -169,7 +177,11 @@ done
 [ "$(cat $d/out/bad_asm.rc)" = 1 ] && grep -q 'no_such_instruction' $d/out/bad_asm.log && [ ! -e $d/out/bad_asm.o ] || { bad=1; echo "FAIL merged: the bad asm: $(cat $d/out/bad_asm.log)"; }
 [ "$(ls $d/out/f*.o | wc -l)" = 40 ] || { bad=1; echo "FAIL merged: $(ls $d/out/f*.o | wc -l) of 40 objects are there"; }
 [ "$(cat $d/out/warned.rc)" = 0 ] && grep -q 'warned.c:2.*look here' $d/out/warned.log || { bad=1; echo "FAIL merged: the warning: $(cat $d/out/warned.log)"; }
-[ -z "$(cat $d/out/[fgh]*.log $d/out/s[1-6].log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/[fgh]*.log | head -3)"; }
+[ -z "$(cat $d/out/[fghk]*.log $d/out/s[1-6].log)" ] || { bad=1; echo "FAIL merged: messages of other files: $(cat $d/out/[fgh]*.log | head -3)"; }
+for i in $(seq 30); do
+    (cd $d && timeout 20 "$alone" ${kinds[i % 9]} -c k$i.c -o out/alone.o > out/alone.log 2>&1; cmp out/alone.o out/k$i.o) > $d/cmp.log 2>&1 || { bad=1; echo "FAIL merged: with \"${kinds[i % 9]}\": $(cat $d/cmp.log $d/out/alone.log $d/out/k$i.log | head -3)"; }
+done
+grep -q "extra.h" $d/out/k6.d || { bad=1; echo "FAIL merged: dependencies of a file with an -include of its own: $(cat $d/out/k6.d)"; }
 for order in "c.c as.S" "as.S c.c"; do
     rm -f $d/out/both*; (cd $d; for f in $order $order; do timeout 20 "$client" -c both_$f -o out/both_${f%.*}.o; done; "$client" both_main.c out/both_c.o out/both_as.o -o both && ./both) > $d/both.log 2>&1 || { bad=1; echo "FAIL merged: a header for C and assembly, $order: $(tail -2 $d/both.log)"; }
 done

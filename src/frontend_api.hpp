@@ -34,7 +34,7 @@ std::string gpu_frontend_location(const GpuVfs& vfs, uint32_t tu, uint32_t src_o
 // Of the last gpu_run_frontend_pchs(); bit k is set if shared header k can't be used.
 uint32_t gpu_frontend_bad_pchs();
 
-// Two batches can keep their text and tokens at the same time: the next runs use the buffers of number 0 or 1.
+// Three batches can keep their text and tokens at the same time: the next runs use the buffers of number 0, 1 or 2.
 void gpu_frontend_use_slot(int slot);
 
 struct FrontendOptions {

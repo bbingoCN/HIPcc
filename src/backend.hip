@@ -14,6 +14,8 @@
 #include <memory>
 #include <atomic>
 #include <mutex>
+#include <shared_mutex>
+#include <condition_variable>
 #include <map>
 #include <thread>
 
@@ -2215,6 +2217,7 @@ __global__ void k_classify_inline4(
     if (tlen > 1024u) return;
 
     TuEnv& env = d_envs[fj.tu_id];
+    if (!(env.compile_flags & CF_KERNEL_MODEL)) return;
     uint32_t sid = fj.sym_id;
     uint32_t decl_tid = fj.type_id;
     if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0 || decl_tid >= env.max_types) return;
@@ -4273,8 +4276,8 @@ struct DevBuf {
         size_t bytes = count * sizeof(T);
         if (bytes == 0) bytes = 16;
         if (bytes > cap) {
-            if (ptr) HIP_CHECK(hipFree(ptr));
-            HIP_CHECK(hipMalloc(&ptr, bytes));
+            if (ptr) HIP_CHECK(gpu_free(ptr));
+            HIP_CHECK(gpu_malloc(&ptr, bytes));
             cap = bytes;
             // To find what is read before it is written: the leftovers of other programs that are there otherwise are often zeros.
             static const bool poison = getenv("HIP_CC_POISON") != nullptr;
@@ -4283,7 +4286,7 @@ struct DevBuf {
         return (T*)ptr;
     }
     void release() {
-        if (ptr) { hipFree(ptr); ptr = nullptr; cap = 0; }
+        if (ptr) { gpu_free(ptr); ptr = nullptr; cap = 0; }
     }
 };
 
@@ -4339,7 +4342,27 @@ struct BackendPool {
     }
 };
 
-static BackendPool g_backend_pool;
+// Two batches can be in the back end: the functions of one are compiled while another thread does the declarations of the
+// next. What holds declarations exists twice, what only the functions need once.
+static BackendPool g_backend_pools[2], g_functions_pool;
+
+// How much stack the GPU code that is launched next has. The setting counts for all threads, and with more stack than usual there
+// is only enough memory for one of them at a time.
+class StackLimit {
+    static std::shared_mutex& all() { static std::shared_mutex m; return m; }
+    uint32_t mul = 1u;
+public:
+    explicit StackLimit(uint32_t m) { all().lock_shared(); set(m); }
+    ~StackLimit() { set(1u); all().unlock_shared(); }
+    StackLimit(const StackLimit&) = delete;
+    void set(uint32_t m) { // times the usual size
+        if (m == mul) return;
+        if (mul == 1u) { all().unlock_shared(); all().lock(); }
+        HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * m));
+        if (m == 1u) { all().unlock(); all().lock_shared(); }
+        mul = m;
+    }
+};
 
 // For HIP_CC_TRACE: the first n tokens from k on
 static std::string tokens_text(const TokenStreamSoA& ts, uint32_t k, uint32_t n) {
@@ -4356,7 +4379,7 @@ static std::string tokens_text(const TokenStreamSoA& ts, uint32_t k, uint32_t n)
 }
 
 void gpu_release_backend_pool() {
-    g_backend_pool.release_all();
+    for (BackendPool* p : {&g_backend_pools[0], &g_backend_pools[1], &g_functions_pool}) p->release_all();
     ir_optimize_flat_release();
 }
 
@@ -4598,7 +4621,7 @@ static uint32_t build_multi_pch_once(
         h_ptus[k].vfs_file_id = synth_pch_fids[k];
     }
     TuDesc* d_ptus = nullptr;
-    HIP_CHECK(hipMalloc(&d_ptus, sizeof(TuDesc) * K));
+    HIP_CHECK(gpu_malloc(&d_ptus, sizeof(TuDesc) * K));
     HIP_CHECK(hipMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, hipMemcpyHostToDevice));
 
     double fe_ms = 0.0;
@@ -4646,7 +4669,7 @@ static uint32_t build_multi_pch_once(
     size_t total_slab  = align256(off_fcnt    + sizeof(uint32_t) * K);
 
     uint8_t* d_slab = nullptr;
-    HIP_CHECK(hipMalloc(&d_slab, total_slab));
+    HIP_CHECK(gpu_malloc(&d_slab, total_slab));
     out_pch.d_slab_types   = d_slab + off_types;
     out_pch.d_slab_fields  = d_slab + off_fields;
     out_pch.d_slab_params  = d_slab + off_params;
@@ -4694,7 +4717,7 @@ static uint32_t build_multi_pch_once(
     }
     HIP_CHECK(hipMemcpy(out_pch.d_pch_envs, hp.data(), sizeof(TuEnv) * K, hipMemcpyHostToDevice));
 
-    BackendPool& P = g_backend_pool;
+    BackendPool& P = g_backend_pools[0];
     const uint32_t sm_cnt_p = (uint32_t)gpu_dev_info().sm_count;
     uint32_t p_struct_w = small_pch ? ((sm_cnt_p < 64u) ? sm_cnt_p : 64u) : (sm_cnt_p * 4u);
     uint32_t p_scr_cnt  = (K > p_struct_w) ? K : p_struct_w;
@@ -4784,7 +4807,7 @@ static uint32_t build_multi_pch_once(
     }
     // Defer copying 40-50MB pch_ts.d_src to host until rare Full-GAS fallback actually needs it (0ms on 100% of builds!)
     out_pch.h_pch_src.clear();
-    hipFree(d_ptus);
+    gpu_free(d_ptus);
 
     out_pch.num_pchs     = K;
     out_pch.pch_max_jobs = P_JOBS;
@@ -4801,12 +4824,12 @@ static uint32_t build_multi_pch_once(
 }
 
 void gpu_release_multi_pch(GpuPchContext& p) {
-    if (p.pch_ts.d_src) hipFree(p.pch_ts.d_src);
+    if (p.pch_ts.d_src) gpu_free(p.pch_ts.d_src);
     if (p.pch_ts.d_kind) {
-        hipFree(p.pch_ts.d_kind); hipFree(p.pch_ts.d_off); hipFree(p.pch_ts.d_len); hipFree(p.pch_ts.d_val);
-        hipFree(p.pch_ts.d_flags); hipFree(p.pch_ts.d_match); hipFree(p.pch_ts.d_depth); hipFree(p.pch_ts.d_line);
+        gpu_free(p.pch_ts.d_kind); gpu_free(p.pch_ts.d_off); gpu_free(p.pch_ts.d_len); gpu_free(p.pch_ts.d_val);
+        gpu_free(p.pch_ts.d_flags); gpu_free(p.pch_ts.d_match); gpu_free(p.pch_ts.d_depth); gpu_free(p.pch_ts.d_line);
     }
-    if (p.d_slab_types) hipFree(p.d_slab_types);
+    if (p.d_slab_types) gpu_free(p.d_slab_types);
     p.d_pch_envs = nullptr; p.d_pch_raw_jobs = nullptr; p.d_pch_fcnt = nullptr;
     p.d_slab_types = nullptr; p.d_slab_fields = nullptr; p.d_slab_params = nullptr; p.d_slab_syms = nullptr;
     p.d_slab_shash = nullptr; p.d_slab_thash = nullptr; p.d_slab_rodata = nullptr; p.d_slab_data = nullptr;
@@ -4970,17 +4993,21 @@ __global__ void k_set_stack_bytes(TuEnv* d_envs, uint32_t num_tus, uint32_t byte
 
 // Compiles the batch once; returns the full tables as a TuTable bit mask, in
 // which case `out` holds no objects.
+// Declares everything and finds the functions to compile. `functions` is what is left to do with them, in whichever thread.
 static uint32_t run_backend_once(
+    std::function<uint32_t()>& functions, BackendPool& P,
     const TokenStreamSoA& ts,
     TuDesc* d_tus, uint32_t num_tus,
     CompileProfile& prof,
     CompiledObjResult& out,
-    uint32_t compile_flags,
+    const std::vector<uint32_t>& flags_of, // each file
     const GpuPchContext* pch,
     const int8_t* d_tu_pch_id,
     TableScale& scale, bool first)
 {
-    BackendPool& P = g_backend_pool;
+    uint32_t compile_flags = 0u; // that any file has
+    for (uint32_t f : flags_of) compile_flags |= f;
+    const StackLimit stack(scale.mul[TBL_STACK]);
     P.init_events();
 
     bool use_pch = (pch && pch->num_pchs > 0 && d_tu_pch_id != nullptr);
@@ -4991,8 +5018,12 @@ static uint32_t run_backend_once(
     bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.file_tokens > 200000);
     bool single_giant = (num_tus <= 8 && ts.file_tokens > 200000);
     static ScaleMemory sizes;
+    static std::mutex sizes_lock;
     const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (heavy_tu && num_tus >= 32u ? 4u : 0u);
-    if (first) scale = sizes.start(kind, num_tus);
+    if (first) {
+        std::lock_guard<std::mutex> lk(sizes_lock);
+        scale = sizes.start(kind, num_tus);
+    }
     // In a large batch, the tables of all files together decide how many files fit into memory. In Linux, the largest file has
     // 26,000 types, 23,000 fields, 30,000 parameters, 36,000 symbols and about 15,000 functions. One that needs more is set aside.
     const bool many_heavy = heavy_tu && num_tus >= 32u;
@@ -5048,7 +5079,7 @@ static uint32_t run_backend_once(
         e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
         e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
         e.single_threaded = 1u;
-        e.compile_flags   = compile_flags;
+        e.compile_flags   = flags_of[t];
         e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
         e.cdata_items     = d_all_cdata   + (size_t)t * cdata_cap; e.max_cdata_items = cdata_cap;
         e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
@@ -5536,6 +5567,13 @@ static uint32_t run_backend_once(
         hipEventDestroy(se_6); hipEventDestroy(se_c1); hipEventDestroy(se_c2);
     }
 
+    HIP_CHECK(hipStreamSynchronize(nullptr)); // the other thread has a stream of its own
+
+    functions = [=, &out, &prof, &scale, h_envs = std::move(h_envs)]() mutable -> uint32_t { // up to the end of run_backend_once()
+    BackendPool& P = g_functions_pool;
+    P.init_events();
+    StackLimit stack(scale.mul[TBL_STACK]);
+    if (tr) fprintf(stderr, "[TRACE] GPU memory: %.0f of %.0f MB in use\n", gpu_memory().in_use() / 1e6, gpu_memory().reserved() / 1e6);
     auto full_tables = [&]() -> uint32_t {
         HIP_CHECK(hipMemcpy(h_envs.data(), d_envs, sizeof(TuEnv) * num_tus, hipMemcpyDeviceToHost));
         uint32_t full = 0;
@@ -5765,7 +5803,7 @@ static uint32_t run_backend_once(
                 if (found[1] & 1u) table_mul *= 4u;
                 if (found[1] & 2u) {
                     stack_mul *= 2u;
-                    HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * stack_mul));
+                    stack.set(stack_mul);
                     k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * stack_mul, true);
                 }
                 const size_t stride = FuncScratch::stride(table_mul);
@@ -5779,7 +5817,7 @@ static uint32_t run_backend_once(
             table_mul = batch_mul;
             d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * scratch_stride);
             if (stack_mul != scale.mul[TBL_STACK]) {
-                HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
+                stack.set(scale.mul[TBL_STACK]);
                 k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * scale.mul[TBL_STACK], false);
             }
         }
@@ -6052,10 +6090,10 @@ static uint32_t run_backend_once(
         HIP_CHECK(hipMemcpy(&first, d_first, sizeof(first), hipMemcpyDeviceToHost));
         if (first != UINT32_MAX) {
             FailedFunc ff{}, *d_ff = nullptr;
-            HIP_CHECK(hipMalloc(&d_ff, sizeof(ff)));
+            HIP_CHECK(gpu_malloc(&d_ff, sizeof(ff)));
             k_describe_func<<<1, 1>>>(d_jobs, d_envs, ts.d_src, ts.d_off, first, d_ff);
             HIP_CHECK(hipMemcpy(&ff, d_ff, sizeof(ff), hipMemcpyDeviceToHost));
-            hipFree(d_ff);
+            gpu_free(d_ff);
             if ((ff.error_code == ERR_TABLES || ff.error_code == -98) && scale.mul[TBL_FUNC] < TableScale::max_of(TBL_FUNC)) return 1u << TBL_FUNC;
             if (ff.error_code == ERR_NESTING && scale.mul[TBL_STACK] < TableScale::MAX_STACK) return 1u << TBL_STACK;
             out.error = std::string("could not compile function '") + ff.name + "' (" + std::to_string(ff.tokens) + " tokens): " +
@@ -6382,29 +6420,89 @@ static uint32_t run_backend_once(
         };
     }
     prof.total_code_bytes = code_sum;
+    std::lock_guard<std::mutex> lk(sizes_lock);
     sizes.keep(kind, num_tus, scale);
+    return 0u;
+    };
     return 0u;
 }
 
-void gpu_run_backend(
-    const TokenStreamSoA& ts,
-    TuDesc* d_tus, uint32_t num_tus,
-    CompileProfile& prof,
-    CompiledObjResult& out,
-    uint32_t compile_flags,
-    const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id)
-{
+// A thread, and so a queue of the GPU, for the declarations of all batches. A queue keeps the memory for the stacks of the most workers
+// it ever had: 1 GB for the ones that read structs.
+class DeclThread {
+    std::mutex m, one_at_a_time;
+    std::condition_variable cv;
+    const std::function<void()>* job = nullptr;
+    DeclThread() {
+        std::thread([this] {
+            std::unique_lock<std::mutex> lk(m);
+            while (true) {
+                cv.wait(lk, [&] { return job != nullptr; });
+                lk.unlock();
+                (*job)();
+                lk.lock();
+                job = nullptr;
+                cv.notify_all();
+            }
+        }).detach();
+    }
+public:
+    static void run(const std::function<void()>& f) {
+        static DeclThread* t = new DeclThread; // never deleted: it may still wait when the process ends
+        std::lock_guard<std::mutex> turn(t->one_at_a_time);
+        std::unique_lock<std::mutex> lk(t->m);
+        t->job = &f;
+        t->cv.notify_all();
+        t->cv.wait(lk, [&] { return t->job == nullptr; });
+    }
+};
+
+struct BackendRun {
+    TokenStreamSoA ts;
+    TuDesc* d_tus; uint32_t num_tus;
+    CompileProfile& prof;
+    CompiledObjResult& out;
+    std::vector<uint32_t> compile_flags;
+    const GpuPchContext* pch;
+    const int8_t* d_tu_pch_id;
+    int slot;
     TableScale scale;
-    bool first = true;
-    while (uint32_t full = run_backend_once(ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale, first)) {
-        first = false;
+    std::function<uint32_t()> functions; // none after an error
+
+    // false: no table can grow any more
+    bool grow(uint32_t full) {
         if (const char* t = scale.grow(full)) {
             out.error = std::string("too many ") + t;
-            break;
+            return false;
         }
         scale.trace("batch", full);
-        if (full & (1u << TBL_STACK)) HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
+        return true;
     }
-    if (scale.mul[TBL_STACK] > 1u) HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES));
+    void declarations(bool first) { DeclThread::run([&] { declare(first); }); }
+    void declare(bool first) {
+        uint32_t full;
+        do {
+            functions = nullptr;
+            full = run_backend_once(functions, g_backend_pools[slot], ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale, first);
+            if (!full) return;
+            first = false;
+        } while (grow(full));
+        functions = nullptr;
+    }
+};
+
+std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
+                                              const std::vector<uint32_t>& compile_flags, const GpuPchContext* pch, const int8_t* d_tu_pch_id, int slot) {
+    std::shared_ptr<BackendRun> run(new BackendRun{ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, slot, {}, nullptr});
+    run->declarations(true);
+    return run;
+}
+
+void gpu_finish_backend(BackendRun& run) {
+    while (run.functions) {
+        const uint32_t full = run.functions();
+        if (!full || !run.grow(full)) break;
+        run.declarations(false); // which the functions have added to
+    }
+    run.functions = nullptr;
 }
