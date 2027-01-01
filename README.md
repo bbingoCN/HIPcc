@@ -10,19 +10,19 @@ GCC `-O2` vs HIPcc daemon without optimization, compile time without linking. Li
 
 | Project | Files | GCC `-O2` | HIPcc daemon | Speedup |
 |---|---:|---:|---:|---:|
-| zlib 1.3.1 | 15 | 445 ms | **32 ms** | 14× |
-| Lua 5.4.7 | 33 | 1,218 ms | **93 ms** | 13× |
-| zstd 1.5.6 | 32 | 7,268 ms | **61 ms** | 119× |
-| mbedTLS 2.28.9 | 96 | 1,758 ms | **78 ms** | 23× |
-| SQLite 3.47.2 | 2 | 23,459 ms | **119 ms** | 197× |
-| tmux 3.8a | 157 | 4,964 ms | **228 ms** | 22× |
-| curl 8.24.0 | 238 | 4,601 ms | **1,329 ms** | 3.5× |
-| waytator 1.8.0 | 101 | 6,699 ms | **1,502 ms** | 4.5× |
-| Linux 7.3 | 2,900 | 234 s | **22.2 s** | 11× |
+| zlib 1.3.1 | 15 | 445 ms | **30 ms** | 15× |
+| Lua 5.4.7 | 33 | 1,218 ms | **94 ms** | 13× |
+| zstd 1.5.6 | 32 | 7,268 ms | **49 ms** | 148× |
+| mbedTLS 2.28.9 | 96 | 1,758 ms | **76 ms** | 23× |
+| SQLite 3.47.2 | 2 | 23,459 ms | **109 ms** | 215× |
+| tmux 3.8a | 157 | 4,964 ms | **181 ms** | 27× |
+| curl 8.24.0 | 238 | 4,601 ms | **434 ms** | 11× |
+| waytator 1.8.0 | 101 | 6,699 ms | **622 ms** | 11× |
+| Linux 7.3 | 2,900 | 234 s | **8.15 s** | 29× |
 
 Measured on a Radeon RX 6700 XT with ROCm 10.2, against GCC 16.2.1 on a Ryzen 5 5600G using all 12 threads. The daemon was already warm.
 
-curl and waytator gain less because they include large headers and need several calls with different options. Each call has a fixed cost, and a single file's headers can't be spread over the GPU as well as many files can.
+curl and waytator gain less because they need three calls with different options, one after the other, and each call reads all headers again. The files of Linux are one command each, all started at once.
 
 The programs that HIPcc produces run slower than those of GCC `-O2`. Linux boots, and all others pass the same tests as their GCC builds.
 
@@ -45,7 +45,7 @@ make -j4
 
 `./build/hip-cc` takes the same options and runs without the daemon.
 
-With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon compiles commands that arrive together as one batch, even if their options differ a little. Few jobs mean small batches, which are slow. One command with many files is faster still.
+With `make`, use `CC=hip-cc-client` and many jobs, such as `-j300`. The daemon compiles commands that arrive together as one batch, even if their options differ a little, and starts with new ones while it still works on others. Few jobs mean small batches, which are slow. One command with many files is faster still.
 
 ### Optimization levels
 
