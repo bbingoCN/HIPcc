@@ -81,7 +81,8 @@ enum IrOpcode : uint8_t {
     IR_NORETURN,     // control does not get here
     IR_ASM_EDGE,     // the `asm goto` before it can jump to imm
     IR_ASM_SYM,      // the asm before it uses the symbol imm
-    IR_FRESH         // the aux bytes of the frame at imm are for something new now: nobody has their address
+    IR_FRESH,        // the aux bytes of the frame at imm are for something new now: nobody has their address
+    IR_HOLE          // task imm has the code that belongs here, see gpu_fork.hpp; only until k_fork_join()
 };
 
 // Bit k of a mask stands for CALLEE_SAVED[k].
@@ -202,6 +203,7 @@ struct X64IrRec {
     // The value of the register becomes unknown to the optimizer.
     __device__ __forceinline__ void hide(uint8_t r) { emit_ir(IR_CODE_BYTES, 0, 0, 0, (1u << r) | INPUTS_KNOWN); }
     __device__ __forceinline__ void fresh(int32_t disp, uint32_t size) { emit_ir(IR_FRESH, 0, 0, (uint64_t)(int64_t)disp, size); }
+    __device__ __forceinline__ uint32_t hole(uint32_t task) { return emit_ir(IR_HOLE, 0, 0, task); }
     __device__ __forceinline__ void noreturn() { emit_ir(IR_NORETURN); }
     __device__ __forceinline__ uint32_t asm_edge() { return emit_ir(IR_ASM_EDGE, 0, 0, UINT32_MAX); }
     __device__ __forceinline__ void asm_sym(uint32_t sym_id) { emit_ir(IR_ASM_SYM, 0, 0, sym_id); }

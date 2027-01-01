@@ -62,6 +62,8 @@ struct UnitOpts {
 struct CliOpts {
     std::vector<UnitOpts> units;                 // one for each input, or none
     std::function<void(uint32_t, bool)> unit_done; // called with an index and whether its object is written
+    bool    may_set_aside = true; // units that need larger tables than the others may be left out
+    size_t* set_aside = nullptr;  // gets how many were
     std::vector<std::string> inputs;
     std::vector<std::string> link_args; // objects, libraries and linker options, in command line order
     std::vector<std::string> inc_dirs;
@@ -378,7 +380,7 @@ struct DaemonState {
     uint64_t          cached_pch_sig_lo = 0;
     uint64_t          cached_pch_sig_hi = 0;
     bool              cached_pch_valid = false;
-    TokenStreamSoA    ts{};
+    TokenStreamSoA    ts[2] = {}; // of the batch in the back end, and of the next one
     TuDesc*           d_tus = nullptr;
     size_t            d_tus_cap = 0;
     int8_t*           d_tu_pch_id = nullptr;
@@ -388,6 +390,8 @@ struct DaemonState {
     size_t            last_big_tus = 0;
     size_t            units_per_batch = 64;
     std::set<std::string> exact_macros; // that -include headers mention: only commands that define these alike are merged
+
+    size_t units() const { const char* e = getenv("HIP_CC_UNITS"); return e ? (size_t)std::max(1, atoi(e)) : units_per_batch; }
 
     void invalidate_vram_caches() {
         vfs_snap.invalidate();
@@ -433,14 +437,13 @@ struct DaemonState {
         if (num_tus >= 256) last_big_tus = num_tus;
     }
 
+    static void free_tokens(TokenStreamSoA& t) {
+        for (void* d : {(void*)t.d_src, (void*)t.d_kind, (void*)t.d_off, (void*)t.d_len, (void*)t.d_val, (void*)t.d_flags, (void*)t.d_match, (void*)t.d_depth, (void*)t.d_line}) if (d) hipFree(d);
+        t = {};
+    }
+
     void release_gpu_pools() {
-        if (ts.d_src) hipFree(ts.d_src);
-        if (ts.d_kind) {
-            hipFree(ts.d_kind); hipFree(ts.d_off); hipFree(ts.d_len); hipFree(ts.d_val);
-            hipFree(ts.d_flags); hipFree(ts.d_match); hipFree(ts.d_depth);
-            if (ts.d_line) hipFree(ts.d_line);
-        }
-        ts = {}; // zero ALL pointers cleanly (never double-hipFree!)
+        for (TokenStreamSoA& t : ts) free_tokens(t);
         invalidate_vram_caches();
         gpu_release_backend_pool();
         gpu_frontend_release_cache();
@@ -636,6 +639,33 @@ struct OutputGuard {
     }
     ~OutputGuard() { if (!done) remove(); paths = nullptr; }
 };
+
+// A thread that stays, because its stream on the GPU and the stack of that are slow to make.
+struct StandingThread {
+    std::mutex m;
+    std::condition_variable cv;
+    std::function<void()> job;
+    StandingThread() {
+        std::thread([this] {
+            while (true) {
+                std::function<void()> f;
+                {
+                    std::unique_lock<std::mutex> lk(m);
+                    cv.wait(lk, [&] { return (bool)job; });
+                    f = std::move(job);
+                    job = nullptr;
+                }
+                f();
+            }
+        }).detach();
+    }
+    void run(std::function<void()> f) { // the last job has to have ended
+        std::lock_guard<std::mutex> lk(m);
+        job = std::move(f);
+        cv.notify_one();
+    }
+};
+static StandingThread& front_thread() { static StandingThread* t = new StandingThread; return *t; } // never deleted: it may still wait when the process ends
 
 static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector<std::pair<std::string, int32_t>>& extra) {
     int out_dir_fd = -1;
@@ -1039,8 +1069,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
 
     int8_t* d_tu_pch_id = nullptr;
     if (active_pch && active_pch->num_pchs > 0) {
-        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id(opt.batch_size);
-        else HIP_CHECK(hipMalloc(&d_tu_pch_id, opt.batch_size));
+        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id((size_t)opt.batch_size * 2u);
+        else HIP_CHECK(hipMalloc(&d_tu_pch_id, (size_t)opt.batch_size * 2u));
     }
 
     std::thread writer_thr;
@@ -1048,22 +1078,18 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
-    if (daemon) d_tus = daemon->ensure_d_tus(opt.batch_size);
-    else HIP_CHECK(hipMalloc(&d_tus, sizeof(TuDesc) * opt.batch_size));
+    if (daemon) d_tus = daemon->ensure_d_tus((size_t)opt.batch_size * 2u);
+    else HIP_CHECK(hipMalloc(&d_tus, sizeof(TuDesc) * opt.batch_size * 2u));
 
-    TokenStreamSoA local_ts{};
-    TokenStreamSoA& ts = daemon ? daemon->ts : local_ts;
+    TokenStreamSoA local_ts[2] = {};
+    TokenStreamSoA* const ts = daemon ? daemon->ts : local_ts;
 
     bool archive_started = false;
     std::vector<uint32_t> dropped; // positions in wave_order of the files with errors
     std::string preprocessed;
     // Frees what the end of the process frees otherwise.
     auto release_all = [&]() {
-        if (local_ts.d_src) hipFree(local_ts.d_src);
-        if (local_ts.d_kind) {
-            hipFree(local_ts.d_kind); hipFree(local_ts.d_off); hipFree(local_ts.d_len); hipFree(local_ts.d_val);
-            hipFree(local_ts.d_flags); hipFree(local_ts.d_match); hipFree(local_ts.d_depth); hipFree(local_ts.d_line);
-        }
+        for (TokenStreamSoA& t : local_ts) DaemonState::free_tokens(t);
         if (d_tu_pch_id) hipFree(d_tu_pch_id);
         gpu_release_multi_pch(local_pch_ctx);
         hipFree(d_tus);
@@ -1088,18 +1114,18 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     auto vfs_file_name = [&](int32_t f) { load_names(); const uint64_t n = h_files[(size_t)f].path_hash; return std::string(h_paths.data() + (n >> 32) + (uint32_t)n + 1); }; // see HostVfsBuilder::prefix_maps
     auto vfs_file_dir  = [&](int32_t f) { load_names(); return h_files[(size_t)f].include_dir_id; };
 
-    bool do_trace = (getenv("HIP_CC_TRACE") != nullptr);
-    for (uint32_t w = 0; w < num_waves; w++) {
-        auto tw_s0 = std::chrono::high_resolution_clock::now();
-        uint32_t w_start = w * opt.batch_size;
-        uint32_t w_count = (w_start + opt.batch_size <= total_tus) ? opt.batch_size : (total_tus - w_start);
-        int slot = (int)(w & 1);
-
-        // Positions in wave_order of the files that have no error so far. A file with one is
-        // left out and the others are compiled again without it.
-        std::vector<uint32_t> members(w_count);
-        for (uint32_t i = 0; i < w_count; i++) members[i] = w_start + i;
-        auto drop = [&](const std::vector<bool>& bad) {
+    // The front end (preprocessor, lexer) of one batch runs while the back end still compiles the one before, each in a thread
+    // with a stream of its own. Much of both is waiting for a few slow workers, which leave most of the GPU to the other.
+    // What the front end makes exists twice: batch w uses number w % 2.
+    struct Batch {
+        std::vector<uint32_t> members; // positions in wave_order of the files that have no error so far. A file with one is left out and the others are compiled again without it.
+        std::vector<uint32_t> dropped;
+        CompileProfile prof{};
+        std::string    messages;
+        int            failed = 0;
+        bool           more_headers = false;
+        double         upload_ms = 0.0, front_ms = 0.0;
+        void drop(const std::vector<bool>& bad) {
             size_t n = 0;
             for (size_t i = 0; i < members.size(); i++) {
                 if (!bad[i]) { members[n++] = members[i]; continue; }
@@ -1107,34 +1133,39 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
                 dropped.push_back(members[i]);
             }
             members.resize(n);
-        };
-
-        CompileProfile wp{};
-        CompiledObjResult obj_out;
-        auto tw_s1 = tw_s0, tw_s2 = tw_s0;
-        while (!members.empty()) {
-        w_count = (uint32_t)members.size();
+        }
+    };
+    Batch batches[2];
+    const bool two_at_once = num_waves > 1 && !opt.preprocess && !opt.deps_only;
+    auto tus_of  = [&](int slot) { return d_tus + (size_t)slot * opt.batch_size; };
+    auto pchs_of = [&](int slot) { return d_tu_pch_id ? d_tu_pch_id + (size_t)slot * opt.batch_size : nullptr; };
+    auto front = [&](Batch& b, int slot) {
+        while (!b.members.empty()) {
+        const uint32_t w_count = (uint32_t)b.members.size();
+        const auto t0 = std::chrono::high_resolution_clock::now();
         std::vector<TuDesc> h_tus(w_count);
         for (uint32_t i = 0; i < w_count; i++) {
-            uint32_t orig_idx = wave_order[members[i]];
+            uint32_t orig_idx = wave_order[b.members[i]];
             memset(&h_tus[i], 0, sizeof(TuDesc));
             h_tus[i].tu_id = i;
             h_tus[i].vfs_file_id = all_tu_fids[orig_idx];
         }
-        HIP_CHECK(hipMemcpy(d_tus, h_tus.data(), sizeof(TuDesc) * w_count, hipMemcpyHostToDevice));
+        HIP_CHECK(hipMemcpy(tus_of(slot), h_tus.data(), sizeof(TuDesc) * w_count, hipMemcpyHostToDevice));
         if (d_tu_pch_id) {
             std::vector<int8_t> h_pch_ids(w_count);
-            for (uint32_t i = 0; i < w_count; i++) h_pch_ids[i] = pch_plan.tu_pch_id[wave_order[members[i]]];
-            HIP_CHECK(hipMemcpy(d_tu_pch_id, h_pch_ids.data(), w_count, hipMemcpyHostToDevice));
+            for (uint32_t i = 0; i < w_count; i++) h_pch_ids[i] = pch_plan.tu_pch_id[wave_order[b.members[i]]];
+            HIP_CHECK(hipMemcpy(pchs_of(slot), h_pch_ids.data(), w_count, hipMemcpyHostToDevice));
         }
-        tw_s1 = std::chrono::high_resolution_clock::now();
+        const auto t1 = std::chrono::high_resolution_clock::now();
 
-        wp = {};
+        b.prof = {};
         std::vector<std::string> pp_text;
-        if (opt.preprocess || opt.deps_only) gpu_run_preprocess_only(vfs, d_tus, w_count, ts, opt.no_markers, opt.dump_macros, pp_text);
-        else gpu_run_frontend(vfs, d_tus, w_count, ts, wp, d_tu_pch_id);
-        tw_s2 = std::chrono::high_resolution_clock::now();
-
+        gpu_frontend_use_slot(slot);
+        if (opt.preprocess || opt.deps_only) gpu_run_preprocess_only(vfs, tus_of(slot), w_count, ts[slot], opt.no_markers, opt.dump_macros, pp_text);
+        else gpu_run_frontend(vfs, tus_of(slot), w_count, ts[slot], b.prof, pchs_of(slot));
+        const auto t2 = std::chrono::high_resolution_clock::now();
+        b.upload_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
+        b.front_ms  = std::chrono::duration<double, std::milli>(t2 - t1).count();
         const FrontendReport report = gpu_frontend_report(vfs);
         if (!report.missing.empty()) {
             const size_t before = extra.size();
@@ -1145,67 +1176,117 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
                 if (path.empty()) continue;
                 if (std::none_of(extra.begin(), extra.end(), [&](const auto& e) { return e.first == path; })) extra.emplace_back(path, dir_id);
             }
-            if (rebuild || extra.size() > before) {
-                if (writer_thr.joinable()) writer_thr.join();
-                precreator.join_all();
-                join_bg_pin();
-                if (out_dir_fd >= 0) ::close(out_dir_fd);
-                if (daemon) { daemon->vfs_snap.invalidate(); output_guard.done = true; return RC_MORE_HEADERS; }
-                release_all();
-                output_guard.done = true;
-                return RC_MORE_HEADERS;
-            }
+            if (rebuild || extra.size() > before) { b.more_headers = true; return; }
         }
         std::vector<bool> bad(w_count, false);
         for (const auto& d : report.diags) bad[d.tu] = bad[d.tu] || d.error || units; // a unit with a message is compiled on its own, which shows it
         if (units) {
-            const std::vector<uint32_t> marked = gpu_find_unit_marks(ts, d_tus, w_count);
+            const std::vector<uint32_t> marked = gpu_find_unit_marks(ts[slot], tus_of(slot), w_count);
             for (uint32_t i = 0; i < w_count; i++) if (marked[i / 32u] >> (i % 32u) & 1u) bad[i] = true;
         }
         const bool any_bad = std::find(bad.begin(), bad.end(), true) != bad.end();
         for (const auto& d : report.diags) {
             if (any_bad && !bad[d.tu]) continue; // shown when the file is compiled again
             const std::string at = d.line ? d.file + ":" + std::to_string(d.line) : d.file;
-            fprintf(stderr, "%s: %s: %s\n", at.c_str(), d.error ? "error" : "warning", d.text.c_str());
+            b.messages += at + ": " + (d.error ? "error" : "warning") + ": " + d.text + "\n";
         }
         if (any_bad && opt.preprocess && !opt.asm_text && !opt.deps_only) { // -E shows the text despite the errors, as gcc does
             for (const auto& t : pp_text) preprocessed += t;
-            failed += (int)std::count(bad.begin(), bad.end(), true);
-            break;
+            b.failed += (int)std::count(bad.begin(), bad.end(), true);
+            return;
         }
-        if (any_bad) { drop(bad); continue; }
+        if (any_bad) { b.drop(bad); continue; }
 
         if (opt.deps || units) {
             const auto inc = gpu_frontend_included_files(w_count);
             for (uint32_t i = 0; i < w_count; i++) {
                 std::vector<std::string> names;
-                const UnitOpts* unit = units ? &opt.units[wave_order[members[i]]] : nullptr;
+                const UnitOpts* unit = units ? &opt.units[wave_order[b.members[i]]] : nullptr;
                 if (unit && !unit->deps) continue;
-                if (unit) names.push_back(opt.inputs[wave_order[members[i]]]);
+                if (unit) names.push_back(opt.inputs[wave_order[b.members[i]]]);
                 for (int32_t f : inc[i]) {
                     const int32_t dir = vfs_file_dir(f);
                     if (f != h_tus[i].vfs_file_id && (unit ? unit->deps_user : opt.deps_user) && dir >= (int)opt.quote_dirs.size() + (int)opt.inc_dirs.size() + vfs_b.own_hi - vfs_b.own_lo) continue;
                     if (unit && (f == h_tus[i].vfs_file_id || vfs_file_name(f) == names[0])) continue;
-                    if (opt.inputs[wave_order[members[i]]] == "-" && f == h_tus[i].vfs_file_id) continue; // standard input
+                    if (opt.inputs[wave_order[b.members[i]]] == "-" && f == h_tus[i].vfs_file_id) continue; // standard input
                     if (vfs_file_name(f).rfind(VIRTUAL_FILE_PREFIX, 0) == 0) continue; // made by the compiler
                     names.push_back(vfs_file_name(f));
                 }
-                std::string obj = all_out_paths[members[i]], dep = unit ? unit->dep_file : opt.dep_file;
-                if (opt.deps_only) obj = fast_stem(opt.inputs[wave_order[members[i]]]) + ".o";
+                std::string obj = all_out_paths[b.members[i]], dep = unit ? unit->dep_file : opt.dep_file;
+                if (opt.deps_only) obj = fast_stem(opt.inputs[wave_order[b.members[i]]]) + ".o";
                 if (dep.empty()) dep = opt.deps_only ? (opt.out_file.empty() ? "-" : opt.out_file) : (has_suffix(obj, ".o") ? obj.substr(0, obj.size() - 2) : obj) + ".d";
-                if (!write_text_file(dep, unit ? make_rule(unit->dep_targets, unit->deps_phony, obj, names) : make_rule(opt.dep_targets, opt.deps_phony, obj, names))) failed++;
+                if (!write_text_file(dep, unit ? make_rule(unit->dep_targets, unit->deps_phony, obj, names) : make_rule(opt.dep_targets, opt.deps_phony, obj, names))) b.failed++;
             }
         }
         if (opt.preprocess || opt.deps_only) {
             for (uint32_t i = 0; i < pp_text.size(); i++) {
-                if (opt.asm_text) (*opt.asm_text)[wave_order[members[i]]] = std::move(pp_text[i]);
+                if (opt.asm_text) (*opt.asm_text)[wave_order[b.members[i]]] = std::move(pp_text[i]);
                 else preprocessed += pp_text[i];
             }
-            break;
+        }
+        return;
         }
 
+    };
+
+    std::mutex              m_batches;
+    std::condition_variable cv_batches;
+    uint32_t front_done = 0, back_done = 0; // how many batches have been through each half
+    bool     front_stop = false, front_runs = false;
+    auto first_members = [&](uint32_t w) {
+        Batch& b = batches[w & 1];
+        b = Batch{};
+        const uint32_t start = w * opt.batch_size, count = std::min(opt.batch_size, total_tus - start);
+        for (uint32_t i = 0; i < count; i++) b.members.push_back(start + i);
+    };
+    if (two_at_once) {
+        front_runs = true;
+        front_thread().run([&] {
+            for (uint32_t w = 0; w < num_waves; w++) {
+                {
+                    std::unique_lock<std::mutex> lk(m_batches);
+                    cv_batches.wait(lk, [&] { return front_stop || w < back_done + 2u; });
+                    if (front_stop) break;
+                }
+                first_members(w);
+                front(batches[w & 1], (int)(w & 1));
+                HIP_CHECK(hipStreamSynchronize(nullptr));
+                std::lock_guard<std::mutex> lk(m_batches);
+                front_done = w + 1u;
+                cv_batches.notify_all();
+                if (batches[w & 1].more_headers) break;
+            }
+            std::lock_guard<std::mutex> lk(m_batches);
+            front_runs = false;
+            cv_batches.notify_all();
+        });
+    }
+    auto stop_front = [&] {
+        std::unique_lock<std::mutex> lk(m_batches);
+        front_stop = true;
+        cv_batches.notify_all();
+        cv_batches.wait(lk, [&] { return !front_runs; });
+    };
+    bool do_trace = (getenv("HIP_CC_TRACE") != nullptr);
+    for (uint32_t w = 0; w < num_waves; w++) {
+        const int slot = (int)(w & 1);
+        if (two_at_once) {
+            std::unique_lock<std::mutex> lk(m_batches);
+            cv_batches.wait(lk, [&] { return front_done > w; });
+        } else {
+            first_members(w);
+            front(batches[slot], slot);
+        }
+        Batch batch = std::move(batches[slot]);
+        fputs(batch.messages.c_str(), stderr);
+        std::vector<uint32_t>& members = batch.members;
+        uint32_t w_count = (uint32_t)members.size();
+        CompileProfile& wp = batch.prof;
+        CompiledObjResult obj_out;
+        auto tw_s2 = std::chrono::high_resolution_clock::now();
+        while (!batch.more_headers && !members.empty() && !opt.preprocess && !opt.deps_only) {
         obj_out = CompiledObjResult{};
-        obj_out.may_set_aside = units && w_count > 1;
+        obj_out.may_set_aside = units && opt.may_set_aside && w_count > 1;
         if (daemon) {
             obj_out.pinned_buf = h_pinned[slot];
             obj_out.pinned_cap = h_pinned_cap;
@@ -1218,17 +1299,45 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             };
         }
 
-        gpu_run_backend(ts, d_tus, w_count, wp, obj_out, opt.compile_flags,
-                               (active_pch && active_pch->num_pchs) ? active_pch : nullptr, d_tu_pch_id);
+        gpu_run_backend(ts[slot], tus_of(slot), w_count, wp, obj_out, opt.compile_flags,
+                               (active_pch && active_pch->num_pchs) ? active_pch : nullptr, pchs_of(slot));
         if (obj_out.error.empty()) break;
+        if (two_at_once) { // the front end, which knows where the place is, has gone on: it does this batch again once it is done with the next
+            {
+                std::unique_lock<std::mutex> lk(m_batches);
+                cv_batches.wait(lk, [&] { return !front_runs || front_done >= std::min(w + 2u, num_waves); });
+            }
+            front(batch, slot);
+            if (batch.more_headers) break;
+        }
         const std::string at = obj_out.error_off != UINT32_MAX ? gpu_frontend_location(vfs, (uint32_t)obj_out.error_tu, obj_out.error_off) : "";
         fprintf(stderr, "%s: error: %s: %s\n", at.empty() ? "hip-cc" : at.c_str(), all_rel_names[members[obj_out.error_tu]].c_str(), obj_out.error.c_str());
         std::vector<bool> bad_obj(w_count, false);
         bad_obj[obj_out.error_tu] = true;
-        drop(bad_obj);
+        batch.drop(bad_obj);
+        front(batch, slot);
+        w_count = (uint32_t)members.size();
+        }
+        if (opt.set_aside) *opt.set_aside += obj_out.set_aside.size();
+        failed += batch.failed;
+        dropped.insert(dropped.end(), batch.dropped.begin(), batch.dropped.end());
+        if (batch.more_headers) {
+            if (two_at_once) stop_front();
+            if (writer_thr.joinable()) writer_thr.join();
+            precreator.join_all();
+            join_bg_pin();
+            if (out_dir_fd >= 0) ::close(out_dir_fd);
+            if (daemon) daemon->vfs_snap.invalidate();
+            else release_all();
+            output_guard.done = true;
+            return RC_MORE_HEADERS;
+        }
+        if (two_at_once) {
+            std::lock_guard<std::mutex> lk(m_batches);
+            back_done = w + 1u; // from here on, only `batch` and the objects are needed
+            cv_batches.notify_all();
         }
         if (members.empty() || opt.preprocess || opt.deps_only) continue;
-        w_count = (uint32_t)members.size();
         auto tw_s3 = std::chrono::high_resolution_clock::now();
 
         double this_join_ms = 0.0;
@@ -1240,8 +1349,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             async_wait_ms += this_join_ms;
         }
         if (do_trace) {
-            double h2d_ms = std::chrono::duration<double, std::milli>(tw_s1 - tw_s0).count();
-            double fe_w   = std::chrono::duration<double, std::milli>(tw_s2 - tw_s1).count();
+            double h2d_ms = batch.upload_ms;
+            double fe_w   = batch.front_ms;
             double fe_g   = wp.gpu_preprocess_ms + wp.gpu_lex_dfa_ms + wp.gpu_lex_tok_ms + wp.gpu_struct_idx_ms;
             double be_w   = std::chrono::duration<double, std::milli>(tw_s3 - tw_s2).count();
             double be_g   = wp.gpu_decl_pass_ms + wp.gpu_func_sort_ms + wp.gpu_func_parse_ir_ms +
@@ -1670,8 +1779,7 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
     all.dep_file.clear();
     all.dep_targets.clear();
     all.deps = false;
-    all.batch_size = daemon.units_per_batch;
-    if (const char* e = getenv("HIP_CC_UNITS")) all.batch_size = std::max(1, atoi(e));
+    all.batch_size = (uint32_t)daemon.units();
     // The directories at the start that all have, and the macros that all define alike, are shared.
     size_t common = all.inc_dirs.size();
     std::map<std::string, size_t> uses; // of a -D option
@@ -1693,7 +1801,8 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
     std::vector<DaemonRequest*> left = reqs;
     std::vector<std::pair<std::string, int32_t>> extra;
     int rc = RC_MORE_HEADERS;
-    while (rc == RC_MORE_HEADERS && left.size() > (assembly ? 0u : 1u)) {
+    bool again = false; // the files that were set aside because they need larger tables are left: together they are faster than one after the other
+    while ((rc == RC_MORE_HEADERS || again) && left.size() > (assembly ? 0u : 1u)) {
         std::vector<std::string> text(left.size());
         CliOpts o = all;
         for (const DaemonRequest* r : left) {
@@ -1706,6 +1815,9 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             o.inputs.push_back(assembly ? c.asm_inputs[0].first : c.inputs[0]);
             o.units.push_back(std::move(u));
         }
+        o.may_set_aside = !again;
+        size_t set_aside = 0;
+        o.set_aside = &set_aside;
         if (assembly) o.asm_text = &text;
         o.unit_done = [&](uint32_t i, bool ok) { if (ok) left[i]->answer(0, "", ""); };
         if (getenv("HIP_CC_TRACE")) {
@@ -1720,6 +1832,7 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             if (!text[i].empty() && assemble(text[i], c.asm_inputs[0].first, c, c.out_file, messages) && messages.empty()) left[i]->answer(0, "", "");
         }, 1);
         left.erase(std::remove_if(left.begin(), left.end(), [](const DaemonRequest* r) { return r->fd < 0; }), left.end());
+        again = rc != RC_MORE_HEADERS && rc != RC_NOT_ALIKE && !again && set_aside > 1u;
     }
     return rc;
 }
@@ -1834,8 +1947,9 @@ static int run_daemon_server(const std::string& sock_path) {
                 g.lock();
                 arrived.wait(g, [&] { return !queue.empty(); });
             }
-            // `make -j` starts many commands at once. As long as more keep coming, it pays to wait for them.
-            for (size_t seen = 0; queue.size() > seen && !stopping && queue.size() < 4096u && queue.back()->may_merge(); ) {
+            // `make -j` starts many commands at once. As long as more keep coming, it pays to wait for them, until the GPU has enough to do.
+            const size_t enough = daemon.units() * 2u;
+            for (size_t seen = 0; queue.size() > seen && !stopping && queue.size() < enough && queue.back()->may_merge(); ) {
                 const auto quiet = std::chrono::milliseconds(seen == 0 && queue.size() == 1 ? 2 : 25);
                 seen = queue.size();
                 arrived.wait_for(g, quiet, [&] { return queue.size() > seen + 64u || stopping; });
@@ -1885,7 +1999,7 @@ static int run_daemon_server(const std::string& sock_path) {
                 GpuLock lock;
                 return run_compile_and_link(opt, &daemon);
             }, out_s, err_s);
-            if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms alone: %s\n", alone_lap(), r->args.back().c_str());
+            if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms alone: %s\n%s", alone_lap(), r->opt && !r->opt->inputs.empty() ? r->opt->inputs[0].c_str() : r->args.back().c_str(), err_s.c_str());
             r->answer(rc, out_s, err_s);
         }
         const double alone_ms = lap();

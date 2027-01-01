@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Runs the two collections of small programs that HIPcc once compiled wrongly.
 #   tests/regress  checks itself: main returns 0, the number of the failed check, or 98 if it never got to the end.
-#                  Runs four times: without optimization, with -O1, with -O2, and with little memory for macros and new memory full of garbage
+#                  Runs four times: without optimization, with -O1, with -O2, and with little memory for macros, tiny tasks and new memory full of garbage
 #   tests/compare  has to print the same as when gcc compiles it
 # usage: regress.sh [name pattern]   (HIP_CC and HIP_LD pick the tools)
 cd "$(dirname "$0")/.." || exit 1
@@ -18,7 +18,7 @@ ok() { pass=$((pass + 1)); }; bad() { echo "FAIL $*"; fail=1; }
 a=($(ls tests/regress/*"${1:-}"*.c 2>/dev/null)); b=($(ls tests/compare/*"${1:-}"*.c 2>/dev/null))
 [ ${#a[@]} -gt 0 ] && timeout 60 "$G" --outdir $d/a "${a[@]}" > $d/a.log 2>&1
 for o in 1 2; do [ ${#a[@]} -gt 0 ] && timeout 60 "$G" -O$o --outdir $d/o$o "${a[@]}" > $d/o$o.log 2>&1; done
-[ ${#a[@]} -gt 0 ] && HIP_CC_MACRO_MEMORY=32768 HIP_CC_POISON=1 timeout 60 "$G" --outdir $d/garbage "${a[@]}" > $d/garbage.log 2>&1
+[ ${#a[@]} -gt 0 ] && HIP_CC_MACRO_MEMORY=32768 HIP_CC_TASK_TOKENS=6 HIP_CC_POISON=1 timeout 60 "$G" --outdir $d/garbage "${a[@]}" > $d/garbage.log 2>&1
 for f in "${a[@]}"; do [[ $f == *many_symbols.c ]] && { HIP_CC_POISON=1 timeout 60 "$G" -c "$f" -o $d/alone.o > $d/alone.log 2>&1 && ok || bad "$f, alone: $(grep -m1 -i error $d/alone.log)"; }; done
 # In two batches, the two buffers for the results, and nothing else, have to be registered with the GPU (read from HIP's log).
 [ ${#a[@]} -gt 1 ] && { n=$(AMD_LOG_LEVEL=3 timeout 60 "$G" --batch-size $(((${#a[@]} + 1) / 2)) --outdir $d/alone.d "${a[@]}" 2>&1 | grep -ac 'hipHostRegister ('); [ $n -le 2 ] && ok || bad "two batches: $n buffers registered instead of 2"; }

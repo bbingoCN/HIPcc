@@ -7,8 +7,12 @@ GPU_ARCH ?= $(shell $(ROCM_PATH)/bin/rocm_agent_enumerator 2>/dev/null | grep -v
 MISCOMPILE_FIX ?= -Xoffload-linker -mllvm=-disable-lsr
 FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value $(MISCOMPILE_FIX)
 
+# Each thread of the compiler has its own stream, so that two batches can run at once: see two_at_once in main.hip.
+COMPILER_OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/backend_optimize.o build/main.o
+$(COMPILER_OBJS): STREAMS := -fgpu-default-stream=per-thread
+
 LINKER_OBJS := build/gpu_linker.o build/gpu_linker_prims.o
-OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/backend_optimize.o build/main.o $(LINKER_OBJS)
+OBJS := $(COMPILER_OBJS) $(LINKER_OBJS)
 LINK = $(HIPCC) --offload-arch=$(GPU_ARCH) $(filter %.o,$^) -o $@ && { python3 scripts/check_smem.py $@ || { mv $@ $@.miscompiled; exit 1; }; }
 
 all: build/hip-cc build/hip-cc-client build/hip-ld
@@ -18,7 +22,7 @@ build:
 
 # -MMD writes the headers of each file to build/*.d, which are read below.
 build/%.o: src/%.hip | build
-	$(HIPCC) $(FLAGS) -MMD -MP -c $< -o $@
+	$(HIPCC) $(FLAGS) $(STREAMS) -MMD -MP -c $< -o $@
 
 build/hip-cc: $(OBJS)
 	$(LINK)

@@ -143,6 +143,8 @@ void gpu_frontend_release_cache() {
     idx_release_cache();
 }
 
+void gpu_frontend_use_slot(int slot) { g_pp_cache.slot = slot; }
+
 uint32_t gpu_frontend_bad_pchs() { return g_pp_cache.bad_pchs; }
 
 void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; g_pp_cache.units = o.units; }
@@ -205,7 +207,7 @@ struct ReportReader {
     }
     StPlaces places;
     const StPlaces& all_places() {
-        if (places.text.empty()) places.read(C.shared, C.report.shared, (const uint32_t*)C.cout_off.ptr, C.report.total_chunks, C.report.num_tus);
+        if (places.text.empty()) places.read(C.shared[C.slot], C.report.shared, (const uint32_t*)C.cout_off.ptr, C.report.total_chunks, C.report.num_tus);
         return places;
     }
     // The files whose text has this place.

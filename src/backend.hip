@@ -3144,797 +3144,138 @@ __global__ void k_match_inline_helper_parens(
     }
 }
 
-// ============================================================
-// Intra-Function Parallel ParseIR Planner (PAR_SWITCH / PAR_IFCHAIN / PAR_SEQ)
-// Scans top <= PAR_MAX_FUNCS heavy functions (>= 2000 toks) in < 0.1ms using O(1) d_match jumps!
-// ============================================================
-__device__ __forceinline__ bool par_is_possible_decl_start(
-    const uint8_t* __restrict__ kinds, uint32_t p, uint32_t be)
-{
-    uint8_t k = __ldg(kinds + p);
-    switch (k) {
-        case TK_AUTO: case TK_BOOL: case TK_CHAR_KW: case TK_COMPLEX:
-        case TK_CONST: case TK_DOUBLE: case TK_ENUM: case TK_EXTERN:
-        case TK_FLOAT_KW: case TK_INLINE: case TK_INT_KW: case TK_LONG:
-        case TK_REGISTER: case TK_RESTRICT: case TK_SHORT: case TK_SIGNED:
-        case TK_STATIC: case TK_STRUCT: case TK_TYPEDEF: case TK_UNION:
-        case TK_UNSIGNED: case TK_VOID: case TK_VOLATILE:
-        case TK_ATTRIBUTE: case TK_EXTENSION: case TK_TYPEOF:
-        case TK_ALIGNAS: case TK_NORETURN: case TK_THREAD:
-        case TK_BUILTIN_VA_LIST: case TK_AUTO_TYPE:
-            return true;
-        case TK_IDENT:
-            if (p + 1u < be) {
-                uint8_t k1 = __ldg(kinds + p + 1u);
-                if (k1 == TK_IDENT || k1 == TK_STAR || k1 == TK_CONST ||
-                    k1 == TK_VOLATILE || k1 == TK_RESTRICT || k1 == TK_ATTRIBUTE) {
-                    return true;
+// Puts the code of the tasks that other workers took into the holes of their functions, see gpu_fork.hpp. One group for each
+// function. A function with a task that failed is compiled again by one worker, which also finds out the error.
+struct ForkNode { uint32_t ir_off, ir_len, base, size, first_hole, holes, filled, task; }; // size: with the tasks inside. task: FORK_NONE if nobody needs it. base: where it starts in the whole
+struct ForkHole { uint32_t at, more, node; }; // more: how much longer than all holes up to here the code in them is
+__global__ void k_fork_join(ForkQueue q, const char* __restrict__ d_src, const TuEnv* __restrict__ d_envs, FuncJob* __restrict__ d_jobs, IrOp* __restrict__ d_ir, uint32_t* __restrict__ d_ir_bump,
+                            uint32_t ir_cap, IrFuncMeta* __restrict__ d_meta, uint32_t* __restrict__ d_again) {
+    const ForkRoot& root = q.roots[blockIdx.x];
+    const uint32_t lane = threadIdx.x;
+    __shared__ uint32_t s_nodes, s_num, s_out;
+    if (lane == 0u) {
+        s_out = FORK_NONE;
+        uint32_t n = 0u;
+        for (uint32_t t = root.last; t != FORK_NONE; t = q.tasks[t].next) n++;
+        s_num = n;
+        s_nodes = n && root.code.status == FORK_DONE ? fork_alloc(q, (uint32_t)(sizeof(ForkNode) * (n + 1u) + sizeof(ForkHole) * (n + 1u))) : FORK_NONE;
+        if (s_nodes != FORK_NONE) {
+            ForkNode* const nodes = (ForkNode*)(q.mem + s_nodes);
+            ForkHole* const holes = (ForkHole*)(nodes + n + 1u);
+            nodes[0] = {root.code.ir_off, root.code.ir_len, 0u, root.code.ir_len, 0u, 0u, 0u, FORK_NONE};
+            // The list goes from the last task to the first, and whoever makes a task exists before it.
+            uint32_t i = n;
+            for (uint32_t t = root.last; t != FORK_NONE; t = q.tasks[t].next, i--) { nodes[i].task = t; q.tasks[t].node = i; }
+            auto parent = [&](uint32_t k) { const uint32_t p = q.tasks[nodes[k].task].parent; return p == FORK_NONE ? 0u : q.tasks[p].node; };
+            bool ok = true;
+            for (i = 1u; i <= n; i++) {
+                const ForkTask& t = q.tasks[nodes[i].task];
+                const ForkNode& p = nodes[parent(i)];
+                // An expression can be compiled twice, and the code of the first time dropped. Then nobody needs its tasks.
+                const bool only_hole = t.kind == FORK_CASES || t.kind == FORK_DEFAULT;
+                const ForkCode& c = only_hole ? q.tasks[t.value_tid].code : t.code; // that of the task with the cases
+                const uint32_t ir_off = c.ir_off + (only_hole ? c.ir_len : 0u) + (t.kind == FORK_DEFAULT ? c.cases_len : 0u), ir_len = t.kind == FORK_CASES ? c.cases_len : t.kind == FORK_DEFAULT ? c.has_default : c.ir_len;
+                const bool used = p.size != 0u && t.hole < p.ir_len && d_ir[p.ir_off + t.hole].op == IR_HOLE && d_ir[p.ir_off + t.hole].imm == nodes[i].task;
+                ok = ok && (!used || c.status == FORK_DONE);
+                nodes[i] = {ir_off, used ? ir_len : 0u, 0u, used ? ir_len + HOLE_OPS : 0u, 0u, 0u, 0u, nodes[i].task}; // for now, the size is at least HOLE_OPS for a task that is used
+            }
+            for (i = n; i > 0u; i--) if (nodes[i].size) {
+                nodes[i].size -= HOLE_OPS;
+                ForkNode& p = nodes[parent(i)];
+                p.size += nodes[i].size - HOLE_OPS;
+                p.holes++;
+            } else nodes[i].task = FORK_NONE;
+            uint32_t first = 0u;
+            int32_t frame = root.code.frame_used;
+            for (i = 0u; i <= n; i++) {
+                nodes[i].first_hole = first;
+                first += nodes[i].holes;
+                if (i && nodes[i].task != FORK_NONE && q.tasks[nodes[i].task].code.frame_used > frame) frame = q.tasks[nodes[i].task].code.frame_used;
+            }
+            for (i = 1u; i <= n; i++) if (nodes[i].task != FORK_NONE) {
+                ForkNode& p = nodes[parent(i)];
+                ForkHole* const h = holes + p.first_hole;
+                h[p.filled++] = {q.tasks[nodes[i].task].hole, 0u, i};
+            }
+            for (i = 0u; i <= n; i++) {
+                uint32_t more = 0u;
+                for (uint32_t k = nodes[i].first_hole, e = k + nodes[i].holes; k < e; k++) {
+                    nodes[holes[k].node].base = nodes[i].base + holes[k].at + more;
+                    holes[k].more = more += nodes[holes[k].node].size - HOLE_OPS;
                 }
             }
-            return false;
-        default:
-            return false;
-    }
-}
-
-__device__ bool par_advance_stmt(
-    const uint8_t* __restrict__ kinds,
-    const uint32_t* __restrict__ match,
-    uint32_t& p, uint32_t be, int depth)
-{
-    if (depth > 32 || p >= be) return false;
-    // Consume leading `ident:` labels
-    while (p + 1u < be && __ldg(kinds + p) == TK_IDENT && __ldg(kinds + p + 1u) == TK_COLON) {
-        p += 2u;
-    }
-    if (p >= be) return true;
-    uint8_t k = __ldg(kinds + p);
-    if (k == TK_SEMI) { p++; return true; }
-    if (k == TK_LBRACE) {
-        uint32_t rb = __ldg(match + p);
-        if (rb == UINT32_MAX || rb >= be) return false;
-        p = rb + 1u;
-        return true;
-    }
-    if (k == TK_IF) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-        while (p < be && __ldg(kinds + p) == TK_ELSE) {
-            p++;
-            if (p < be && __ldg(kinds + p) == TK_IF) {
-                p++;
-                if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-                uint32_t rp2 = __ldg(match + p);
-                if (rp2 == UINT32_MAX || rp2 >= be) return false;
-                p = rp2 + 1u;
-                if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-            } else {
-                if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-                break;
-            }
-        }
-        return true;
-    }
-    if (k == TK_WHILE || k == TK_FOR || k == TK_SWITCH) {
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        return par_advance_stmt(kinds, match, p, be, depth + 1);
-    }
-    if (k == TK_DO) {
-        p++;
-        if (!par_advance_stmt(kinds, match, p, be, depth + 1)) return false;
-        if (p >= be || __ldg(kinds + p) != TK_WHILE) return false;
-        p++;
-        if (p >= be || __ldg(kinds + p) != TK_LPAREN) return false;
-        uint32_t rp = __ldg(match + p);
-        if (rp == UINT32_MAX || rp >= be) return false;
-        p = rp + 1u;
-        if (p < be && __ldg(kinds + p) == TK_SEMI) p++;
-        return true;
-    }
-    // Expression statement / declaration / return / goto / asm -> scan to `;` using O(1) match jumps!
-    while (p < be) {
-        uint8_t tk = __ldg(kinds + p);
-        if (tk == TK_SEMI) { p++; return true; }
-        if (tk == TK_LPAREN || tk == TK_LBRACE || tk == TK_LBRACK) {
-            uint32_t m = __ldg(match + p);
-            if (m == UINT32_MAX || m >= be) return false;
-            p = m + 1u;
-            continue;
-        }
-        if (tk == TK_RBRACE) return false;
-        p++;
-    }
-    return false;
-}
-
-static constexpr uint32_t SOLO_MAX_ITEMS = PAR_MAX_FUNCS;
-
-__global__ void k_par_plan_splits(
-    TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
-    const FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    uint32_t cand_n,
-    uint32_t par_min_toks,
-    uint32_t par_min_region,
-    ParFuncDesc* __restrict__ d_par_funcs,
-    ParChunkResult* __restrict__ d_par_chunks,
-    uint32_t max_par_chunks,
-    uint32_t* __restrict__ d_job_par_id,
-    uint32_t* __restrict__ d_solo_ids,
-    uint32_t* __restrict__ d_solo_toks,
-    uint32_t* __restrict__ d_par_toks,
-    uint32_t* __restrict__ d_par_ctrl) // [0]=n_par_funcs, [1]=n_par_chunks, [2]=sw_cnt, [3]=if_cnt, [4]=seq_cnt, [5]=has_asm, [6]=n_fb, [7]=n_solo
-{
-    __shared__ uint32_t s_cs[1024];
-    __shared__ uint32_t s_ce[1024];
-    __shared__ uint32_t s_if_cs[1024];
-    __shared__ uint32_t s_if_ce[1024];
-    __shared__ uint8_t  s_fl[1024]; // bit0=maybe_decl, bit1=has_term, bit2=starts_with_label
-
-    uint32_t slot = blockIdx.x;
-    if (slot >= cand_n || threadIdx.x != 0) return;
-
-    uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
-    const FuncJob fj = d_jobs[jid];
-    if ((fj.func_flags & 512u) || (d_job_par_id && d_job_par_id[jid] != UINT32_MAX)) return; // a duplicate of another function
-    if (fj.tok_len < par_min_toks) {
-        if (fj.tok_len >= 1800u && d_solo_ids && d_solo_toks) {
-            uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
-            if (si < SOLO_MAX_ITEMS) {
-                d_solo_ids[si]  = jid;
-                d_solo_toks[si] = fj.tok_len;
-                d_job_par_id[jid] = 0xFFFFFFFEu;
-            }
-        }
-        return;
-    }
-
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
-    const uint8_t*  kinds = in_pch ? pch_ts.d_kind  : ts.d_kind;
-    const uint32_t* match = in_pch ? pch_ts.d_match : ts.d_match;
-    uint32_t bs = fj.body_start;
-    uint32_t be = fj.body_end;
-    if (!match || bs + 2u >= be || __ldg(kinds + bs) != TK_LBRACE || __ldg(kinds + be) != TK_RBRACE) {
-        if (fj.tok_len >= 1800u && d_solo_ids && d_solo_toks) {
-            uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
-            if (si < SOLO_MAX_ITEMS) {
-                d_solo_ids[si]  = jid;
-                d_solo_toks[si] = fj.tok_len;
-                d_job_par_id[jid] = 0xFFFFFFFEu;
-            }
-        }
-        return;
-    }
-
-    uint8_t  mode = PAR_NONE;
-    uint32_t split_lb = bs, split_rb = be;
-    uint32_t seq_s = 0, seq_e = 0;
-    uint32_t num_chunks = 0;
-    uint32_t c_starts[PAR_MAX_CHUNKS_PER_FUNC];
-    uint32_t c_ends[PAR_MAX_CHUNKS_PER_FUNC];
-
-    auto partition_items = [&](const uint32_t* cs, const uint32_t* ce, uint32_t n_items, uint32_t total_span) -> uint32_t {
-        if (n_items < 2u || total_span < par_min_region) return 0u;
-        uint32_t k_tgt = total_span / PAR_TARGET_CHUNK_TOKS;
-        if (k_tgt < 2u) k_tgt = 2u;
-        if (k_tgt > PAR_MAX_CHUNKS_PER_FUNC) k_tgt = PAR_MAX_CHUNKS_PER_FUNC;
-        if (k_tgt > n_items) k_tgt = n_items;
-        uint32_t tgt_sz = (total_span + k_tgt - 1u) / k_tgt;
-        uint32_t nc = 0;
-        uint32_t i = 0;
-        while (i < n_items && nc < PAR_MAX_CHUNKS_PER_FUNC) {
-            uint32_t st = cs[i];
-            uint32_t en = ce[i];
-            if (nc + 1u == PAR_MAX_CHUNKS_PER_FUNC) {
-                en = ce[n_items - 1u];
-                c_starts[nc] = st;
-                c_ends[nc]   = en;
-                nc++;
-                break;
-            }
-            i++;
-            while (i < n_items && (en - st) < tgt_sz) {
-                if (nc == 0u && i + 1u == n_items && (en - st) >= 256u) break;
-                en = ce[i];
-                i++;
-            }
-            c_starts[nc] = st;
-            c_ends[nc]   = en;
-            nc++;
-        }
-        return nc;
-    };
-
-    auto try_seq_block = [&](uint32_t blk_lb, uint32_t blk_rb, bool allow_ifchain) -> bool {
-        uint32_t n_stmts = 0;
-        uint32_t p = blk_lb + 1u;
-        bool ok_walk = true;
-        uint32_t big_if_s = 0, big_if_e = 0, big_if_len = 0;
-        while (p < blk_rb && n_stmts < 1024u) {
-            uint32_t st = p;
-            uint8_t k0 = __ldg(kinds + st);
-            bool starts_lbl = (st + 1u < blk_rb && k0 == TK_IDENT && __ldg(kinds + st + 1u) == TK_COLON);
-            uint32_t q = st;
-            while (q + 1u < blk_rb && __ldg(kinds + q) == TK_IDENT && __ldg(kinds + q + 1u) == TK_COLON) q += 2u;
-            uint8_t k_after_lbl = (q < blk_rb) ? __ldg(kinds + q) : TK_EOF;
-            bool mdecl = (q < blk_rb) && par_is_possible_decl_start(kinds, q, blk_rb);
-            bool is_term = (k_after_lbl == TK_RETURN || k_after_lbl == TK_GOTO || k_after_lbl == TK_BREAK || k_after_lbl == TK_CONTINUE);
-            if (!par_advance_stmt(kinds, match, p, blk_rb, 0) || p <= st) { ok_walk = false; break; }
-            // Treat `x &= const_zero;` (Linux `ia32_frame &= ...` / `ia32_fxstate &= ...`) as a PAR_SEQ barrier
-            // so it executes in the skeleton before snapshot_par_state!
-            if (!mdecl && q + 1u < p && __ldg(kinds + q) == TK_IDENT && __ldg(kinds + q + 1u) == TK_AND_ASSIGN) {
-                mdecl = true;
-            }
-            s_cs[n_stmts] = st;
-            s_ce[n_stmts] = p;
-            s_fl[n_stmts] = (mdecl ? 1u : 0u) | (is_term ? 2u : 0u) | (starts_lbl ? 4u : 0u);
-            n_stmts++;
-            if (allow_ifchain && !starts_lbl && k_after_lbl == TK_IF && (p - st) > big_if_len) {
-                big_if_len = p - st;
-                big_if_s   = st;
-                big_if_e   = p;
-            }
-        }
-        if (!ok_walk) return false;
-
-        // Giant top-level `if (...) ... else if (...) ...` chain!
-        if (allow_ifchain && big_if_len >= par_min_region && big_if_len * 2u >= fj.tok_len) {
-            uint32_t n_arms = 0;
-            uint32_t ip = big_if_s;
-            bool ok_if = true;
-            while (ip < big_if_e && __ldg(kinds + ip) == TK_IF && n_arms < 1024u) {
-                uint32_t a_if = ip;
-                ip++;
-                if (ip >= big_if_e || __ldg(kinds + ip) != TK_LPAREN) { ok_if = false; break; }
-                uint32_t rp = __ldg(match + ip);
-                if (rp == UINT32_MAX || rp >= big_if_e) { ok_if = false; break; }
-                ip = rp + 1u;
-                if (!par_advance_stmt(kinds, match, ip, big_if_e, 0)) { ok_if = false; break; }
-                uint32_t a_end = ip;
-                s_if_cs[n_arms] = a_if;
-                s_if_ce[n_arms] = a_end;
-                n_arms++;
-                if (ip < big_if_e && __ldg(kinds + ip) == TK_ELSE) {
-                    if (ip + 1u < big_if_e && __ldg(kinds + ip + 1u) == TK_IF) {
-                        ip++;
-                        continue;
-                    } else {
-                        s_if_ce[n_arms - 1u] = big_if_e;
-                        ip = big_if_e;
-                        break;
-                    }
-                } else {
-                    break;
-                }
-            }
-            if (n_arms == 1024u) s_if_ce[n_arms - 1u] = big_if_e; // the last chunk takes the rest of the chain
-            if (ok_if && n_arms >= 3u) {
-                uint32_t nc = partition_items(s_if_cs, s_if_ce, n_arms, big_if_len);
-                if (nc >= 2u) {
-                    mode       = PAR_IFCHAIN;
-                    split_lb   = blk_lb;
-                    split_rb   = blk_rb;
-                    seq_s      = big_if_s;
-                    seq_e      = big_if_e;
-                    num_chunks = nc;
-                    return true;
-                }
-            }
-        }
-
-        // Giant contiguous non-declaration statement run (`PAR_SEQ`)!
-        if (n_stmts >= 2u) {
-            uint32_t best_r0 = 0, best_r1 = 0, best_rlen = 0;
-            uint32_t cur_r0 = 0;
-            for (uint32_t i = 0; i <= n_stmts; i++) {
-                bool split_here = (i == n_stmts) || ((s_fl[i] & 1u) != 0);
-                if (!split_here && i > cur_r0 && (s_fl[i - 1u] & 2u) && !(s_fl[i] & 4u)) {
-                    split_here = true;
-                }
-                if (split_here) {
-                    if (i > cur_r0 + 1u) {
-                        uint32_t rlen = s_ce[i - 1u] - s_cs[cur_r0];
-                        if (rlen > best_rlen) {
-                            best_rlen = rlen;
-                            best_r0   = cur_r0;
-                            best_r1   = i;
-                        }
-                    }
-                    cur_r0 = (i < n_stmts && (s_fl[i] & 1u)) ? (i + 1u) : i;
-                }
-            }
-            if (best_rlen >= par_min_region && best_rlen * 3u >= fj.tok_len && (best_r1 - best_r0) >= 2u) {
-                uint32_t m = best_r1 - best_r0;
-                for (uint32_t i = 0; i < m; i++) {
-                    s_cs[i] = s_cs[best_r0 + i];
-                    s_ce[i] = s_ce[best_r0 + i];
-                }
-                uint32_t nc = partition_items(s_cs, s_ce, m, best_rlen);
-                if (nc >= 2u) {
-                    mode       = PAR_SEQ;
-                    split_lb   = blk_lb;
-                    split_rb   = blk_rb;
-                    seq_s      = s_cs[0];
-                    seq_e      = s_ce[m - 1u];
-                    num_chunks = nc;
-                    return true;
-                }
-            }
-        }
-        return false;
-    };
-
-    // Priority 1: Search for largest giant `switch (expr) { ... }` AND largest giant loop `{ ... }` body in ONE fast O(1)-jump scan!
-    uint32_t best_sw_lb = 0, best_sw_rb = 0, best_sw_len = 0;
-    uint32_t best_lp_lb = 0, best_lp_rb = 0, best_lp_len = 0;
-    for (uint32_t p = bs + 1u; p < be; ) {
-        uint8_t k = __ldg(kinds + p);
-        if (k == TK_ASSIGN && p + 1u < be && __ldg(kinds + p + 1u) == TK_LBRACE) {
-            uint32_t rb = __ldg(match + p + 1u);
-            if (rb != UINT32_MAX && rb < be) { p = rb + 1u; continue; }
-        }
-        if (k == TK_SWITCH && p + 2u < be && __ldg(kinds + p + 1u) == TK_LPAREN) {
-            uint32_t rp = __ldg(match + p + 1u);
-            if (rp != UINT32_MAX && rp + 1u < be && __ldg(kinds + rp + 1u) == TK_LBRACE) {
-                uint32_t lb = rp + 1u;
-                uint32_t rb = __ldg(match + lb);
-                if (rb != UINT32_MAX && rb < be) {
-                    uint32_t sl = rb - lb;
-                    if (sl > best_sw_len) {
-                        best_sw_len = sl;
-                        best_sw_lb  = lb;
-                        best_sw_rb  = rb;
-                        if (sl * 2u >= fj.tok_len) break;
-                    }
-                }
-            }
-            if (rp != UINT32_MAX && rp < be) { p = rp + 1u; continue; }
-        }
-        if ((k == TK_FOR || k == TK_WHILE) && p + 2u < be && __ldg(kinds + p + 1u) == TK_LPAREN) {
-            uint32_t rp = __ldg(match + p + 1u);
-            if (rp != UINT32_MAX && rp + 1u < be && __ldg(kinds + rp + 1u) == TK_LBRACE) {
-                uint32_t lb = rp + 1u;
-                uint32_t rb = __ldg(match + lb);
-                if (rb != UINT32_MAX && rb < be) {
-                    uint32_t ll = rb - lb;
-                    if (ll > best_lp_len) {
-                        best_lp_len = ll;
-                        best_lp_lb  = lb;
-                        best_lp_rb  = rb;
-                    }
-                }
-            }
-            if (rp != UINT32_MAX && rp < be) { p = rp + 1u; continue; }
-        }
-        if (k == TK_DO && p + 1u < be && __ldg(kinds + p + 1u) == TK_LBRACE) {
-            uint32_t lb = p + 1u;
-            uint32_t rb = __ldg(match + lb);
-            if (rb != UINT32_MAX && rb < be) {
-                uint32_t ll = rb - lb;
-                if (ll > best_lp_len) {
-                    best_lp_len = ll;
-                    best_lp_lb  = lb;
-                    best_lp_rb  = rb;
-                }
-            }
-        }
-        if (k == TK_LPAREN || k == TK_LBRACK) {
-            uint32_t m = __ldg(match + p);
-            if (m != UINT32_MAX && m < be) { p = m + 1u; continue; }
-        }
-        p++;
-    }
-
-    if (best_sw_len >= par_min_region && best_sw_len * 2u >= fj.tok_len) {
-        uint32_t n_arms = 0;
-        uint32_t p = best_sw_lb + 1u;
-        bool prev_was_case_colon = false;
-        while (p < best_sw_rb) {
-            uint8_t k = __ldg(kinds + p);
-            if (k == TK_LBRACE || k == TK_LPAREN || k == TK_LBRACK) {
-                uint32_t m = __ldg(match + p);
-                if (m == UINT32_MAX || m >= best_sw_rb) { n_arms = 0; break; }
-                p = m + 1u;
-                prev_was_case_colon = false;
-                continue;
-            }
-            if (k == TK_CASE || k == TK_DEFAULT) {
-                if (!prev_was_case_colon && n_arms < 1024u) {
-                    s_cs[n_arms++] = p;
-                }
-                p++;
-                while (p < best_sw_rb) {
-                    uint8_t ck = __ldg(kinds + p);
-                    if (ck == TK_LPAREN || ck == TK_LBRACK) {
-                        uint32_t m = __ldg(match + p);
-                        if (m == UINT32_MAX || m >= best_sw_rb) { p = best_sw_rb; break; }
-                        p = m + 1u; continue;
-                    }
-                    if (ck == TK_COLON) { p++; break; }
-                    p++;
-                }
-                prev_was_case_colon = true;
-                continue;
-            }
-            prev_was_case_colon = false;
-            p++;
-        }
-        if (n_arms >= 2u) {
-            for (uint32_t i = 0; i < n_arms; i++) {
-                s_ce[i] = (i + 1u < n_arms) ? s_cs[i + 1u] : best_sw_rb;
-            }
-            uint32_t span = best_sw_rb - s_cs[0];
-            uint32_t nc = partition_items(s_cs, s_ce, n_arms, span);
-            if (nc >= 2u) {
-                mode       = PAR_SWITCH;
-                split_lb   = best_sw_lb;
-                split_rb   = best_sw_rb;
-                seq_s      = s_cs[0];
-                seq_e      = best_sw_rb;
-                num_chunks = nc;
+            const uint32_t out = ok ? atomicAdd(d_ir_bump, nodes[0].size) : FORK_NONE;
+            if (ok && out + nodes[0].size <= ir_cap) {
+                s_out = out;
+                d_ir[root.code.ir_off + root.frame_imm_at].imm = ((uint32_t)frame + 15u) & ~15u;
             }
         }
     }
-
-    // Priority 2 (PAR_IFCHAIN) & Priority 3 (top-level PAR_SEQ)
-    if (mode == PAR_NONE) {
-        try_seq_block(bs, be, true);
-    }
-    // Priority 4 (giant loop `{ ... }` body PAR_SEQ or PAR_IFCHAIN, e.g. blake2s_compress_generic, KeccakF1600Step!)
-    if (mode == PAR_NONE && best_lp_len >= par_min_region && best_lp_len * 2u >= fj.tok_len) {
-        try_seq_block(best_lp_lb, best_lp_rb, true);
-    }
-
-    // Priority 5: Iteratively peel single dominant inner `{ ... }` block (up to 4 levels deep!)
-    // Splits `xbr_filter` (for -> for -> if/else if) and `planarCopyWrapper` (for -> else -> if -> if/else if)!
-    if (mode == PAR_NONE) {
-        uint32_t cur_lb = bs, cur_rb = be;
-        for (int peel = 0; peel < 4 && mode == PAR_NONE; peel++) {
-            uint32_t sub_lb = 0, sub_rb = 0, sub_len = 0;
-            uint32_t p = cur_lb + 1u;
-            while (p < cur_rb) {
-                uint8_t k = __ldg(kinds + p);
-                if (k == TK_ASSIGN && p + 1u < cur_rb && __ldg(kinds + p + 1u) == TK_LBRACE) {
-                    uint32_t m = __ldg(match + p + 1u);
-                    if (m != UINT32_MAX && m < cur_rb) { p = m + 1u; continue; }
-                }
-                if (k == TK_LPAREN || k == TK_LBRACK) {
-                    uint32_t m = __ldg(match + p);
-                    if (m != UINT32_MAX && m < cur_rb) { p = m + 1u; continue; }
-                }
-                if (k == TK_LBRACE) {
-                    uint32_t m = __ldg(match + p);
-                    if (m != UINT32_MAX && m < cur_rb) {
-                        uint32_t sl = m - p;
-                        if (sl > sub_len) { sub_len = sl; sub_lb = p; sub_rb = m; }
-                        p = m + 1u;
-                        continue;
-                    }
-                }
-                p++;
-            }
-            if (sub_len < par_min_region || sub_len * 2u < fj.tok_len) break;
-            if (try_seq_block(sub_lb, sub_rb, true)) break;
-            cur_lb = sub_lb; cur_rb = sub_rb;
-        }
-    }
-
-    if (mode == PAR_NONE || num_chunks < 2u) {
-        if (fj.tok_len >= 1200u && d_solo_ids && d_solo_toks) {
-            uint32_t si = atomicAdd(&d_par_ctrl[7], 1u);
-            if (si < SOLO_MAX_ITEMS) {
-                d_solo_ids[si]  = jid;
-                d_solo_toks[si] = fj.tok_len;
-                d_job_par_id[jid] = 0xFFFFFFFEu;
-            }
-        }
-        return;
-    }
-
-    uint32_t pfid = atomicAdd(&d_par_ctrl[0], 1u);
-    if (pfid >= PAR_MAX_FUNCS) return;
-    if (d_par_toks) d_par_toks[pfid] = fj.tok_len;
-    uint32_t cbase = atomicAdd(&d_par_ctrl[1], num_chunks);
-    if (cbase + num_chunks > max_par_chunks) {
-        ParFuncDesc& pd = d_par_funcs[pfid];
-        pd.jid = jid; pd.mode = PAR_NONE; pd.num_chunks = 0; pd.chunk_base = 0; pd.skel_ok = 0;
-        d_job_par_id[jid] = pfid;
-        return;
-    }
-
-    if (mode == PAR_SWITCH) atomicAdd(&d_par_ctrl[2], 1u);
-    else if (mode == PAR_IFCHAIN) atomicAdd(&d_par_ctrl[3], 1u);
-    else atomicAdd(&d_par_ctrl[4], 1u);
-
-    ParFuncDesc& pd = d_par_funcs[pfid];
-    pd.jid          = jid;
-    pd.mode         = mode;
-    pd.has_outer_loop = 0;
-    pd.has_const_local = 0;
-    pd.split_lbrace = split_lb;
-    pd.split_rbrace = split_rb;
-    pd.seq_start_tok = seq_s;
-    pd.seq_end_tok   = seq_e;
-    pd.num_chunks   = num_chunks;
-    pd.chunk_base   = cbase;
-    pd.skel_ok      = 0;
-    for (uint32_t c = 0; c < num_chunks; c++) {
-        pd.chunk_start[c] = c_starts[c];
-        pd.chunk_end[c]   = c_ends[c];
-        uint32_t cid = cbase + c;
-        ParChunkResult& cr = d_par_chunks[cid];
-        cr.par_fid    = pfid;
-        cr.chunk_idx  = c;
-        cr.tok_start  = c_starts[c];
-        cr.tok_end    = c_ends[c];
-        cr.ir_off     = 0;
-        cr.ir_len     = 0;
-        cr.abort_flag = 0;
-        cr.err_code   = 0;
-    }
-    d_job_par_id[jid] = pfid;
-}
-
-// ============================================================
-// 128-Thread-Per-Function Parallel IR Stitcher for Split Functions (< 0.15ms!)
-// ============================================================
-__global__ void k_par_stitch(
-    const char* __restrict__ d_src,
-    const TuEnv* __restrict__ d_envs,
-    FuncJob* __restrict__ d_jobs,
-    IrOp* __restrict__ d_ir_arena,
-    uint32_t* __restrict__ d_ir_bump,
-    uint32_t ir_arena_cap,
-    IrFuncMeta* __restrict__ d_meta,
-    const ParFuncDesc* __restrict__ d_par_funcs,
-    uint32_t n_par_funcs,
-    const ParChunkResult* __restrict__ d_par_chunks,
-    uint32_t* __restrict__ d_fallback_jids,
-    uint32_t* __restrict__ d_fallback_cnt)
-{
-    uint32_t pfid = blockIdx.x;
-    if (pfid >= n_par_funcs) return;
-    uint32_t tid = threadIdx.x;
-    const ParFuncDesc& pd = d_par_funcs[pfid];
-    uint32_t jid = pd.jid;
-
-    __shared__ uint32_t s_ok;
-    __shared__ uint32_t s_chunk_base[PAR_MAX_CHUNKS_PER_FUNC];
-    __shared__ uint8_t  s_chunk_drop[PAR_MAX_CHUNKS_PER_FUNC];
-    __shared__ uint32_t s_j_after_body;
-    __shared__ uint32_t s_disp_pos;
-    __shared__ uint32_t s_suffix_base;
-    __shared__ uint32_t s_suffix_len;
-    __shared__ uint32_t s_final_len;
-    __shared__ int32_t  s_suffix_delta;
-    __shared__ int32_t  s_max_frame;
-    __shared__ uint32_t s_final_ir_off;
-    __shared__ int32_t  s_final_default_pos;
-
-    if (tid == 0) {
-        s_ok = 0u;
-        if (pd.skel_ok != SKEL_SPLIT) {
-            // Skeleton never hit split point (e.g. constant switch or dead branch):
-            // If skeleton compiled cleanly, d_meta[jid] already holds the complete valid IR!
-            if (pd.skel_ok == SKEL_BAD || d_jobs[jid].error_code != 0) {
-                uint32_t fi = atomicAdd(d_fallback_cnt, 1u);
-                if (fi < PAR_MAX_FUNCS) d_fallback_jids[fi] = jid;
-            }
-        } else {
-            bool all_ok = true;
-            uint32_t cur_pos = pd.hole_ir_pos;
-            int32_t max_fr = pd.skel_frame_used;
-            int32_t def_pos = -1;
-            uint32_t disp_ops = 0;
-
-            bool prev_dead = false;
-            for (uint32_t c = 0; c < pd.num_chunks; c++) {
-                const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-                if (cr.abort_flag != 0u || cr.err_code != 0) { all_ok = false; break; }
-                bool has_top_lbl = false;
-                for (uint32_t li = 0; li < cr.num_labels; li++) {
-                    if (cr.labels[li].inline_id == 0u) { has_top_lbl = true; break; }
-                }
-                bool drop = (pd.mode == PAR_SEQ && prev_dead && !has_top_lbl);
-                s_chunk_drop[c] = drop ? 1u : 0u;
-                s_chunk_base[c] = cur_pos;
-                if (drop) continue;
-                if (pd.mode == PAR_SWITCH) {
-                    if (cr.default_pos >= 0) def_pos = (int32_t)(cur_pos + (uint32_t)cr.default_pos);
-                    for (uint32_t i = 0; i < cr.num_cases; i++) {
-                        int64_t v = cr.cases[i].val;
-                        disp_ops += (v >= -2147483648LL && v <= 2147483647LL) ? 2u : 3u;
-                    }
-                }
-                cur_pos += cr.ir_len;
-                if (cr.frame_used > max_fr) max_fr = cr.frame_used;
-                if (pd.mode == PAR_SEQ) prev_dead = (cr.ended_dead != 0u);
-            }
-
-            if (all_ok) {
-                uint32_t after_chunks = cur_pos;
-                if (pd.mode == PAR_SWITCH) {
-                    s_j_after_body = after_chunks;
-                    s_disp_pos     = after_chunks + 1u;
-                    uint32_t total_disp = 1u + disp_ops + (def_pos >= 0 ? 1u : 0u);
-                    s_suffix_base  = s_disp_pos + total_disp;
-                } else {
-                    s_j_after_body = UINT32_MAX;
-                    s_disp_pos     = UINT32_MAX;
-                    s_suffix_base  = after_chunks;
-                }
-                s_suffix_len        = (pd.skel_ir_len >= pd.suffix_skel_pos) ? (pd.skel_ir_len - pd.suffix_skel_pos) : 0u;
-                s_final_len         = s_suffix_base + s_suffix_len;
-                s_suffix_delta      = (int32_t)s_suffix_base - (int32_t)pd.suffix_skel_pos;
-                s_max_frame         = max_fr;
-                s_final_default_pos = def_pos;
-
-                uint32_t foff = atomicAdd(d_ir_bump, s_final_len);
-                if (foff + s_final_len <= ir_arena_cap) {
-                    s_final_ir_off = foff;
-                    s_ok = 1u;
-                } else {
-                    all_ok = false;
-                }
-            }
-
-            if (!all_ok) {
-                uint32_t fi = atomicAdd(d_fallback_cnt, 1u);
-                if (fi < PAR_MAX_FUNCS) d_fallback_jids[fi] = jid;
-            }
-        }
-    }
+    __threadfence();
     __syncthreads();
-    if (!s_ok) return;
-
-    const IrOp* skel_ops = d_ir_arena + pd.skel_ir_off;
-    IrOp* dst = d_ir_arena + s_final_ir_off;
-
-    // 1. Copy PREFIX [0 .. hole_ir_pos) with suffix branch shifting
-    for (uint32_t i = tid; i < pd.hole_ir_pos; i += blockDim.x) {
-        IrOp o = skel_ops[i];
-        if (ir_is_branch(o.op) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
-            o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
-        }
-        dst[i] = o;
+    __threadfence(); // the lanes of a group don't all share a cache
+    if (s_out == FORK_NONE) {
+        if (lane == 0u && root.last != FORK_NONE) d_again[atomicAdd(q.ctl + FQ_FAILED, 1u)] = root.jid;
+        return;
     }
-
-    // 2. Copy SUFFIX [suffix_skel_pos .. skel_ir_len) with suffix branch shifting
-    for (uint32_t i = tid; i < s_suffix_len; i += blockDim.x) {
-        IrOp o = skel_ops[pd.suffix_skel_pos + i];
-        if (ir_is_branch(o.op) && o.imm != UINT32_MAX && o.imm >= pd.suffix_skel_pos) {
-            o.imm = (uint64_t)((int64_t)o.imm + (int64_t)s_suffix_delta);
-        }
-        dst[s_suffix_base + i] = o;
-    }
-
-    // 3. Copy all K chunk IR arrays with chunk-base branch shifting
-    for (uint32_t c = 0; c < pd.num_chunks; c++) {
-        if (s_chunk_drop[c]) continue;
-        const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-        const IrOp* c_ops = d_ir_arena + cr.ir_off;
-        uint32_t cbase = s_chunk_base[c];
-        for (uint32_t i = tid; i < cr.ir_len; i += blockDim.x) {
-            IrOp o = c_ops[i];
+    const ForkNode* const nodes = (const ForkNode*)(q.mem + s_nodes);
+    const ForkHole* const holes = (const ForkHole*)(nodes + s_num + 1u);
+    IrOp* const out = d_ir + s_out;
+    // How many holes of a node begin before a place in it
+    auto holes_before = [&](const ForkNode& n, uint32_t at) {
+        uint32_t lo = 0u, hi = n.holes;
+        while (lo < hi) { const uint32_t m = (lo + hi) / 2u; if (holes[n.first_hole + m].at < at) lo = m + 1u; else hi = m; }
+        return lo;
+    };
+    auto place = [&](const ForkNode& n, uint32_t at) {
+        const uint32_t k = holes_before(n, at);
+        return n.base + at + (k ? holes[n.first_hole + k - 1u].more : 0u);
+    };
+    for (uint32_t i = 0u; i <= s_num; i++) {
+        const ForkNode n = nodes[i];
+        for (uint32_t k = lane; k < n.ir_len; k += blockDim.x) {
+            const uint32_t h = holes_before(n, k + 1u);
+            if (h && k < holes[n.first_hole + h - 1u].at + HOLE_OPS) continue;
+            IrOp o = d_ir[n.ir_off + k];
             if (ir_is_branch(o.op) && o.imm != UINT32_MAX) {
-                o.imm += (uint64_t)cbase;
+                const uint32_t kind = i ? q.tasks[n.task].kind : 0u;
+                ForkNode in = kind == FORK_CASES || kind == FORK_DEFAULT ? nodes[q.tasks[q.tasks[n.task].value_tid].node] : n;
+                while (o.imm >= FORK_BREAK) { // out of a task: to where the jump at its hole goes
+                    const ForkTask& t = q.tasks[in.task];
+                    in = nodes[t.parent == FORK_NONE ? 0u : q.tasks[t.parent].node];
+                    o.imm = d_ir[in.ir_off + t.hole + 1u + (uint32_t)(o.imm - FORK_BREAK)].imm;
+                }
+                o.imm = place(in, (uint32_t)o.imm);
             }
-            dst[cbase + i] = o;
+            out[n.base + k + (h ? holes[n.first_hole + h - 1u].more : 0u)] = o;
         }
     }
+    __threadfence();
     __syncthreads();
-
-    // 4. Thread 0 emits switch dispatch, patches frame / break / exit / cont / ret / unified gotos!
-    if (tid == 0) {
-        auto shift_skel = [&](uint32_t pos) -> uint32_t {
-            if (pos == UINT32_MAX) return UINT32_MAX;
-            return (pos >= pd.suffix_skel_pos) ? (uint32_t)((int32_t)pos + s_suffix_delta) : pos;
-        };
-
-        // Patch prologue stack frame size (16-byte aligned!)
-        uint32_t aligned_fr = ((uint32_t)s_max_frame + 15u) & ~15u;
-        dst[pd.frame_imm_at].imm = aligned_fr;
-
-        // Emit switch dispatch chain (if PAR_SWITCH)
-        if (pd.mode == PAR_SWITCH) {
-            dst[s_j_after_body] = {IR_JMP, 0, 0, 0, 0, s_suffix_base};
-            dst[pd.sw_j_disp].imm = s_disp_pos;
-            uint32_t wp = s_disp_pos;
-            dst[wp++] = {IR_MOV_RM64, RAX, RBP, 0, 0, (uint64_t)(int64_t)pd.sw_expr_slot};
-            for (uint32_t c = 0; c < pd.num_chunks; c++) {
-                const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-                uint32_t cbase = s_chunk_base[c];
-                for (uint32_t i = 0; i < cr.num_cases; i++) {
-                    int64_t val = cr.cases[i].val;
-                    uint32_t tgt = cbase + cr.cases[i].target_pos;
-                    if (val >= -2147483648LL && val <= 2147483647LL) {
-                        dst[wp++] = {IR_CMP_RI64, RAX, 0, 0, 0, (uint64_t)val};
-                    } else {
-                        dst[wp++] = {IR_MOV_RI64, RCX, 0, 0, 0, (uint64_t)val};
-                        dst[wp++] = {IR_CMP_RR64, RAX, RCX, 0, 0, 0};
-                    }
-                    dst[wp++] = {IR_JCC, CC_E, 0, 0, 0, tgt};
-                }
-            }
-            if (s_final_default_pos >= 0) {
-                dst[wp++] = {IR_JMP, 0, 0, 0, 0, (uint64_t)(uint32_t)s_final_default_pos};
-            }
+    if (lane == 0u) s_nodes = 1u; // from here on: all labels were found
+    __syncthreads();
+    const TuEnv& env = d_envs[d_jobs[root.jid].tu_id];
+    auto code = [&](uint32_t i) -> const ForkCode& { return i ? q.tasks[nodes[i].task].code : root.code; };
+    auto used = [&](uint32_t i) { return i == 0u || nodes[i].task != FORK_NONE; };
+    uint32_t turn = 0u;
+    for (uint32_t i = 0u; i <= s_num; i++) if (used(i)) for (uint32_t g = 0u, n = code(i).num_gotos; g < n; g++) {
+        if (turn++ % blockDim.x != lane) continue;
+        const GotoPatch gp = ((const GotoPatch*)(q.mem + code(i).gotos))[g];
+        const char* const name = tu_str_ptr(env, d_src, gp.off);
+        bool found = false;
+        for (uint32_t j = 0u; j <= s_num && !found; j++) if (used(j)) for (uint32_t l = 0u, m = code(j).num_labels; l < m && !found; l++) {
+            const LabelRec& lr = ((const LabelRec*)(q.mem + code(j).labels))[l];
+            found = lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len && dev_streq(tu_str_ptr(env, d_src, lr.off), lr.len, name, gp.len);
+            if (found) out[place(nodes[i], gp.jmp_disp_at)].imm = place(nodes[j], lr.code_pos);
         }
-
-        uint32_t final_epi_pos  = shift_skel(pd.skel_epi_pos);
-        uint32_t final_cont_pos = shift_skel(pd.skel_cont_pos);
-        uint32_t final_brk_pos  = (pd.mode != PAR_SWITCH && pd.has_outer_loop)
-                                  ? shift_skel(pd.skel_brk_pos) : s_suffix_base;
-
-        for (uint32_t c = 0; c < pd.num_chunks; c++) {
-            if (s_chunk_drop[c]) continue;
-            const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-            uint32_t cbase = s_chunk_base[c];
-            if (final_brk_pos != UINT32_MAX) {
-                for (uint32_t i = 0; i < cr.num_breaks; i++) dst[cbase + cr.break_patches[i]].imm = final_brk_pos;
-            }
-            for (uint32_t i = 0; i < cr.num_exits; i++)  dst[cbase + cr.exit_patches[i]].imm  = s_suffix_base;
-            if (final_cont_pos != UINT32_MAX) {
-                for (uint32_t i = 0; i < cr.num_conts; i++) dst[cbase + cr.cont_patches[i]].imm = final_cont_pos;
-            }
-            for (uint32_t i = 0; i < cr.num_rets; i++) dst[cbase + cr.ret_patches[i]].imm = final_epi_pos;
-        }
-
-        // Unified Goto Resolution (skeleton unresolved gotos + all chunk unresolved gotos!)
-        const TuEnv& env = d_envs[d_jobs[jid].tu_id];
-        auto find_lbl = [&](const GotoPatch& gp) -> uint32_t {
-            const char* gstr = tu_str_ptr(env, d_src, gp.off);
-            for (uint32_t l = 0; l < pd.skel_num_labels; l++) {
-                const LabelRec& lr = pd.skel_labels[l];
-                if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                    dev_streq(tu_str_ptr(env, d_src, lr.off), lr.len, gstr, gp.len)) {
-                    return shift_skel(lr.code_pos);
-                }
-            }
-            for (uint32_t c = 0; c < pd.num_chunks; c++) {
-                if (s_chunk_drop[c]) continue;
-                const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-                uint32_t cbase = s_chunk_base[c];
-                for (uint32_t l = 0; l < cr.num_labels; l++) {
-                    const LabelRec& lr = cr.labels[l];
-                    if (lr.inline_id == gp.inline_id && lr.hash == gp.hash && lr.len == gp.len &&
-                        dev_streq(tu_str_ptr(env, d_src, lr.off), lr.len, gstr, gp.len)) {
-                        return cbase + lr.code_pos;
-                    }
-                }
-            }
-            return UINT32_MAX;
-        };
-
-        bool no_label = false;
-        for (uint32_t g = 0; g < pd.skel_num_gotos; g++) {
-            uint32_t tgt = find_lbl(pd.skel_gotos[g]);
-            if (tgt != UINT32_MAX) dst[shift_skel(pd.skel_gotos[g].jmp_disp_at)].imm = tgt;
-            else no_label = true;
-        }
-        for (uint32_t c = 0; c < pd.num_chunks; c++) {
-            if (s_chunk_drop[c]) continue;
-            const ParChunkResult& cr = d_par_chunks[pd.chunk_base + c];
-            uint32_t cbase = s_chunk_base[c];
-            for (uint32_t g = 0; g < cr.num_gotos; g++) {
-                uint32_t tgt = find_lbl(cr.gotos[g]);
-                if (tgt != UINT32_MAX) dst[cbase + cr.gotos[g].jmp_disp_at].imm = tgt;
-                else no_label = true;
-            }
-        }
-
-        d_meta[jid] = {s_final_ir_off, s_final_len, 0, 0};
-        d_jobs[jid].error_code = no_label ? ERR_NO_LABEL : 0;
+        if (!found) s_nodes = 0u;
     }
+    __threadfence();
+    __syncthreads();
+    if (lane != 0u) return;
+    const bool found = s_nodes != 0u;
+    if (found) d_meta[root.jid] = {s_out, nodes[0].size, 0u, 0u};
+    else d_again[atomicAdd(q.ctl + FQ_FAILED, 1u)] = root.jid;
 }
 
 // ============================================================
@@ -4342,39 +3683,9 @@ __global__ void k_par_local_static_init(
 
 // In backend_parse_*.hip
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
-__global__ __launch_bounds__(64, 10) void k_parse_to_ir(
-    TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
-    TuEnv* __restrict__ d_envs,
-    FuncJob* __restrict__ d_jobs,
-    const uint32_t* __restrict__ d_sorted_job_idx,
-    uint32_t num_jobs,
-    uint32_t* __restrict__ d_next_job,
-    FuncScratch* __restrict__ d_scratches,
-    IrOp* __restrict__ d_ir_arena,
-    uint32_t* __restrict__ d_ir_bump,
-    uint32_t ir_arena_cap,
-    IrFuncMeta* __restrict__ d_meta,
-    uint32_t sm_cnt,
-    uint32_t* __restrict__ d_sm_heavy,
-    uint32_t* __restrict__ d_heavy_armed,
-    uint32_t par_phase, // 0=skeletons, 1=chunks+bulk, 2=fallback
-    ParFuncDesc* __restrict__ d_par_funcs,
-    uint32_t n_par_funcs,
-    ParChunkResult* __restrict__ d_par_chunks,
-    uint32_t n_par_chunks,
-    uint32_t* __restrict__ d_job_par_id,
-    const uint32_t* __restrict__ d_solo_ids,
-    uint32_t n_solo_total,
-    uint32_t n_solo_cap,
-    uint32_t solo_drain_lim,
-    const uint32_t* __restrict__ d_fallback_jids,
-    uint32_t n_fallback,
-    uint32_t* __restrict__ d_par_sched, // [0]=skel_next [1]=skel_done [2..17]=skel_ready_mask[16] [18]=fb_next [32..32+PAR_MAX_FUNCS-1]=pf_chunk_next
-    DeferredLocalStaticInit* __restrict__ d_def_static,
-    uint32_t* __restrict__ d_def_static_cnt,
-    uint32_t table_mul,
-    ParseTraceRec* __restrict__ d_trace = nullptr);
+__global__ void k_parse_to_ir(TokenStreamSoA ts, TokenStreamSoA pch_ts, TuEnv* __restrict__ d_envs, FuncJob* __restrict__ d_jobs, const uint32_t* __restrict__ d_sorted_job_idx, uint32_t num_jobs, uint32_t* __restrict__ d_next_job,
+    FuncScratch* __restrict__ d_scratches, IrOp* __restrict__ d_ir_arena, uint32_t* __restrict__ d_ir_bump, uint32_t ir_arena_cap, IrFuncMeta* __restrict__ d_meta, ForkQueue forks, const uint32_t* __restrict__ d_skip,
+    const uint32_t* __restrict__ d_again, uint32_t n_again, DeferredLocalStaticInit* __restrict__ d_def_static, uint32_t* __restrict__ d_def_static_cnt, uint32_t table_mul, ParseTraceRec* __restrict__ d_trace);
 
 // Kernel D1b: 32-Lane Warp-Parallel Global Post-IR Dead `static inline` Pruning on all cores
 // Crushes SQLite (2 TUs, 3017 funcs) from 22.84ms -> <0.5ms and FFmpeg from 13.08ms -> ~1.5ms!
@@ -4989,8 +4300,8 @@ struct BackendPool {
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, prim_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
-    DevBuf parse_trace, opt_trace, sm_heavy, pch_memo;
-    DevBuf par_funcs, par_chunks, job_par_id, par_ctrl, par_fallback, par_sched;
+    DevBuf parse_trace, opt_trace, pch_memo;
+    DevBuf fork_tasks, fork_roots, fork_mem, fork_again, job_skip, parse_ctl, static_inits;
     DevBuf icf_ht, icf_keys, icf_canon, icf_has_dup, icf_ok, icf_fb, icf_stats;
     hipEvent_t ev0 = nullptr, ev1 = nullptr;
 
@@ -5019,9 +4330,8 @@ struct BackendPool {
         sym_map.release(); elf_buf.release(); prim_tmp.release();
         mini_cnts.release(); mini_offs.release(); mini_funcs.release();
         mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
-        parse_trace.release(); opt_trace.release(); sm_heavy.release(); pch_memo.release();
-        par_funcs.release(); par_chunks.release(); job_par_id.release();
-        par_ctrl.release(); par_fallback.release(); par_sched.release();
+        parse_trace.release(); opt_trace.release(); pch_memo.release();
+        for (DevBuf* b : {&fork_tasks, &fork_roots, &fork_mem, &fork_again, &job_skip, &parse_ctl, &static_inits}) b->release();
         icf_ht.release(); icf_keys.release(); icf_canon.release();
         icf_has_dup.release(); icf_ok.release(); icf_fb.release(); icf_stats.release();
         if (ev0) { hipEventDestroy(ev0); ev0 = nullptr; }
@@ -5030,6 +4340,20 @@ struct BackendPool {
 };
 
 static BackendPool g_backend_pool;
+
+// For HIP_CC_TRACE: the first n tokens from k on
+static std::string tokens_text(const TokenStreamSoA& ts, uint32_t k, uint32_t n) {
+    std::string text;
+    for (const uint32_t e = k + n; k < e && k < ts.total_tokens; k++) {
+        uint32_t off = 0, len = 0;
+        char b[40] = {};
+        HIP_CHECK(hipMemcpy(&off, ts.d_off + k, 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(&len, ts.d_len + k, 4, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(b, ts.d_src + off, std::min(len, 39u), hipMemcpyDeviceToHost));
+        text += std::string(" ") + b;
+    }
+    return text;
+}
 
 void gpu_release_backend_pool() {
     g_backend_pool.release_all();
@@ -6238,15 +5562,15 @@ static uint32_t run_backend_once(
     const uint32_t opt_limit = limit ? (uint32_t)strtoul(limit, nullptr, 10) : UINT32_MAX;
     uint64_t exact_ir_need = 0;
     uint64_t exact_rel_need = 0;
+    uint32_t sum_toks = 0;
     if (total_funcs > 0) {
         uint32_t* d_sum_toks = d_bumps + 10;
         size_t tb_r = 0;
         HIP_CHECK(hipcub::DeviceReduce::Sum(nullptr, tb_r, d_keys_in, d_sum_toks, total_funcs));
         d_tmp = P.prim_tmp.ensure<uint8_t>(tb_r + 16);
         HIP_CHECK(hipcub::DeviceReduce::Sum(d_tmp, tb_r, d_keys_in, d_sum_toks, total_funcs));
-        uint32_t sum_toks = 0;
         HIP_CHECK(hipMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), hipMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 6ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        exact_ir_need  = (uint64_t)sum_toks * 7ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
     exact_ir_need *= scale.mul[TBL_IR];
@@ -6277,59 +5601,44 @@ static uint32_t run_backend_once(
         int v = atoi(wps_env);
         if (v >= 2 && v <= 24) parse_wps = (uint32_t)v;
     }
-    uint32_t parse_lpw = 1u;
-    if (const char* lpw_env = getenv("HIP_CC_PARSE_LPW")) {
-        int v = atoi(lpw_env);
-        if (v >= 1 && v <= 8) parse_lpw = (uint32_t)v;
-    }
     // Larger tables for huge functions: fewer workers, so that they still fit in 2 GB.
     uint32_t table_mul            = scale.mul[TBL_FUNC];
     const size_t   scratch_stride = FuncScratch::stride(table_mul);
     uint32_t max_parse_w = sm_cnt * parse_wps;
-    if (table_mul > 1u) max_parse_w = std::max(PAR_MAX_FUNCS, std::min(max_parse_w, (uint32_t)((2ull << 30) / scratch_stride)));
-    uint32_t num_workers = (total_funcs < max_parse_w) ? total_funcs : max_parse_w;
-    if (num_workers < 1) num_workers = 1;
-    uint32_t scratch_cnt = (num_workers < PAR_MAX_FUNCS) ? PAR_MAX_FUNCS : num_workers;
-    if (scratch_cnt & 1u) scratch_cnt++;
-    FuncScratch* d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * parse_lpw * scratch_stride);
+    if (table_mul > 1u) max_parse_w = std::max(256u, std::min(max_parse_w, (uint32_t)((2ull << 30) / scratch_stride)));
+    // Large functions are compiled by many workers.
+    const uint32_t main_blocks = std::max(2u, std::min(max_parse_w, total_funcs + sum_toks / FORK_TOKENS) + 1u) / 2u;
+    const uint32_t scratch_cnt = main_blocks * 2u;
+    FuncScratch* d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * scratch_stride);
     static const bool poison = getenv("HIP_CC_POISON") != nullptr;
-    if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, scratch_cnt * parse_lpw * scratch_stride / 4u);
-    uint32_t* d_sm_heavy = P.sm_heavy.ensure<uint32_t>(264);
-    HIP_CHECK(hipMemsetAsync(d_sm_heavy, 0, sizeof(uint32_t) * 264));
-    uint32_t* d_heavy_armed = d_sm_heavy + 128;
-
+    if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, scratch_cnt * scratch_stride / 4u);
     const uint32_t max_warp_blocks = sm_cnt * 8u;
     uint32_t warp_blocks = ((total_funcs + 3u) / 4u < max_warp_blocks) ? ((total_funcs + 3u) / 4u) : max_warp_blocks;
     if (warp_blocks < 1) warp_blocks = 1;
 
-    uint32_t* d_par_ctrl = P.par_ctrl.ensure<uint32_t>(10); // [0]=n_par_funcs [1]=n_par_chunks [2]=sw [3]=if [4]=seq [5]=has_asm [6]=n_fb [7]=n_heavy_unsplit [8]=prune_chg [9]=n_def_static
-    HIP_CHECK(hipMemsetAsync(d_par_ctrl, 0, sizeof(uint32_t) * 10));
-    uint32_t* d_job_par_id = P.job_par_id.ensure<uint32_t>(job_alloc);
-    HIP_CHECK(hipMemsetAsync(d_job_par_id, 0xFF, sizeof(uint32_t) * job_alloc));
-    const uint32_t max_par_chunks = 8192u;
-    ParFuncDesc*             d_par_funcs    = nullptr;
-    ParChunkResult*          d_par_chunks   = nullptr;
-    uint32_t*                d_par_fallback = nullptr;
-    uint32_t*                d_solo_ids     = nullptr;
-    uint32_t*                d_solo_toks    = nullptr;
-    DeferredLocalStaticInit* d_def_static   = nullptr;
-    const bool enable_par_split = (getenv("HIP_CC_NO_PAR_SPLIT") == nullptr) && (total_funcs > 0);
-    {
-        uint32_t fb_words = (PAR_MAX_FUNCS + SOLO_MAX_ITEMS * 2u + 3u) & ~3u;
-        uint32_t ds_words = (uint32_t)((sizeof(DeferredLocalStaticInit) * DEF_STATIC_CAP + 3u) / 4u);
-        d_par_fallback = P.par_fallback.ensure<uint32_t>(fb_words + ds_words);
-        d_def_static   = reinterpret_cast<DeferredLocalStaticInit*>(d_par_fallback + fb_words);
-        if (enable_par_split) {
-            d_par_funcs  = P.par_funcs.ensure<ParFuncDesc>(PAR_MAX_FUNCS);
-            d_par_chunks = P.par_chunks.ensure<ParChunkResult>(max_par_chunks);
-            d_solo_ids   = d_par_fallback + PAR_MAX_FUNCS;
-            d_solo_toks  = d_par_fallback + PAR_MAX_FUNCS + SOLO_MAX_ITEMS;
+    enum : uint32_t { PC_HAS_ASM, PC_CHANGED, PC_STATIC_INITS, PC_NEXT, PC_SIZE };
+    uint32_t* d_pctl = P.parse_ctl.ensure<uint32_t>(PC_SIZE);
+    HIP_CHECK(hipMemsetAsync(d_pctl, 0, sizeof(uint32_t) * PC_SIZE));
+    uint32_t* d_skip = P.job_skip.ensure<uint32_t>(job_alloc);
+    HIP_CHECK(hipMemsetAsync(d_skip, 0xFF, sizeof(uint32_t) * job_alloc));
+    DeferredLocalStaticInit* d_def_static = P.static_inits.ensure<DeferredLocalStaticInit>(DEF_STATIC_CAP);
+    ForkQueue forks{};
+    if (total_funcs && !getenv("HIP_CC_NO_TASKS")) { // the setting is for comparing
+        if (const char* e = getenv("HIP_CC_TASK_TOKENS")) {
+            const uint32_t n = std::max(1, atoi(e));
+            forks.function = n * 3u; forks.tokens = n; forks.least = std::max(1u, n / 2u); forks.value = n;
         }
+        forks.max_roots = std::min(total_funcs, sum_toks / forks.function + 1u);
+        forks.max_tasks = sum_toks / forks.least * 2u + 1024u;
+        forks.max_mem   = (uint32_t)std::min<size_t>(forks.max_tasks * 64ull + 65536u, 8u << 20); // times 16 bytes
+        forks.tasks = P.fork_tasks.ensure<ForkTask>(forks.max_tasks);
+        forks.roots = P.fork_roots.ensure<ForkRoot>(forks.max_roots);
+        forks.mem   = P.fork_mem.ensure<uint4>(forks.max_mem);
     }
-
-    uint32_t* d_par_sched = P.par_sched.ensure<uint32_t>(32u + PAR_MAX_FUNCS * 2u);
-    HIP_CHECK(hipMemset(d_par_sched, 0, sizeof(uint32_t) * (32u + PAR_MAX_FUNCS * 2u)));
-    uint32_t* d_skel_order = d_par_sched + 32u + PAR_MAX_FUNCS;
+    forks.ctl = (uint32_t*)P.fork_again.ensure<uint32_t>(FQ_SIZE + forks.max_roots + 1u);
+    uint32_t* d_again = forks.ctl + FQ_SIZE;
+    HIP_CHECK(hipMemsetAsync(forks.ctl, 0, sizeof(uint32_t) * FQ_SIZE));
+    if (forks.tasks) HIP_CHECK(hipMemsetAsync(forks.tasks, 0, sizeof(ForkTask) * forks.max_tasks));
 
     const bool enable_icf = (getenv("HIP_CC_NO_ICF") == nullptr) && (num_tus > 1u) && (total_funcs > 0u);
     IcfHtEntry* d_icf_ht      = nullptr;
@@ -6360,7 +5669,8 @@ static uint32_t run_backend_once(
         HIP_CHECK(hipEventCreate(&pe_plan)); HIP_CHECK(hipEventCreate(&pe_skel));
         HIP_CHECK(hipEventCreate(&pe_main)); HIP_CHECK(hipEventCreate(&pe_st)); HIP_CHECK(hipEventCreate(&pe_flow));
     }
-    uint32_t h_par_ctrl[10] = {};
+    uint32_t h_fork[FQ_SIZE] = {};
+    uint32_t has_asm = 0;
     uint32_t h_icf_stats[4] = {};
     HIP_CHECK(hipEventRecord(P.ev0));
     uint32_t* d_owners = P.data_owners.ensure<uint32_t>((size_t)num_tus * MAX_DATA_TU / 4u);
@@ -6373,124 +5683,69 @@ static uint32_t run_backend_once(
             k_icf_claim<<<icf_blocks, 256>>>(
                 ts, pch_ts, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, total_funcs, d_icf_ht, d_icf_keys);
             k_icf_assign<<<icf_blocks, 256>>>(
-                d_jobs, total_funcs, d_icf_ht, d_icf_keys, d_job_par_id, d_icf_canon, d_icf_has_dup, d_icf_stats);
+                d_jobs, total_funcs, d_icf_ht, d_icf_keys, d_skip, d_icf_canon, d_icf_has_dup, d_icf_stats);
         }
 
         if (tr) HIP_CHECK(hipEventRecord(pe_skel)); // pe_skel times ICF
 
         // 1. Match parentheses in all functions but duplicates + detect wave-wide TK_ASM!
         k_match_func_parens<<<warp_blocks, 128>>>(
-            ts, pch_ts, d_envs, d_jobs, d_vals_out, d_job_par_id, total_funcs, d_bumps + 9, d_par_ctrl + 5);
+            ts, pch_ts, d_envs, d_jobs, d_vals_out, d_skip, total_funcs, d_bumps + 9, d_pctl + PC_HAS_ASM);
         if (bfs_alive > 0u && d_bfs_queue) {
             k_match_inline_helper_parens<<<(bfs_alive + 255u) / 256u, 256>>>(
-                ts, pch_ts, d_flat_raw, d_bfs_queue, bfs_alive, d_par_ctrl + 5);
+                ts, pch_ts, d_flat_raw, d_bfs_queue, bfs_alive, d_pctl + PC_HAS_ASM);
         }
-        // 3. Plan intra-function parallel splits & solo-SM candidates for top <= SOLO_MAX_ITEMS (== PAR_MAX_FUNCS) heavy functions!
-        uint32_t cand_n = (total_funcs < SOLO_MAX_ITEMS) ? total_funcs : SOLO_MAX_ITEMS;
-        if (enable_par_split) {
-            uint32_t par_min_toks   = (total_funcs > 4000u) ? 4000u : 1000u;
-            uint32_t par_min_region = (total_funcs > 4000u) ? 1200u : 650u;
-            k_par_plan_splits<<<cand_n, 1>>>(
-                ts, pch_ts, d_jobs, d_vals_out, cand_n, par_min_toks, par_min_region,
-                d_par_funcs, d_par_chunks, max_par_chunks, d_job_par_id, d_solo_ids, d_solo_toks, d_skel_order, d_par_ctrl);
-        }
+        HIP_CHECK(hipMemcpy(&has_asm, d_pctl + PC_HAS_ASM, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        const bool use_kern_parse = (compile_flags & CF_KERNEL_MODEL) != 0 || has_asm;
         if (tr) HIP_CHECK(hipEventRecord(pe_plan));
-        HIP_CHECK(hipMemcpy(h_par_ctrl, d_par_ctrl, sizeof(uint32_t) * 8, hipMemcpyDeviceToHost));
-        uint32_t n_par_funcs  = (h_par_ctrl[0] < PAR_MAX_FUNCS) ? h_par_ctrl[0] : PAR_MAX_FUNCS;
-        uint32_t n_par_chunks = (h_par_ctrl[1] < max_par_chunks) ? h_par_ctrl[1] : max_par_chunks;
-        uint32_t n_solo_total = (h_par_ctrl[7] < SOLO_MAX_ITEMS) ? h_par_ctrl[7] : SOLO_MAX_ITEMS;
-        bool use_kern_parse   = ((compile_flags & CF_KERNEL_MODEL) != 0) || (h_par_ctrl[5] != 0);
 
-        // Sort skeleton dispatch order DESCENDING by token length so heaviest skeletons ALWAYS get solo SMs first!
-        if (n_par_funcs > 0u) {
-            uint32_t h_ptoks[PAR_MAX_FUNCS], pord[PAR_MAX_FUNCS];
-            HIP_CHECK(hipMemcpy(h_ptoks, d_skel_order, sizeof(uint32_t) * n_par_funcs, hipMemcpyDeviceToHost));
-            for (uint32_t i = 0; i < n_par_funcs; i++) pord[i] = i;
-            if (n_par_funcs > 1u) {
-                std::sort(pord, pord + n_par_funcs, [&](uint32_t a, uint32_t b) { return h_ptoks[a] > h_ptoks[b]; });
+        // `again`: compiles only these functions, each by one worker
+        auto launch_parse = [&](uint32_t blocks, const uint32_t* again, uint32_t n_again) {
+            uint32_t* d_next = d_bumps;
+            if (again) {
+                HIP_CHECK(hipMemsetAsync(d_next = d_pctl + PC_NEXT, 0, sizeof(uint32_t)));
+                k_forget_entries<<<n_again, 64>>>(d_jobs, again, n_again, d_envs);
             }
-            HIP_CHECK(hipMemcpy(d_skel_order, pord, sizeof(uint32_t) * n_par_funcs, hipMemcpyHostToDevice));
-        }
-
-        // Sort solo candidates descending by token length (~0.01ms for <=256 items!)
-        if (n_solo_total > 1u) {
-            uint32_t h_sids[SOLO_MAX_ITEMS], h_stoks[SOLO_MAX_ITEMS];
-            HIP_CHECK(hipMemcpy(h_sids,  d_solo_ids,  sizeof(uint32_t) * n_solo_total, hipMemcpyDeviceToHost));
-            HIP_CHECK(hipMemcpy(h_stoks, d_solo_toks, sizeof(uint32_t) * n_solo_total, hipMemcpyDeviceToHost));
-            uint32_t ord[SOLO_MAX_ITEMS];
-            for (uint32_t i = 0; i < n_solo_total; i++) ord[i] = i;
-            std::sort(ord, ord + n_solo_total, [&](uint32_t a, uint32_t b) { return h_stoks[a] > h_stoks[b]; });
-            uint32_t sorted_ids[SOLO_MAX_ITEMS];
-            for (uint32_t i = 0; i < n_solo_total; i++) sorted_ids[i] = h_sids[ord[i]];
-            HIP_CHECK(hipMemcpy(d_solo_ids, sorted_ids, sizeof(uint32_t) * n_solo_total, hipMemcpyHostToDevice));
-        }
-
-        uint32_t total_w = total_funcs + n_par_chunks;
-        uint32_t main_workers = (total_w < max_parse_w) ? total_w : max_parse_w;
-        if (main_workers < 2u) main_workers = 2u;
-        uint32_t main_blocks = (main_workers + 1u) >> 1;
-        uint32_t need_sc = main_blocks * 2u * parse_lpw;
-        if (need_sc > scratch_cnt * parse_lpw) {
-            d_scratches = (FuncScratch*)P.scratches.ensure<char>(need_sc * scratch_stride);
-        }
-        uint32_t max_solo_sms = (sm_cnt > 16u) ? 16u : (sm_cnt / 2u);
-        if (const char* ss_env = getenv("HIP_CC_SOLO_SMS")) {
-            int v = atoi(ss_env);
-            if (v >= 0 && v <= (int)sm_cnt) max_solo_sms = (uint32_t)v;
-        }
-        uint32_t solo_drain_cap = 16u;
-        if (const char* sd_env = getenv("HIP_CC_SOLO_DRAIN")) {
-            int v = atoi(sd_env);
-            if (v >= 0 && v <= (int)SOLO_MAX_ITEMS) solo_drain_cap = (uint32_t)v;
-        }
-        uint32_t drain_lim = (n_solo_total < solo_drain_cap) ? n_solo_total : solo_drain_cap;
-        uint32_t skel_need = (n_par_funcs > 0u) ? ((n_par_funcs < (max_solo_sms >> 2)) ? n_par_funcs : (max_solo_sms >> 2)) : 0u;
-        if (skel_need == 0u && n_par_funcs > 0u) skel_need = 1u;
-        uint32_t want_solo = (drain_lim > skel_need) ? drain_lim : skel_need;
-        uint32_t n_solo_cap = (main_blocks >= sm_cnt * 2u && max_solo_sms > 0u)
-                              ? ((want_solo < max_solo_sms) ? want_solo : max_solo_sms)
-                              : 0u;
-        if (n_solo_cap == 0u) drain_lim = 0u;
-
-        auto launch_parse = [&](uint32_t grid_n, uint32_t bdim, uint32_t phase, const uint32_t* fb_ptr, uint32_t n_fb) {
-            if (grid_n == 0) return;
-            if (use_kern_parse) {
-                k_parse_to_ir<true, true><<<grid_n, bdim>>>(
-                    ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
-                    d_bumps, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
-                    sm_cnt, d_sm_heavy, d_heavy_armed, phase,
-                    d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
-                    d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, table_mul, d_ptr);
-            } else {
-                k_parse_to_ir<false, false><<<grid_n, bdim>>>(
-                    ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs,
-                    d_bumps, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
-                    sm_cnt, d_sm_heavy, d_heavy_armed, phase,
-                    d_par_funcs, n_par_funcs, d_par_chunks, n_par_chunks,
-                    d_job_par_id, d_solo_ids, n_solo_total, n_solo_cap, drain_lim, fb_ptr, n_fb, d_par_sched,
-                    d_def_static, d_par_ctrl + 9, table_mul, d_ptr);
-            }
+            auto* const kernel = use_kern_parse ? k_parse_to_ir<true, true> : k_parse_to_ir<false, false>;
+            kernel<<<blocks, 64u>>>(ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs, d_next, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
+                                    forks, d_skip, again, n_again, d_def_static, d_pctl + PC_STATIC_INITS, table_mul, d_ptr);
         };
-
-        // 4. FUSED Phase 1: Solo-SM Top-16 + Skeletons + Dynamic Parallel Chunks + Bulk!
-        launch_parse(main_blocks, 64u, 1u, d_par_fallback, 0u);
+        launch_parse(main_blocks, nullptr, 0u);
         if (tr) HIP_CHECK(hipEventRecord(pe_main));
-
-        // 5. Parallel 128-Thread-Per-Function IR Stitch + Rare Serial Fallback!
-        if (n_par_funcs > 0) {
-            k_par_stitch<<<n_par_funcs, 128>>>(
-                ts.d_src, d_envs, d_jobs, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
-                d_par_funcs, n_par_funcs, d_par_chunks, d_par_fallback, d_par_ctrl + 6);
-            HIP_CHECK(hipMemcpy(&h_par_ctrl[6], d_par_ctrl + 6, sizeof(uint32_t), hipMemcpyDeviceToHost));
-            uint32_t n_fb = (h_par_ctrl[6] < PAR_MAX_FUNCS) ? h_par_ctrl[6] : PAR_MAX_FUNCS;
-            if (n_fb > 0) {
-                HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
-                uint32_t fb_blks = ((n_fb + 1u) >> 1 < main_blocks) ? ((n_fb + 1u) >> 1) : main_blocks;
-                if (fb_blks < 1u) fb_blks = 1u;
-                k_forget_entries<<<n_fb, 64>>>(d_jobs, d_par_fallback, n_fb, d_envs);
-                launch_parse(fb_blks, 64u, 2u, d_par_fallback, n_fb);
+        HIP_CHECK(hipMemcpy(h_fork, forks.ctl, sizeof(h_fork), hipMemcpyDeviceToHost));
+        if (const uint32_t roots = std::min(h_fork[FQ_ROOTS], forks.max_roots)) {
+            k_fork_join<<<roots, 128>>>(forks, ts.d_src, d_envs, d_jobs, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_again);
+            HIP_CHECK(hipMemcpy(&h_fork[FQ_FAILED], forks.ctl + FQ_FAILED, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            if (tr && getenv("HIP_CC_TRACE")[0] == '2') { // what the last task to end had waited for
+                std::vector<ForkRoot> hr(roots); std::vector<ForkTask> ht(std::min(h_fork[FQ_TASKS], forks.max_tasks));
+                HIP_CHECK(hipMemcpy(hr.data(), forks.roots, sizeof(ForkRoot) * roots, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(ht.data(), forks.tasks, sizeof(ForkTask) * ht.size(), hipMemcpyDeviceToHost));
+                uint32_t start = UINT32_MAX, last = 0;
+                for (const ForkRoot& f : hr) if (f.began) start = std::min(start, f.began);
+                for (uint32_t t = 0; t < ht.size(); t++) if (ht[t].ended > ht[last].ended) last = t;
+                auto at = [&](uint32_t c) { return (c - start) / 1000.0; };
+                double busy = 0; for (const ForkTask& t : ht) busy += (t.ended - t.began) / 1000.0;
+                fprintf(stderr, "[TRACE-CHAIN] times in Mclk; all tasks together %.0f", busy);
+                for (uint32_t t = last; t != FORK_NONE; t = ht[t].parent)
+                    fprintf(stderr, "\n  task of %u tokens, kind %u: made at %.1f, began %.1f, ended %.1f:%s", ht[t].tok_e - ht[t].tok_s, ht[t].kind, at(ht[t].made), at(ht[t].began), at(ht[t].ended), tokens_text(ts, ht[t].tok_s, 14u).c_str());
+                const ForkRoot& f = hr[ht[last].root];
+                fprintf(stderr, "\n  function of job %u: began %.1f, ended %.1f\n", f.jid, at(f.began), at(f.ended));
             }
+            if (tr && h_fork[FQ_FAILED]) { // why
+                std::vector<ForkRoot> hr(roots); std::vector<ForkTask> ht(std::min(h_fork[FQ_TASKS], forks.max_tasks)); std::vector<uint32_t> again(h_fork[FQ_FAILED]);
+                HIP_CHECK(hipMemcpy(hr.data(), forks.roots, sizeof(ForkRoot) * roots, hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(ht.data(), forks.tasks, sizeof(ForkTask) * ht.size(), hipMemcpyDeviceToHost));
+                HIP_CHECK(hipMemcpy(again.data(), d_again, 4u * again.size(), hipMemcpyDeviceToHost));
+                for (const ForkRoot& f : hr) if (std::find(again.begin(), again.end(), f.jid) != again.end()) {
+                    fprintf(stderr, "[TRACE-TASKS] job %u, %s", f.jid, f.code.status == FORK_FAILED ? ("itself failed: " + std::to_string(f.code.error)).c_str() : "itself fine");
+                    for (uint32_t t = f.last; t != FORK_NONE; t = ht[t].next) if (ht[t].code.status != FORK_DONE) {
+                        const std::string text = tokens_text(ts, ht[t].tok_s, 12u);
+                        fprintf(stderr, "; task of %u tokens: %d%s", ht[t].tok_e - ht[t].tok_s, ht[t].code.error, text.c_str());
+                    }
+                    fprintf(stderr, "\n");
+                }
+            }
+            if (const uint32_t n = h_fork[FQ_FAILED]) launch_parse(std::min((n + 1u) / 2u, main_blocks), d_again, n);
         }
 
         // 5a. Compile the few functions that outgrew their tables or the stack again, with larger ones.
@@ -6516,15 +5771,13 @@ static uint32_t run_backend_once(
                 const size_t stride = FuncScratch::stride(table_mul);
                 uint32_t blks = std::min((found[0] + 1u) / 2u, (uint32_t)((1ull << 30) / (2u * stride)));
                 blks = std::max(1u, std::min(blks, main_blocks));
-                d_scratches = (FuncScratch*)P.scratches.ensure<char>(blks * 2u * parse_lpw * stride);
+                d_scratches = (FuncScratch*)P.scratches.ensure<char>(blks * 2u * stride);
                 if (poison) k_poison<<<256, 256>>>((uint32_t*)d_scratches, blks * 2u * stride / 4u);
-                HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
-                k_forget_entries<<<found[0], 64>>>(d_jobs, d_list, found[0], d_envs);
-                launch_parse(blks, 64u, 2u, d_list, found[0]);
+                launch_parse(blks, d_list, found[0]);
                 if (tr) fprintf(stderr, "[TRACE] %u functions compiled again: tables x%u, stack x%u\n", found[0], table_mul, stack_mul);
             }
             table_mul = batch_mul;
-            d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * parse_lpw * scratch_stride);
+            d_scratches = (FuncScratch*)P.scratches.ensure<char>(scratch_cnt * scratch_stride);
             if (stack_mul != scale.mul[TBL_STACK]) {
                 HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
                 k_set_stack_bytes<<<1, 256>>>(d_envs, num_tus, GPU_STACK_BYTES * scale.mul[TBL_STACK], false);
@@ -6541,17 +5794,13 @@ static uint32_t run_backend_once(
             HIP_CHECK(hipMemcpy(h_icf_stats, d_icf_stats, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost));
             uint32_t n_icf_fb = h_icf_stats[2];
             if (n_icf_fb > 0u) {
-                HIP_CHECK(hipMemsetAsync(d_par_sched + 18u, 0, sizeof(uint32_t)));
-                uint32_t fb_blks = ((n_icf_fb + 1u) >> 1 < main_blocks) ? ((n_icf_fb + 1u) >> 1) : main_blocks;
-                if (fb_blks < 1u) fb_blks = 1u;
-                k_forget_entries<<<n_icf_fb, 64>>>(d_jobs, d_icf_fb, n_icf_fb, d_envs);
-                launch_parse(fb_blks, 64u, 2u, d_icf_fb, n_icf_fb);
+                launch_parse(std::min((n_icf_fb + 1u) / 2u, main_blocks), d_icf_fb, n_icf_fb);
             }
         }
         // 5c. 256-Thread-Per-Array Parallel Deferred Local Static Array Initializer (xbmdec/xpmdec/etc.)!
         {
             uint32_t h_def_static = 0u;
-            HIP_CHECK(hipMemcpy(&h_def_static, d_par_ctrl + 9, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(&h_def_static, d_pctl + PC_STATIC_INITS, sizeof(uint32_t), hipMemcpyDeviceToHost));
             uint32_t n_def_s = (h_def_static < DEF_STATIC_CAP) ? h_def_static : DEF_STATIC_CAP;
             if (n_def_s > 0u) {
                 k_par_local_static_init<<<n_def_s, 256>>>(ts, pch_ts, d_envs, d_def_static, n_def_s);
@@ -6567,7 +5816,7 @@ static uint32_t run_backend_once(
             IrInfo* d_info = P.ir_info.ensure<IrInfo>(job_alloc);
             const uint32_t* d_canon = enable_icf ? d_icf_canon : nullptr;
             uint32_t* d_next = d_bumps + 6;
-            uint32_t* d_changed = d_par_ctrl + 8;
+            uint32_t* d_changed = d_pctl + PC_CHANGED;
             auto read_counter = [&](uint32_t* p) { uint32_t v = 0; HIP_CHECK(hipMemcpy(&v, p, sizeof(v), hipMemcpyDeviceToHost)); return v; };
             if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
             k_ir_link<<<icf_blocks, 256>>>(ts, pch_ts, d_jobs, d_envs, d_info, total_funcs);
@@ -6634,11 +5883,11 @@ static uint32_t run_backend_once(
             k_post_ir_scan<<<warp_blocks, 128>>>(
                 d_owners, d_all_data, ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
-            HIP_CHECK(hipMemsetAsync(d_par_ctrl + 8, 0, sizeof(uint32_t)));
-            k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_par_ctrl + 8);
-            k_post_ir_mark<<<mark_blocks, 256>>>(d_envs, d_jobs, total_funcs, d_par_ctrl + 8);
+            HIP_CHECK(hipMemsetAsync(d_pctl + PC_CHANGED, 0, sizeof(uint32_t)));
+            k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_pctl + PC_CHANGED);
+            k_post_ir_mark<<<mark_blocks, 256>>>(d_envs, d_jobs, total_funcs, d_pctl + PC_CHANGED);
             uint32_t h_chg = 0;
-            HIP_CHECK(hipMemcpy(&h_chg, d_par_ctrl + 8, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            HIP_CHECK(hipMemcpy(&h_chg, d_pctl + PC_CHANGED, sizeof(uint32_t), hipMemcpyDeviceToHost));
             if (!h_chg) break;
         }
         if (enable_icf) {
@@ -6648,7 +5897,7 @@ static uint32_t run_backend_once(
     } else {
         mark_asm_names();
         k_post_ir_seed<<<num_tus, 128>>>(d_owners, d_all_data, ts.d_src, d_tus, d_envs, d_jobs, num_tus); // tables still use names
-        k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_par_ctrl + 8);
+        k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_pctl + PC_CHANGED);
     }
     k_post_ir_drop_data<<<num_tus, 128>>>(d_envs, num_tus);
     HIP_CHECK(hipEventRecord(P.ev1));
@@ -6683,15 +5932,15 @@ static uint32_t run_backend_once(
             }
         }
         int occ_blks = 0;
-        if (((compile_flags & CF_KERNEL_MODEL) == 0 && h_par_ctrl[5] == 0)) {
+        const bool c99 = (compile_flags & CF_KERNEL_MODEL) == 0 && !has_asm;
+        if (c99) {
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_parse_to_ir<false, false>, 64, 0);
         } else {
             hipOccupancyMaxActiveBlocksPerMultiprocessor(&occ_blks, k_parse_to_ir<true, true>, 64, 0);
         }
-        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f flow=%.2f pr=%.2f] par=%u(sw=%u,if=%u,seq=%u) ch=%u fb=%u c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir))\n",
-                fms, mp, ms, mm, mst, mfl, mpr, h_par_ctrl[0], h_par_ctrl[2], h_par_ctrl[3], h_par_ctrl[4],
-                h_par_ctrl[1], h_par_ctrl[6], (((compile_flags & CF_KERNEL_MODEL) == 0 && h_par_ctrl[5] == 0) ? 1u : 0u),
-                occ_blks, pt.max_kclk, pt.tu_id, fnm, pt.tok_len, pt.ir_len);
+        fprintf(stderr, "[TRACE] ParseIR done (%.2fms [plan=%.2f skel=%.2f main=%.2f st=%.2f flow=%.2f pr=%.2f] split=%u tasks=%u fb=%u mem=%uMB/%uMB c99=%u occ=%d slow_fn=%uKclk@tu=%u:%s(%u toks -> %u ir)%s)\n",
+                fms, mp, ms, mm, mst, mfl, mpr, h_fork[FQ_ROOTS], h_fork[FQ_TASKS], h_fork[FQ_FAILED], h_fork[FQ_MEM] >> 16, forks.max_mem >> 16, (uint32_t)c99,
+                occ_blks, pt.max_kclk, pt.tu_id, fnm, pt.tok_len, pt.ir_len, pt.tok_s == UINT32_MAX ? "" : tokens_text(ts, pt.tok_s, 16u).c_str());
         fprintf(stderr, "  [PROF-PARSE] const=%lluK(%u) inval=%lluK(%u,%utoks) inl=%lluK(i1=%u,i4=%u,%utoks) asm=%lluK(%u) rw=%lluK(%u) sym=%lluK(%u) typep=%lluK(%u)\n",
                 (unsigned long long)(pt.prof.clk_const >> 10), pt.prof.cnt_const,
                 (unsigned long long)(pt.prof.clk_inval >> 10), pt.prof.cnt_inval, pt.prof.toks_inval,

@@ -593,7 +593,8 @@
         while (cur.pos < cur.end && cur.kind() != TK_RPAREN && cur.kind() != TK_EOF) {
             const uint32_t arg_before = cur.pos;
             const int32_t f_pre_arg = frame_used;
-            const ExprVal av = gen_call_arg(depth);
+            const uint32_t to = nargs < nparams ? env->params[ft.members_start + nargs].type_id : TID_VOID;
+            const ExprVal av = nargs < nparams && fork_value(to) ? ExprVal{to, false, 0, 0} : gen_call_arg(depth);
             if (frame_used != f_pre_arg) any_arg_expr_alloc = true;
             uint32_t atid = ty_decay(*env, av.type_id);
             if (nargs < nparams) {

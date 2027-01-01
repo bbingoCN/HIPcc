@@ -10806,7 +10806,8 @@ __global__ void k_pp_recheck_dups(
 #include "gpu_shared_text.hpp"
 
 struct GpuPpCache {
-    StBufs shared;
+    StBufs shared[2]; // see gpu_frontend_use_slot()
+    int    slot = 0;
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
@@ -10896,7 +10897,8 @@ struct GpuPpCache {
         tmpl_hash.release(); tmpl_macros.release(); tmpl_bloom.release();
         tmpl_once.release(); tmpl_state.release(); tmpl_pp_buf.release();
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
-        shared.release(); if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
+        for (StBufs& b : shared) b.release();
+        if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
         num_pch_states = 0;
         pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
@@ -12163,7 +12165,7 @@ inline bool run_gpu_preprocessor_once(
         HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb2, d_cout_len, d_cout_off, total_chunks + 1));
         HIP_CHECK(hipMemcpy(&total_pp_bytes, d_cout_off + total_chunks, sizeof(uint32_t), hipMemcpyDeviceToHost));
         ts.shared = SharedText{};
-    } else total_pp_bytes = share_text(C.shared, C.prim_tmp, sources, d_flat_chunks, total_chunks, d_cout_len, d_cout_off, d_stage_off, d_tu_coff, num_tus, ts.shared);
+    } else total_pp_bytes = share_text(C.shared[C.slot], C.prim_tmp, sources, d_flat_chunks, total_chunks, d_cout_len, d_cout_off, d_stage_off, d_tu_coff, num_tus, ts.shared);
 
     if (total_pp_bytes + 64u > ts.src_cap) {
         if (ts.d_src) hipFree(ts.d_src);
@@ -12182,7 +12184,7 @@ inline bool run_gpu_preprocessor_once(
             d_flat_chunks, d_cout_len, d_cout_off, d_stage_off, total_chunks, (const char*)C.counted.ptr, ts.d_src);
     }
     if (whole) k_pp_fill_tu_offsets<<<(num_tus + 63) / 64, 64>>>(d_tu_coff, d_tu_ccnt, d_cout_off, num_tus, d_tus);
-    else finish_shared_text(C.shared, ts.d_src, total_pp_bytes, num_tus, ts.shared);
+    else finish_shared_text(C.shared[C.slot], ts.d_src, total_pp_bytes, num_tus, ts.shared);
 
     HIP_CHECK(hipEventRecord(C.e1));
     HIP_CHECK(hipEventSynchronize(C.e1));
