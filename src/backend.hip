@@ -5068,7 +5068,7 @@ static uint32_t run_backend_once(
     uint32_t     max_decl_w       = sm_cnt * 7u;
     uint32_t     decl_workers     = (num_tus < max_decl_w) ? num_tus : max_decl_w;
     if (decl_workers < 1) decl_workers = 1;
-    uint32_t     struct_workers   = sm_cnt * 16u; // 16 blocks/SM on all cores
+    uint32_t     struct_workers   = sm_cnt * 32u; // as many as have room for their registers
     uint32_t     scr_cnt          = (decl_workers > struct_workers) ? decl_workers : struct_workers;
     DeclScratch* d_decl_scratches = P.decl_scratches.ensure<DeclScratch>(scr_cnt);
     const FileItems files = find_declarations(P, ts, num_tus);
@@ -5230,7 +5230,7 @@ static uint32_t run_backend_once(
             HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(dt_i, tb_is, d_ik_in, d_ik_out, d_iv_in, d_iv_out, h_ni_pre));
             d_init_order = d_iv_out;
         }
-        uint32_t init_w = (h_ni_pre < sm_cnt * 6u) ? h_ni_pre : (sm_cnt * 6u);
+        uint32_t init_w = std::min(h_ni_pre, sm_cnt * 24u);
         k_decl_deferred_inits<<<init_w, 32>>>(
             decl_ts, d_def_inits, d_init_order, d_bumps + 17, max_def_inits, d_bumps + 18, d_envs,
             d_deferred, tr ? (d_bumps + 32) : nullptr);

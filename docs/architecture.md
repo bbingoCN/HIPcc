@@ -7,7 +7,7 @@ HIPcc compiles all files of a call as one batch. The host finds the files and wr
 | Reading files | `host_vfs.hpp`, `host_source.hpp` | Finds every header that can be reached and uploads them all at once |
 | Preprocessor | `gpu_preprocess.hpp` | Each file in pieces, with macros and header expansions shared between files. `#if` runs as bytecode, and so do the macros in it. Headers that many files start with are compiled once |
 | Large macro expansions | `pp_host_expand.hpp` | About 1 of 1000 pieces is so much serial work that every other core would wait for it. The CPU expands these with the functions of the preprocessor |
-| Shared text | `gpu_shared_text.hpp` | Files of a batch mostly consist of the same headers. Cuts their text into segments between declarations and keeps one copy of each different one. The next two stages and the list of declarations work on segments |
+| Shared text | `gpu_shared_text.hpp` | Files of a batch mostly consist of the same headers. Cuts their text into segments between declarations and keeps one copy of each different one. The next two stages and the list of declarations work on segments. Every text carries its hash, length and kind in a short note in front of it (`gpu_text_note.hpp`), written by whoever made the text, so that nobody reads it again to compare it |
 | Lexer | `gpu_lexer.hpp`, `num_parse.hpp` | Splits the text into tokens in parallel, also inside a single file |
 | Brace index | `gpu_struct_index.hpp` | Pairs every `{` with its `}`, so later stages can skip function bodies |
 | Declarations | `gpu_decl_pass.hpp`, `gpu_decl_any_order.hpp`, `gpu_init_list.hpp`, `gpu_static_eval.hpp`, `gpu_expr_type.hpp` | Types, symbols, struct layout, constant expressions and global data |

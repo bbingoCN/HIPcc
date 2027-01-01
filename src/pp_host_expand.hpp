@@ -58,6 +58,7 @@ struct PpHostWorker {
 struct PpHostText {
     std::unique_ptr<char[]> text;
     uint32_t len = 0;
+    StChunk  info{};
     std::vector<HdrCacheDep> deps;
     bool     cacheable = false, marks = false;
     uint32_t counters = 0;
@@ -104,6 +105,7 @@ inline void pp_host_expand(PpHostWorker& w, const GpuVfs& vfs, const PpVfsShared
             r.len = out.len;
             r.text.reset(new char[out.len]);
             memcpy(r.text.get(), w.out, out.len);
+            r.info = st_describe(w.out, out.len, out.len);
             r.counters  = ctx.counter_used;
             r.marks     = pp_counters_ok(ctx);
             r.cacheable = !log->overflow && out.len <= 1048576u && !(ctx.counter_used && !r.marks);
@@ -208,7 +210,7 @@ __global__ __launch_bounds__(64) void k_pp_measure_counters(PpCounterRun r, uint
         pp_each_mark(s, len, lane, [&](uint32_t at) { n = n - PP_CTR_WIDTH + pp_digits(base + pp_mark_value(s + at)); });
         if (lane == 0u) {
             d_new_len[i] = n;
-            d_new_off[i] = atomicAdd((unsigned long long*)d_bump, (unsigned long long)((n + 15u) & ~15u));
+            d_new_off[i] = atomicAdd((unsigned long long*)d_bump, (unsigned long long)(ST_NOTE + ((n + 15u) & ~15u))) + ST_NOTE;
         }
     }
 }
@@ -233,6 +235,13 @@ __global__ __launch_bounds__(64) void k_pp_write_counters(PpCounterRun r, const 
         });
         copy(len);
         __syncwarp(); // all lanes have read the old place
+        if (lane == 0u) { // The numbers only change which texts are the same.
+            const StNote old = *(const StNote*)(s - ST_NOTE);
+            StNote now{old.key == st_note_key(len) ? st_note_key(d_new_len[i]) : 0u, old.info};
+            now.info.hash[0] = st_mix(now.info.hash[0], base + 1u);
+            now.info.hash[1] = st_mix(now.info.hash[1], ~(uint64_t)base);
+            *(StNote*)(d_text + d_new_off[i] - ST_NOTE) = now;
+        }
         if (lane == 0u) { r.d_len[cid] = d_new_len[i]; r.d_soff[cid] = (uint64_t)STAGE_TAG_COUNTED << 32 | d_new_off[i]; }
         __syncwarp();
     }

@@ -8166,7 +8166,7 @@ __device__ __noinline__ void pp_note_time(uint32_t* d_p1_prof, uint32_t to, uint
 // 32-lane Warp-Parallel p1hdr DEF+CHUNK Batch Replay + Dep-Verified IfFbCache!)
 // A file with an error, #line or other rare directives is left to k_pp_skeleton, which starts it over.
 // ============================================================
-__global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
+__global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
     GpuVfs vfs, PpVfsShared sh,
     const TuDesc* __restrict__ d_tus,
     uint32_t num_tus,
@@ -8196,7 +8196,6 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
     const VfsSubChunk* __restrict__ d_vfs_subchunks,
     uint32_t* __restrict__ d_fb_diag = nullptr)
 {
-    __shared__ alignas(16) uint16_t s_hash_head[8192];
     __shared__ alignas(16) uint32_t s_bloom[PP_BLOOM_WORDS];
     __shared__ uint32_t             s_once[256];
     __shared__ PpIfStack            s_if_vals;
@@ -8226,10 +8225,6 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
 
         // 100% coalesced uint4 SMEM load
         {
-            uint32_t nh16 = g_st.hash_cap >> 3;
-            const uint4* src_h = (const uint4*)g_st.hash_head;
-            uint4*       dst_h = (uint4*)s_hash_head;
-            for (uint32_t i = lane; i < nh16; i += 32u) dst_h[i] = src_h[i];
             const uint4* src_b = (const uint4*)g_st.bloom;
             uint4*       dst_b = (uint4*)s_bloom;
             for (uint32_t i = lane; i < (PP_BLOOM_WORDS >> 2); i += 32u) dst_b[i] = src_b[i];
@@ -8240,7 +8235,7 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
         __syncwarp();
 
         PpTuState lst = g_st;
-        lst.hash_head = s_hash_head;
+        uint16_t* const s_hash_head = g_st.hash_head; // not in shared memory: with its 16 KB, only half as many files would be read at once
         lst.bloom     = s_bloom;
         if (use_sonce) lst.pragma_once = s_once;
         PpChunk* my_chunks = d_chunks + (size_t)tu * max_chunks_per_tu;
@@ -9093,10 +9088,6 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton_fast(
 
         // 100% coalesced uint4 SMEM flush back to global d_states[tu] for Pass 2!
         {
-            uint32_t nh16 = g_st.hash_cap >> 3;
-            const uint4* src_h = (const uint4*)s_hash_head;
-            uint4*       dst_h = (uint4*)g_st.hash_head;
-            for (uint32_t i = lane; i < nh16; i += 32u) dst_h[i] = src_h[i];
             const uint4* src_b = (const uint4*)s_bloom;
             uint4*       dst_b = (uint4*)g_st.bloom;
             for (uint32_t i = lane; i < (PP_BLOOM_WORDS >> 2); i += 32u) dst_b[i] = src_b[i];
@@ -10100,6 +10091,8 @@ static constexpr uint32_t STAGE_TAG_HCACHE = 0xA0000000u;
 static constexpr uint32_t STAGE_TAG_TMPL   = 0xC0000000u;
 static constexpr uint32_t STAGE_TAG_COUNTED = 0xE0000000u;
 
+#include "gpu_text_note.hpp"
+
 struct PpTile {
     uint32_t tu_id;
     uint32_t chunk_start;
@@ -10291,7 +10284,7 @@ __global__ void k_pp_fast_resolve(
 // and TU-grouped d_sorted_cids keeps only ~10 TUs active at once -> bloom + hash_head + macros fit 100% in 6MB L2!
 // How many characters one core of the GPU reads and writes for a piece of text before it leaves it to the CPU, which is
 // a hundred times as fast at such serial work. Everything waits for the slowest core, and 1 of 1000 pieces needs more.
-static constexpr uint32_t PP_GPU_WORK = 16384u;
+static constexpr uint32_t PP_GPU_WORK = 8192u;
 static constexpr uint32_t PP_WORKER_OUT = 131072u; // room for the text of one piece
 
 // Can the marks in the text of a chunk be replaced by whatever numbers a file has got to?
@@ -10453,9 +10446,10 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         if (out.overflow) ectx.too_big = true;
         if (!ectx.too_big && !ectx.err) {
             const uint32_t exact = out.len;
-            soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)((exact + 15u) & ~15u));
+            soff = (uint64_t)atomicAdd((unsigned long long*)d_stage_bump, (unsigned long long)(ST_NOTE + ((exact + 15u) & ~15u))) + ST_NOTE;
             if (soff + exact <= stage_cap) {
                 char* dst = d_stage_buf + soff;
+                ((StNote*)(dst - ST_NOTE))->key = 0u;
                 uint32_t n16 = exact >> 4;
                 const uint4* s16 = (const uint4*)w_out;
                 uint4*       d16 = (uint4*)dst;
@@ -10492,11 +10486,12 @@ __global__ __launch_bounds__(1, 16) void k_pp_expand_misses(
         if (claim_fill) {
             bool ok = (!failed && dlog && !dlog->overflow && out.len > 0 && out.len <= 1048576u);
             if (ok) {
-                uint32_t h_off = atomicAdd(hc.buf_bump, (out.len + 15u) & ~15u);
+                uint32_t h_off = atomicAdd(hc.buf_bump, ST_NOTE + ((out.len + 15u) & ~15u)) + ST_NOTE;
                 uint32_t d_off = (dlog->cnt > 0) ? atomicAdd(hc.deps_bump, dlog->cnt) : 0u;
                 if (h_off + out.len <= hc.buf_cap && d_off + dlog->cnt <= hc.deps_cap) {
                     const char* text = d_stage_buf + soff;
                     char* dp = hc.buf + h_off;
+                    ((StNote*)(dp - ST_NOTE))->key = 0u;
                     uint32_t n4 = out.len >> 2;
                     const uint32_t* s4 = (const uint32_t*)text;
                     uint32_t*       d4 = (uint32_t*)dp;
@@ -11077,19 +11072,19 @@ inline void pp_expand_big(PpExpandRun& r) {
         PpHostText& t = texts[text_of[i]];
         const uint32_t k = text_of[i];
         if (place[k] != ~0ULL || t.err || !t.cacheable || jobs[i].big.slot == UINT32_MAX || !r.hc.state) continue;
-        const uint64_t e = (uint64_t)bumps[0] + ((t.len + 15u) & ~15u), d = (uint64_t)bumps[1] + t.deps.size();
+        const uint64_t e = (uint64_t)bumps[0] + ST_NOTE + ((t.len + 15u) & ~15u), d = (uint64_t)bumps[1] + t.deps.size();
         if (e > r.hc.buf_cap || d > r.hc.deps_cap) continue;
         const PpChunk& c = jobs[i].chunk;
-        place[k] = (uint64_t)STAGE_TAG_HCACHE << 32 | bumps[0];
-        metas[k] = {bumps[0], t.len, c.src_off, c.src_len, c.line_start, bumps[1], (uint16_t)t.deps.size(), (uint16_t)t.counters};
+        place[k] = (uint64_t)STAGE_TAG_HCACHE << 32 | (bumps[0] + ST_NOTE);
+        metas[k] = {bumps[0] + ST_NOTE, t.len, c.src_off, c.src_len, c.line_start, bumps[1], (uint16_t)t.deps.size(), (uint16_t)t.counters};
         bumps[0] = (uint32_t)e; bumps[1] = (uint32_t)d;
         to_cache.push_back(k);
     }
     for (uint32_t i = 0; i < n; i++) {
         PpHostText& t = texts[i];
         if (text_of[i] != i || t.err || place[i] != ~0ULL) continue;
-        place[i] = stage;
-        stage += (t.len + 15u) & ~15ull;
+        place[i] = stage + ST_NOTE;
+        stage += ST_NOTE + ((t.len + 15u) & ~15ull);
         to_stage.push_back(i);
     }
     std::vector<bool> stored(n, false);
@@ -11104,7 +11099,12 @@ inline void pp_expand_big(PpExpandRun& r) {
     auto upload = [&](const std::vector<uint32_t>& list, uint64_t from, uint64_t to, char* d_to) {
         if (to <= from) return;
         std::unique_ptr<char[]> all(new char[to - from]);
-        for (uint32_t k : list) memcpy(all.get() + ((place[k] & (place[k] >> 63 ? 0xFFFFFFFFULL : ~0ULL)) - from), texts[k].text.get(), texts[k].len);
+        for (uint32_t k : list) {
+            char* const to = all.get() + ((place[k] & (place[k] >> 63 ? 0xFFFFFFFFULL : ~0ULL)) - from);
+            memcpy(to, texts[k].text.get(), texts[k].len);
+            const StNote note{st_note_key(texts[k].len), texts[k].info};
+            memcpy(to - ST_NOTE, &note, sizeof(note));
+        }
         HIP_CHECK(hipMemcpy(d_to + from, all.get(), to - from, hipMemcpyHostToDevice));
     };
     if (r.hc.state) {
@@ -11748,7 +11748,7 @@ inline bool run_gpu_preprocessor_once(
     const uint32_t max_w16           = sm_cnt * 16u;
     // Expanding is serial and mostly waits for memory, so many workers fit on a core. Each one takes 0.45 MB; use at most 1/40 of all memory.
     const uint32_t max_exp_w         = std::max(sm_cnt, std::min(sm_cnt * 24u, (uint32_t)(gpu_dev_info().vram_bytes / 40u / 460000u)));
-    const uint32_t skel_workers      = std::min(num_tus, sm_cnt * 3u); // as many as have room for their shared memory
+    const uint32_t skel_workers      = std::min(num_tus, sm_cnt * 6u); // as many as have room for their shared memory
     const uint32_t skel_scratch_sz   = std::min(C.skel_scr_sz, 1u << 20);
     C.report = {};
     C.report.num_tus = num_tus;
