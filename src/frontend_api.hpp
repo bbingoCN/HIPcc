@@ -32,14 +32,18 @@ FrontendReport gpu_frontend_report(const GpuVfs& vfs);
 // "file:line" of an offset in the text that the last gpu_run_frontend() made, for file `tu` of the batch.
 std::string gpu_frontend_location(const GpuVfs& vfs, uint32_t tu, uint32_t src_off);
 // Three batches can keep their text and tokens at the same time: the next runs use the buffers of number 0, 1 or 2.
-void gpu_frontend_use_slot(int slot);
+// Two can keep what gpu_start_frontend() leaves to gpu_run_frontend(): pass1_slot, 0 or 1.
+void gpu_frontend_use_slot(int slot, int pass1_slot);
 
 struct FrontendOptions {
     bool unsigned_char = false;
+    bool mixed_chars = false; // a plain `char` isn't signed or unsigned in all files alike, see gpu_frontend_batch_chars()
     bool assembler = false; // the files are assembly, where a line that starts with # may be a comment
     bool short_wchar = false;
 };
 void gpu_frontend_set_options(const FrontendOptions& o);
+// Is a plain `char` unsigned in the next batch? All files of a batch are alike in that, because they share tokens.
+void gpu_frontend_batch_chars(bool is_unsigned);
 
 // For -E: preprocesses a batch and returns the text of each file, with `# line "file"` markers unless
 // `no_markers`. With `macros` it returns the definitions at the end of each file instead (-dM).

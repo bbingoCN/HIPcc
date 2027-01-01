@@ -37,11 +37,14 @@ struct VfsThreadPool {
     std::mutex mtx;
     std::condition_variable cv_work;
     std::condition_variable cv_done;
-    std::function<void(size_t)> cur_fn;
-    std::atomic<size_t> next_idx{0};
-    size_t total_items = 0;
-    size_t gen = 0;
-    size_t active_workers = 0;
+    struct Job { // of one parallel_for()
+        const std::function<void(size_t)>& fn;
+        const size_t n;
+        std::atomic<size_t> next{0};
+        size_t workers = 0; // that are at it
+        void work() { for (size_t i; (i = next.fetch_add(1, std::memory_order_relaxed)) < n; ) fn(i); }
+    };
+    std::vector<Job*> jobs; // several threads can have one each
     bool stop = false;
 
     static unsigned default_threads() {
@@ -55,27 +58,19 @@ struct VfsThreadPool {
         workers.reserve(nthr);
         for (unsigned t = 0; t < nthr; t++) {
             workers.emplace_back([this]() {
-                size_t my_gen = 0;
+                std::unique_lock<std::mutex> lk(mtx);
                 while (true) {
-                    std::function<void(size_t)> fn;
-                    size_t n = 0;
-                    {
-                        std::unique_lock<std::mutex> lk(mtx);
-                        cv_work.wait(lk, [&]() { return stop || gen != my_gen; });
-                        if (stop) return;
-                        my_gen = gen;
-                        fn = cur_fn;
-                        n = total_items;
-                    }
-                    while (true) {
-                        size_t i = next_idx.fetch_add(1, std::memory_order_relaxed);
-                        if (i >= n) break;
-                        fn(i);
-                    }
-                    {
-                        std::lock_guard<std::mutex> lk(mtx);
-                        if (--active_workers == 0) cv_done.notify_one();
-                    }
+                    Job* job = nullptr;
+                    cv_work.wait(lk, [&]() {
+                        for (Job* j : jobs) if (!job && j->next.load(std::memory_order_relaxed) < j->n) job = j;
+                        return stop || job;
+                    });
+                    if (stop) return;
+                    job->workers++;
+                    lk.unlock();
+                    job->work();
+                    lk.lock();
+                    if (--job->workers == 0) cv_done.notify_all();
                 }
             });
         }
@@ -97,18 +92,17 @@ struct VfsThreadPool {
             for (size_t i = 0; i < n; i++) fn(i);
             return;
         }
+        const std::function<void(size_t)> f = std::ref(fn);
+        Job job{f, n};
         {
             std::lock_guard<std::mutex> lk(mtx);
-            cur_fn = fn;
-            total_items = n;
-            next_idx.store(0, std::memory_order_relaxed);
-            active_workers = workers.size();
-            gen++;
+            jobs.push_back(&job);
         }
         cv_work.notify_all();
+        job.work();
         std::unique_lock<std::mutex> lk(mtx);
-        cv_done.wait(lk, [&]() { return active_workers == 0; });
-        cur_fn = nullptr;
+        jobs.erase(std::find(jobs.begin(), jobs.end(), &job));
+        cv_done.wait(lk, [&]() { return job.workers == 0; });
     }
 };
 

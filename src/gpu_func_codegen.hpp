@@ -6479,6 +6479,7 @@ struct FuncCompilerT {
                     continue;
                 }
                 if (flags & SF_TYPEDEF) {
+                    decl_tid = tu_align_type(*env, decl_tid, dalign);
                     add_local(nh, no, nl, decl_tid, 0, 2);
                     if (room(num_ltypedefs, FC_MAX_TYPEDEFS)) {
                         sc->ltypedefs[num_ltypedefs++] = {nh, no, nl, decl_tid};

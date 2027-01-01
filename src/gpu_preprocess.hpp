@@ -1,5 +1,6 @@
 #pragma once
 #include "common.hpp"
+#include <mutex>
 #include <hipcub/hipcub.hpp>
 #include <vector>
 #include <algorithm>
@@ -442,7 +443,7 @@ struct PpVfsShared {
     uint32_t             tmpl_pp_len;
     const IfBcInst*      if_bc;
     const VfsNrSeg*      nr_segs;
-    bool                 unsigned_char;
+    uint8_t                 chars;
     PpNotes              notes;
     bool                 assembler = false; // `# text' is a comment, and ## may join anything
     const uint32_t*      digit_names = nullptr; // Bloom filter for pp_mark_matters(), or null: no marks
@@ -3669,9 +3670,13 @@ __device__ __forceinline__ uint32_t pp_next_utf8(const char* s, uint32_t& i, uin
     return v;
 }
 
+// Whether a plain `char` is signed in the files that share something. CHARS_MIXED: in some it is, in others not. Then a constant in an #if
+// for which that matters is an error, which makes the daemon compile the file alone.
+enum CharSign : uint8_t { CHARS_SIGNED, CHARS_UNSIGNED, CHARS_MIXED };
+
 // The value of a character constant. `i` is after the opening quote and moves behind the closing one.
 // Returns false if the constant is empty or not closed.
-__device__ __noinline__ bool pp_char_value(const char* s, uint32_t& i, uint32_t end, char prefix, bool unsigned_char, int64_t& out) {
+__device__ __noinline__ bool pp_char_value(const char* s, uint32_t& i, uint32_t end, char prefix, uint8_t chars, int64_t& out) {
     uint32_t n = 0;
     uint32_t v = 0;
     while (i < end && s[i] != '\'' && s[i] != '\n') {
@@ -3687,7 +3692,8 @@ __device__ __noinline__ bool pp_char_value(const char* s, uint32_t& i, uint32_t 
     else if (prefix == 'u') out = v & 0xFFFFu;
     else if (prefix == 'U') out = v;
     else if (prefix == '8') out = v & 0xFFu; // u8
-    else if (n == 1u) out = unsigned_char ? (int64_t)v : (int64_t)(int8_t)v;
+    else if (n == 1u && v > 127u && chars == CHARS_MIXED) return false;
+    else if (n == 1u) out = chars == CHARS_UNSIGNED ? (int64_t)v : (int64_t)(int8_t)v;
     else out = (int32_t)v;
     return true;
 }
@@ -3963,7 +3969,7 @@ __device__ __noinline__ int pp_if_eval_special_func(
 // expanded already and only wrong ones are left.
 __device__ __noinline__ bool pp_eval_if_iterative(
     const PpTuState* st, const PpVfsShared* sh,
-    const char* expr, uint32_t expr_len, int64_t& out_val, bool unsigned_char)
+    const char* expr, uint32_t expr_len, int64_t& out_val, uint8_t chars)
 {
     int64_t  vals[24];
     uint32_t is_u_mask = 0u;
@@ -4039,7 +4045,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
             }
             if (c == '\'') {
                 p++; int64_t cv = 0;
-                if (!pp_char_value(s, p, n, 0, unsigned_char, cv) || !push_val(cv, false)) return false;
+                if (!pp_char_value(s, p, n, 0, chars, cv) || !push_val(cv, false)) return false;
                 expect_val = false;
                 continue;
             }
@@ -4054,7 +4060,7 @@ __device__ __noinline__ bool pp_eval_if_iterative(
                     const char prefix = pp_char_prefix(s + ns, nl);
                     int64_t cv = 0;
                     p++;
-                    if (!prefix || !pp_char_value(s, p, n, prefix, unsigned_char, cv) || !push_val(cv, false)) return false;
+                    if (!prefix || !pp_char_value(s, p, n, prefix, chars, cv) || !push_val(cv, false)) return false;
                     expect_val = false;
                     continue;
                 }
@@ -4779,7 +4785,7 @@ __device__ __noinline__ int32_t pp_eval_if_expr(
         }
     }
     // Direct non-recursive, zero-alloc macro-aware evaluation (handles 99%+ of #if/#elif with ZERO recursion!)
-    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, val, sh.unsigned_char)) {
+    if (pp_eval_if_iterative(&st, &sh, expr, expr_len, val, sh.chars)) {
         if (p_dir_cnt) (*p_dir_cnt)++;
         return PPE_NONE;
     }
@@ -4795,7 +4801,7 @@ __device__ __noinline__ int32_t pp_eval_if_expr(
     ectx.tu = tu;
     int32_t err = PPE_NONE;
     if (!pp_expand_line(ectx, line_no, expr, expr_len, out)) err = ectx.err ? ectx.err : PP_ERR_SCRATCH;
-    else if (!pp_eval_if_iterative(nullptr, &sh, exp_buf, pp_remove_paint(exp_buf, out.len), val, sh.unsigned_char)) err = PPE_IF;
+    else if (!pp_eval_if_iterative(nullptr, &sh, exp_buf, pp_remove_paint(exp_buf, out.len), val, sh.chars)) err = PPE_IF;
     scr.restore(smark);
     if (p_fb_clk) *p_fb_clk += clock64() - tf0;
     return err;
@@ -4818,7 +4824,7 @@ __device__ __noinline__ int64_t pp_eval_if_expr_track_mut(
     ectx.mut_bloom = mut_bloom;
     int64_t res = 0;
     hit_mut = !pp_expand_line(ectx, line_no, expr, expr_len, out) ||
-              !pp_eval_if_iterative(nullptr, &sh, exp_buf, pp_remove_paint(exp_buf, out.len), res, sh.unsigned_char);
+              !pp_eval_if_iterative(nullptr, &sh, exp_buf, pp_remove_paint(exp_buf, out.len), res, sh.chars);
     scr.restore(smark);
     return res;
 }
@@ -7391,7 +7397,7 @@ struct IfBcCompiler {
     bool        ok;
     const GpuVfs* vfs;
     int32_t     fid;
-    bool        unsigned_char;
+    uint8_t        chars;
     // For the value of a macro:
     const VfsMacroDef*   macro  = nullptr;
     const VfsMacroParam* params = nullptr;
@@ -7547,7 +7553,7 @@ struct IfBcCompiler {
         if (c == '\'') {
             p++;
             int64_t cv = 0;
-            if (!pp_char_value(data, p, end, 0, unsigned_char, cv)) { ok = false; return; }
+            if (!pp_char_value(data, p, end, 0, chars, cv)) { ok = false; return; }
             emit(IBC_PUSH_INT, 0u, (uint64_t)cv);
             return;
         }
@@ -7818,14 +7824,14 @@ struct IfBcCompiler {
 // The same for the values of macros, where they can stand for the macro in any expression.
 __global__ void k_vfs_compile_macros(
     GpuVfs vfs, VfsMacroDef* __restrict__ d_defs, uint32_t num_defs, const VfsMacroParam* __restrict__ d_params, const char* __restrict__ d_text,
-    IfBcInst* __restrict__ d_if_bc, uint32_t* __restrict__ d_bc_bump, uint32_t max_if_bc, bool unsigned_char)
+    IfBcInst* __restrict__ d_if_bc, uint32_t* __restrict__ d_bc_bump, uint32_t max_if_bc, uint8_t chars)
 {
     // Each worker needs a whole stack, so there are not as many as macros.
     for (uint32_t id = blockIdx.x * blockDim.x + threadIdx.x; id < num_defs; id += gridDim.x * blockDim.x) {
     VfsMacroDef& m = d_defs[id];
     if (m.body_len == 0u || m.body_len > 256u || (m.flags & (VMD_HAS_HASH | VMD_SIMPLE_INT)) || m.is_variadic || m.num_params > 8) continue;
     IfBcInst tmp[32];
-    IfBcCompiler comp{d_text, m.body_off, m.body_off + m.body_len, tmp, 0u, 31u, true, &vfs, -1, unsigned_char, &m, d_params};
+    IfBcCompiler comp{d_text, m.body_off, m.body_off + m.body_len, tmp, 0u, 31u, true, &vfs, -1, chars, &m, d_params};
     if (!comp.whole(comp.p, comp.end)) continue;
     comp.parse_expr(0);
     comp.skip_ws();
@@ -7848,7 +7854,7 @@ __global__ void k_vfs_compile_ifs(
     uint32_t* __restrict__ d_bc_bump,
     uint32_t max_if_bc,
     const int32_t* __restrict__ d_owner_fid,
-    bool unsigned_char)
+    uint8_t chars)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= num_ifs) return;
@@ -7858,7 +7864,7 @@ __global__ void k_vfs_compile_ifs(
     if (d.arg_len == 0 || d.arg_off + d.arg_len > vfs.data_size) return;
 
     IfBcInst tmp[48];
-    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true, &vfs, d_owner_fid[did], unsigned_char};
+    IfBcCompiler comp{vfs.d_data, d.arg_off, d.arg_off + d.arg_len, tmp, 0u, 47u, true, &vfs, d_owner_fid[did], chars};
     comp.parse_expr(0);
     comp.skip_ws();
     if (!comp.ok || comp.p != comp.end || comp.cnt == 0) return;
@@ -10757,9 +10763,23 @@ __global__ void k_pp_recheck_dups(
 
 #include "gpu_shared_text.hpp"
 
+// What the first pass over the files of a batch leaves to the second: the macros of each file, and the pieces of text it consists of
+struct PpPass1 {
+    PpDevBuf hash, macros, bloom, once, seen, states, raw_chunks, tu_ccnt, counters, notes, note_cnt, prof;
+    PpVfsShared sh{};
+    std::vector<PpNote> found;
+    uint32_t max_chunks = 0;
+    double   pass0_ms = 0.0, ms = 0.0;
+    void release() { for (PpDevBuf* b : {&hash, &macros, &bloom, &once, &seen, &states, &raw_chunks, &tu_ccnt, &counters, &notes, &note_cnt, &prof}) b->release(); }
+};
+
 struct GpuPpCache {
     StBufs shared[3]; // see gpu_frontend_use_slot()
-    int    slot = 0;
+    int    slot = 0, pass1_slot = 0;
+    // Two batches can be in the front end, one in each pass. What the first pass alone uses, and the caches of what headers do, are
+    // only touched by who has this lock.
+    PpPass1    pass1[2];
+    std::mutex pass1_lock;
     const char* cached_vfs_data = nullptr;
     uint32_t    cached_num_files = 0;
     uint32_t    cached_predefs_len = 0;
@@ -10791,8 +10811,7 @@ struct GpuPpCache {
     uint32_t hcache_buf_cap  = 0;
 
     // Reusable per-wave buffers (0 per-wave hipMalloc/hipFree!)
-    PpDevBuf all_hash, all_macros, all_bloom, all_once, states;
-    PpDevBuf skel_scr, raw_chunks, tu_ccnt, tu_coff, raw_flat_chunks, split_cnt, split_off, giant_rids, tu_ccnt_final, tu_coff_final, flat_chunks;
+    PpDevBuf skel_scr, tmpl_chunks, tu_coff, raw_flat_chunks, split_cnt, split_off, giant_rids, tu_ccnt_final, tu_coff_final, flat_chunks;
     PpDevBuf tiles, miss_cids, dedup_ht, heavy_cids, uniq_cids, dup_cids, rem_cids, cout_len, cout_off, stage_off, stage_buf, exp_scr, worker_out, exp_ccache, exp_cc_text;
     PpDevBuf tu_mcnt, tu_hcnt, tu_moff, tu_hoff, tu_hpos, tu_upos, sorted_cids;
     PpDevBuf prim_tmp, counters;
@@ -10807,8 +10826,9 @@ struct GpuPpCache {
     uint32_t notes_cap = 256u;
     uint64_t stage_min = 0;
     // Diagnostics
-    bool unsigned_char = false, assembler = false, short_wchar = false;
-    PpDevBuf file_err, notes, note_cnt, text_before, tmpl_seen, all_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
+    uint8_t chars = CHARS_SIGNED; // in #if
+    bool batch_unsigned_char = false, assembler = false, short_wchar = false;
+    PpDevBuf file_err, notes, note_cnt, text_before, tmpl_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
     PpMirror mirror;                       // for the CPU, of what stays the same until the next Pass 0
     std::vector<PpHostWorker> host_workers;
     bool     has_mark_byte = false;        // a file has PP_CTR_MARK in it
@@ -10847,14 +10867,14 @@ struct GpuPpCache {
         if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
-        all_hash.release(); all_macros.release(); all_bloom.release(); all_once.release(); states.release();
-        skel_scr.release(); raw_chunks.release(); tu_ccnt.release(); tu_coff.release();
+        for (PpPass1& p : pass1) p.release();
+        skel_scr.release(); tmpl_chunks.release(); tu_coff.release();
         raw_flat_chunks.release(); split_cnt.release(); split_off.release(); giant_rids.release();
         tu_ccnt_final.release(); tu_coff_final.release(); flat_chunks.release();
         tiles.release(); miss_cids.release(); dedup_ht.release(); heavy_cids.release(); uniq_cids.release(); dup_cids.release(); rem_cids.release(); cout_len.release(); cout_off.release(); stage_off.release(); stage_buf.release(); exp_scr.release(); worker_out.release(); exp_ccache.release(); exp_cc_text.release();
         tu_mcnt.release(); tu_hcnt.release(); tu_moff.release(); tu_hoff.release(); tu_hpos.release(); tu_upos.release(); sorted_cids.release();
         prim_tmp.release(); counters.release();
-        file_err.release(); notes.release(); note_cnt.release(); tmpl_seen.release(); all_seen.release();
+        file_err.release(); notes.release(); note_cnt.release(); tmpl_seen.release();
         text_before.release(); exp_err.release(); exp_cnt.release(); big_list.release(); big_jobs.release(); big_done.release(); ctr_list.release(); ctr_exact.release(); ctr_used.release();
         ctr_before.release(); ctr_cids.release(); ctr_base.release(); ctr_len.release(); ctr_off.release(); ctr_tu.release(); counted.release(); digit_names.release(); mirror.clear();
         if (e0) { hipEventDestroy(e0); e0 = nullptr; }
@@ -10869,9 +10889,9 @@ inline uint32_t pp_macros_per_tu(bool linux_hdrs) {
 }
 
 // Notes of a run over num_tus files, none so far.
-inline PpNotes pp_start_notes(uint32_t num_tus) {
+inline PpNotes pp_start_notes(PpDevBuf& list, PpDevBuf& count, uint32_t num_tus) {
     GpuPpCache& C = g_pp_cache;
-    PpNotes n{C.notes.ensure<PpNote>(num_tus + C.notes_cap), C.note_cnt.ensure<uint32_t>(1), num_tus, num_tus + C.notes_cap};
+    PpNotes n{list.ensure<PpNote>(num_tus + C.notes_cap), count.ensure<uint32_t>(1), num_tus, num_tus + C.notes_cap};
     HIP_CHECK(hipMemset(n.list, 0, sizeof(PpNote) * num_tus));
     HIP_CHECK(hipMemset(n.count, 0, sizeof(uint32_t)));
     return n;
@@ -11457,7 +11477,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     // Build Template Snapshot (CLI -D predefs + -include forced headers ONCE!)
     uint32_t once_words = (vfs.num_files + 31) / 32 + 1;
     uint32_t* d_tmpl_fids = nullptr;
-    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, C.unsigned_char, {}, C.assembler, C.has_mark_byte ? nullptr : d_digits};
+    PpVfsShared sh{d_defs, d_params, d_text, nullptr, 0, nullptr, (const VfsNrSeg*)C.vmd_nr_segs.ptr, C.chars, {}, C.assembler, C.has_mark_byte ? nullptr : d_digits};
     PpTuState*  d_tstate  = C.tmpl_state.ensure<PpTuState>(1);
     PpChunk*    d_tchunks = nullptr;
     HIP_CHECK(gpu_malloc(&d_tmpl_fids,  once_words * sizeof(uint32_t)));
@@ -11490,8 +11510,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
     HIP_CHECK(hipMemset(d_tmpl_fids,  0, once_words * sizeof(uint32_t)));
     const uint32_t max_tchunks = std::max(4096u, C.chunk_cap);
     char* d_tscr = C.skel_scr.ensure<char>(C.skel_scr_sz);
-    d_tchunks = C.raw_chunks.ensure<PpChunk>(max_tchunks);
-    sh.notes = pp_start_notes(1);
+    d_tchunks = C.tmpl_chunks.ensure<PpChunk>(max_tchunks);
+    sh.notes = pp_start_notes(C.notes, C.note_cnt, 1);
     k_pp_build_template<<<1, 1>>>(
         vfs, sh, d_tstate, d_tscr, C.skel_scr_sz,
         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_pure_g,
@@ -11534,8 +11554,8 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             IfBcInst* d_if_bc = C.if_bc.ensure<IfBcInst>(max_if_bc);
             HIP_CHECK(hipMemset(d_cnts + 15, 0, sizeof(uint32_t)));
             k_vfs_compile_ifs<<<(h_num_ifs + 127u) / 128u, 128u>>>(
-                vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc, d_owner_fid, C.unsigned_char);
-            if (C.num_vmd_defs) k_vfs_compile_macros<<<std::min((C.num_vmd_defs + 127u) / 128u, (uint32_t)gpu_dev_info().sm_count * 2u), 128u>>>(vfs, d_defs, C.num_vmd_defs, d_params, d_text, d_if_bc, d_cnts + 15, max_if_bc, C.unsigned_char);
+                vfs, d_dirs, d_if_list, h_num_ifs, d_if_bc, d_cnts + 15, max_if_bc, d_owner_fid, C.chars);
+            if (C.num_vmd_defs) k_vfs_compile_macros<<<std::min((C.num_vmd_defs + 127u) / 128u, (uint32_t)gpu_dev_info().sm_count * 2u), 128u>>>(vfs, d_defs, C.num_vmd_defs, d_params, d_text, d_if_bc, d_cnts + 15, max_if_bc, C.chars);
         }
         if (getenv("HIP_CC_TRACE")) {
             HIP_CHECK(hipMemcpy(&h_folded, d_cnts + 14, sizeof(uint32_t), hipMemcpyDeviceToHost));
@@ -11662,28 +11682,18 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
 // ============================================================
 // Main Entry Point: run_gpu_preprocessor
 // ============================================================
+// The first pass: follows #include and #if, and notes the macros and pieces of text of each file.
 // Returns false if a table was too small; it has been raised and the call must be repeated.
-inline bool run_gpu_preprocessor_once(
-    const GpuVfs& vfs,
-    TuDesc* d_tus, uint32_t num_tus,
-    TokenStreamSoA& ts,
-    double& out_ms,
-    bool whole) // the text of each file by itself, instead of what they share
-{
+inline bool pp_pass1_once(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, PpPass1& P) {
     GpuPpCache& C = g_pp_cache;
-    C.init_events();
-
     bool linux_hdrs = (vfs.num_force_inc > 0);
     bool heavy_hdrs = (vfs.num_files > 400 || linux_hdrs);
-    HIP_CHECK(hipEventRecord(C.e0));
-
     bool tr = (getenv("HIP_CC_TRACE") != nullptr);
-    hipEvent_t et0, et1, et2, et3;
-    if (tr) { hipEventCreate(&et0); hipEventCreate(&et1); hipEventCreate(&et2); hipEventCreate(&et3); }
+    const auto t0 = std::chrono::high_resolution_clock::now();
 
     // Pass 0 (cached across all waves!)
     pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
-    if (tr) hipEventRecord(et0);
+    const auto tp0 = std::chrono::high_resolution_clock::now();
 
     const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
     const uint32_t max_macros_per_tu = pp_macros_per_tu(linux_hdrs);
@@ -11691,27 +11701,21 @@ inline bool run_gpu_preprocessor_once(
     const uint32_t max_chunks_per_tu = std::max((num_tus <= 16u) ? 65536u : (linux_hdrs ? 16384u : 8192u), g_pp_cache.chunk_cap);
     const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
     const uint32_t max_w2            = sm_cnt * 2u;
-    const uint32_t max_w16           = sm_cnt * 16u;
-    // Expanding is serial and mostly waits for memory, so many workers fit on a core. Each one takes 0.45 MB; use at most 1/40 of all memory.
-    const uint32_t max_exp_w         = std::max(sm_cnt, std::min(sm_cnt * 24u, (uint32_t)(gpu_dev_info().vram_bytes / 40u / 460000u)));
     const uint32_t skel_workers      = std::min(num_tus, sm_cnt * 6u); // as many as have room for their shared memory
     const uint32_t skel_scratch_sz   = std::min(C.skel_scr_sz, 1u << 20);
-    C.report = {};
-    C.report.num_tus = num_tus;
 
-    uint16_t*   d_all_hash   = C.all_hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);
-    PpMacroVer* d_all_macros = C.all_macros.ensure<PpMacroVer>((size_t)num_tus * max_macros_per_tu);
-    uint32_t*   d_all_bloom  = C.all_bloom.ensure<uint32_t>((size_t)num_tus * PP_BLOOM_WORDS);
-    uint32_t*   d_all_once   = C.all_once.ensure<uint32_t>((size_t)num_tus * once_words);
-    uint32_t*   d_all_seen   = C.all_seen.ensure<uint32_t>((size_t)num_tus * once_words);
-    PpTuState*  d_states     = C.states.ensure<PpTuState>(num_tus);
+    uint16_t*   d_all_hash   = P.hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);
+    PpMacroVer* d_all_macros = P.macros.ensure<PpMacroVer>((size_t)num_tus * max_macros_per_tu);
+    uint32_t*   d_all_bloom  = P.bloom.ensure<uint32_t>((size_t)num_tus * PP_BLOOM_WORDS);
+    uint32_t*   d_all_once   = P.once.ensure<uint32_t>((size_t)num_tus * once_words);
+    uint32_t*   d_all_seen   = P.seen.ensure<uint32_t>((size_t)num_tus * once_words);
+    PpTuState*  d_states     = P.states.ensure<PpTuState>(num_tus);
     std::vector<TuDesc> h_tus(num_tus);
     HIP_CHECK(hipMemcpy(h_tus.data(), d_tus, sizeof(TuDesc) * num_tus, hipMemcpyDeviceToHost));
     char*       d_skel_scr   = C.skel_scr.ensure<char>((size_t)skel_workers * skel_scratch_sz);
-    PpChunk*    d_raw_chunks = C.raw_chunks.ensure<PpChunk>((size_t)num_tus * max_chunks_per_tu);
-    uint32_t*   d_tu_ccnt    = C.tu_ccnt.ensure<uint32_t>(num_tus + 1);
-    uint32_t*   d_tu_coff    = C.tu_coff.ensure<uint32_t>(num_tus + 1);
-    uint32_t*   d_cnts       = C.counters.ensure<uint32_t>(20);
+    PpChunk*    d_raw_chunks = P.raw_chunks.ensure<PpChunk>((size_t)num_tus * max_chunks_per_tu);
+    uint32_t*   d_tu_ccnt    = P.tu_ccnt.ensure<uint32_t>(num_tus + 1);
+    uint32_t*   d_cnts       = P.counters.ensure<uint32_t>(20);
 
     HIP_CHECK(hipMemset(d_tu_ccnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     HIP_CHECK(hipMemset(d_cnts + 5, 0, 15 * sizeof(uint32_t)));
@@ -11744,13 +11748,13 @@ inline bool run_gpu_preprocessor_once(
         C.tmpl_pp_len,
         (const IfBcInst*)C.if_bc.ptr,
         (const VfsNrSeg*)C.vmd_nr_segs.ptr,
-        C.unsigned_char,
+        C.chars,
         {},
         C.assembler,
         C.has_mark_byte ? nullptr : (const uint32_t*)C.digit_names.ptr
     };
 
-    sh.notes = pp_start_notes(num_tus);
+    sh.notes = pp_start_notes(P.notes, P.note_cnt, num_tus);
     PpP1HdrCache p1h{
         (uint32_t*)C.p1_hdr_state.ptr,
         (PpP1HdrMeta*)C.p1_hdr_meta.ptr,
@@ -11775,13 +11779,13 @@ inline bool run_gpu_preprocessor_once(
     uint32_t* d_p1_prof = nullptr;
     uint32_t* d_fb_diag = nullptr;
     if (tr) {
-        HIP_CHECK(gpu_malloc(&d_p1_prof, 40 * sizeof(uint32_t)));
+        d_p1_prof = P.prof.ensure<uint32_t>(40);
         HIP_CHECK(hipMemset(d_p1_prof, 0, 40 * sizeof(uint32_t)));
         HIP_CHECK(gpu_malloc(&d_fb_diag, 4 * sizeof(uint32_t)));
         HIP_CHECK(hipMemset(d_fb_diag, 0, 4 * sizeof(uint32_t)));
         HIP_CHECK(hipMemset((uint32_t*)C.p1_hdr_bumps.ptr + 2, 0, 2 * sizeof(uint32_t)));
     }
-    if (tr) HIP_CHECK(hipDeviceSynchronize());
+    if (tr) HIP_CHECK(hipStreamSynchronize(nullptr));
     const auto tp1 = std::chrono::high_resolution_clock::now();
     // d_cnts[5]=next_tu_fast, d_cnts[16]=num_fb, d_cnts[17]=next_tu_slow
     k_pp_skeleton_fast<<<skel_workers, 32>>>(
@@ -11838,12 +11842,54 @@ inline bool run_gpu_preprocessor_once(
         fprintf(stderr, "[TRACE-PP-P1-TIME] %u workers: %.1f ms, then %.1f ms for files given up. Kclk per file, average and most: done %u %u (%u files), given up %u %u (%u: #include with macros %u, #if %u, others %u, missing %u, too deep %u), done again %u %u (%u)\n",
                 skel_workers, ms(tp1, tp2), ms(tp2, std::chrono::high_resolution_clock::now()), t[1] / std::max(t[2], 1u), t[0], t[2], t[5] / std::max(t[6], 1u), t[4], t[6], t[13], t[14], t[15], t[16], t[17], t[9] / std::max(t[10], 1u), t[8], t[10]);
     }
-    if (pp_grow_tables(vfs, d_states, num_tus, max_macros_per_tu, max_chunks_per_tu)) {
-        if (d_p1_prof) gpu_free(d_p1_prof);
-        return false;
-    }
-    if (!pp_read_notes(sh.notes, C.report.notes)) { pp_reset_header_caches(vfs); return false; }
-    if (tr) hipEventRecord(et1);
+    if (pp_grow_tables(vfs, d_states, num_tus, max_macros_per_tu, max_chunks_per_tu)) return false;
+    if (!pp_read_notes(sh.notes, P.found)) { pp_reset_header_caches(vfs); return false; }
+    P.sh = sh;
+    P.max_chunks = max_chunks_per_tu;
+    P.pass0_ms = std::chrono::duration<double, std::milli>(tp0 - t0).count();
+    P.ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - tp0).count();
+    return true;
+}
+
+inline void pp_run_pass1(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, int slot) {
+    std::lock_guard<std::mutex> lk(g_pp_cache.pass1_lock);
+    while (!pp_pass1_once(vfs, d_tus, num_tus, g_pp_cache.pass1[slot])) {}
+    HIP_CHECK(hipStreamSynchronize(nullptr)); // the next pass may be in another thread, which has a stream of its own
+}
+
+// The second pass: expands the macros in the text, and puts the text of the batch together.
+// Returns false if a table was too small; it has been raised, and both passes must be repeated.
+inline bool pp_pass2_once(
+    const GpuVfs& vfs,
+    TuDesc* d_tus, uint32_t num_tus,
+    TokenStreamSoA& ts,
+    double& out_ms,
+    bool whole) // the text of each file by itself, instead of what they share
+{
+    GpuPpCache& C = g_pp_cache;
+    PpPass1& P = C.pass1[C.pass1_slot];
+    C.init_events();
+    HIP_CHECK(hipEventRecord(C.e0));
+    bool tr = (getenv("HIP_CC_TRACE") != nullptr);
+    hipEvent_t et2, et3;
+    if (tr) { hipEventCreate(&et2); hipEventCreate(&et3); }
+
+    const uint32_t max_chunks_per_tu = P.max_chunks;
+    const uint32_t sm_cnt            = (uint32_t)gpu_dev_info().sm_count;
+    const uint32_t max_w16           = sm_cnt * 16u;
+    // Expanding is serial and mostly waits for memory, so many workers fit on a core. Each one takes 0.45 MB; use at most 1/40 of all memory.
+    const uint32_t max_exp_w         = std::max(sm_cnt, std::min(sm_cnt * 24u, (uint32_t)(gpu_dev_info().vram_bytes / 40u / 460000u)));
+    C.report = {};
+    C.report.num_tus = num_tus;
+    C.report.notes = std::move(P.found);
+
+    PpVfsShared sh = P.sh;
+    const PpTuState* d_states = (const PpTuState*)P.states.ptr;
+    const PpChunk* d_raw_chunks = (const PpChunk*)P.raw_chunks.ptr;
+    uint32_t*   d_tu_ccnt    = (uint32_t*)P.tu_ccnt.ptr;
+    uint32_t*   d_tu_coff    = C.tu_coff.ensure<uint32_t>(num_tus + 1);
+    uint32_t*   d_cnts       = C.counters.ensure<uint32_t>(20);
+    uint32_t*   d_p1_prof    = tr ? (uint32_t*)P.prof.ptr : nullptr;
 
     size_t tb = 0;
     HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb, d_tu_ccnt, d_tu_coff, num_tus + 1));
@@ -12057,8 +12103,7 @@ inline bool run_gpu_preprocessor_once(
         std::vector<uint32_t> base(num_tus, C.tmpl_counter);
         if (!num_misses) run.stage_cap = C.stage_buf.cap;
         if (!pp_finish_expand(run, h_tu_coff, base, C.report.exp_err)) {
-            if (d_p1_prof) gpu_free(d_p1_prof);
-            pp_reset_header_caches(vfs);
+            { std::lock_guard<std::mutex> lk(C.pass1_lock); pp_reset_header_caches(vfs); }
             HIP_CHECK(hipMemset(C.hcache_state.ptr, 0, sizeof(uint32_t) * (size_t)C.hcache_buckets * 2u));
             HIP_CHECK(hipMemset(C.hcache_bumps.ptr, 0, sizeof(uint32_t) * 16));
             return false;
@@ -12103,10 +12148,8 @@ inline bool run_gpu_preprocessor_once(
     float ms = 0;
     HIP_CHECK(hipEventElapsedTime(&ms, C.e0, C.e1));
     if (tr) {
-        float m0 = 0, m1 = 0, m15 = 0, m2 = 0, m3 = 0, m2_fr = 0, m2_e1 = 0, m2_e2 = 0;
-        hipEventElapsedTime(&m0, C.e0, et0);
-        hipEventElapsedTime(&m1, et0, et1);
-        hipEventElapsedTime(&m15, et1, et3);
+        float m15 = 0, m2 = 0, m3 = 0, m2_fr = 0, m2_e1 = 0, m2_e2 = 0;
+        hipEventElapsedTime(&m15, C.e0, et3);
         hipEventElapsedTime(&m2, et3, et2);
         hipEventElapsedTime(&m2_fr, et3, et_fr);
         hipEventElapsedTime(&m2_e1, et_fr, et_exp1);
@@ -12124,7 +12167,7 @@ inline bool run_gpu_preprocessor_once(
             slow_path[pl] = '\0';
         }
         fprintf(stderr, "[TRACE-PP-SPLIT] Pass0=%.2fms | Pass1=%.2fms | Pass1.5=%.2fms | Pass2=%.2fms[fr=%.2f e1=%.2f e2=%.2f H=%u U=%u D=%u R=%u] | Gather=%.2fms (chunks=%u pp=%uB hit=%u fill=%u raw=%u vfail=%u dovf=%u st3=%u nhdr=%u busy=%u slow=%uKclk@fid=%u:%u(%u->%uB)[%s] buf=%.1fMB deps=%u)\n",
-                m0, m1, m15, m2, m2_fr, m2_e1, m2_e2, tr_nh, tr_nu, tr_nd, tr_nr, m3, total_chunks, total_pp_bytes,
+                P.pass0_ms, P.ms, m15, m2, m2_fr, m2_e1, m2_e2, tr_nh, tr_nu, tr_nd, tr_nr, m3, total_chunks, total_pp_bytes,
                 hcs[2], hcs[3], hcs[8], hcs[4], hcs[5], hcs[6], hcs[7], hcs[9],
                 hcs[10], hcs[11], hcs[14], hcs[12], hcs[13], slow_path,
                 hcs[0] / 1048576.0, hcs[1]);
@@ -12151,12 +12194,11 @@ inline bool run_gpu_preprocessor_once(
             if (C.p1_hdr_bumps.ptr) HIP_CHECK(hipMemcpy(p1b, C.p1_hdr_bumps.ptr, sizeof(p1b), hipMemcpyDeviceToHost));
             fprintf(stderr, "[TRACE-PP-P1] slow_tu=%uKclk@fid=%u[%s] (gap=%uKclk def=%uKclk inc=%uKclk if=%uKclk[dir=%u fb=%u fbKclk=%u maxFb=%uKclk:\"%s\"] dirs=%u gapB=%u chunks=%u p1hdr[hit=%u fill=%u acts=%u])\n",
                     p1[0], p1[1], p1_path, p1[2], p1[3], p1[4], p1[5], p1[9], p1[10], p1[11], p1[12], fb_txt, p1[6], p1[7], p1[8], p1b[2], p1b[3], p1b[0]);
-            gpu_free(d_p1_prof);
         }
         fflush(stderr);
-        hipEventDestroy(et0); hipEventDestroy(et1); hipEventDestroy(et2); hipEventDestroy(et3);
+        hipEventDestroy(et2); hipEventDestroy(et3);
     }
-    out_ms = ms;
+    out_ms = ms + P.pass0_ms + P.ms;
     return true;
 }
 
@@ -12165,9 +12207,11 @@ inline void run_gpu_preprocessor(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     double& out_ms,
-    bool whole = false)
+    bool whole = false,
+    bool pass1_done = false)
 {
-    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, whole)) {}
+    if (!pass1_done) pp_run_pass1(vfs, d_tus, num_tus, g_pp_cache.pass1_slot);
+    while (!pp_pass2_once(vfs, d_tus, num_tus, ts, out_ms, whole)) pp_run_pass1(vfs, d_tus, num_tus, g_pp_cache.pass1_slot);
 }
 
 #undef is_ident_start_ch

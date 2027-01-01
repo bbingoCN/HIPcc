@@ -20,7 +20,7 @@ __global__ void k_count_file_tokens(SharedText st, TuDesc* __restrict__ d_tus, u
 }
 // The tokens of a batch, and what its files have of them.
 static void tokenize_shared_text(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, double& dfa_ms, double& tok_ms, double& idx_ms) {
-    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, dfa_ms, tok_ms, g_pp_cache.unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
+    run_gpu_data_parallel_lexer(ts, d_tus, num_tus, dfa_ms, tok_ms, g_pp_cache.batch_unsigned_char, g_pp_cache.short_wchar, g_pp_cache.report.lex_err);
     if (getenv("HIP_CC_TRACE")) { fprintf(stderr, "[TRACE] Lex done (dfa=%.2fms tok=%.2fms tokens=%u)\n", dfa_ms, tok_ms, ts.total_tokens); fflush(stderr); }
     run_gpu_structural_indexer(ts, ts.shared.d_desc, ts.shared.n_segs, idx_ms);
     static PpDevBuf all;
@@ -33,15 +33,18 @@ static void tokenize_shared_text(TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num
     if (getenv("HIP_CC_TRACE")) { fprintf(stderr, "[TRACE] shared text: %u segments used %u times, %u of %llu tokens, %.2f MB\n", ts.shared.n_segs, ts.shared.n_uses, ts.total_tokens, n, ts.src_size / 1048576.0); fflush(stderr); }
 }
 
+void gpu_start_frontend(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, int slot) { pp_run_pass1(vfs, d_tus, num_tus, slot); }
+
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
-    CompileProfile& prof)
+    CompileProfile& prof,
+    bool pass1_done)
 {
     bool tr = (getenv("HIP_CC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
-    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms);
+    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, pass1_done);
     prof.total_pp_bytes = ts.src_size;
     if (const char* path = getenv("HIP_CC_DUMP_PP")) { // the text of the batch with a zero after each segment, for debugging: path.0, path.1, ...
         static int batches = 0;
@@ -66,9 +69,11 @@ void gpu_frontend_release_cache() {
     idx_release_cache();
 }
 
-void gpu_frontend_use_slot(int slot) { g_pp_cache.slot = slot; }
+void gpu_frontend_use_slot(int slot, int pass1_slot) { g_pp_cache.slot = slot; g_pp_cache.pass1_slot = pass1_slot; }
 
-void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; }
+void gpu_frontend_batch_chars(bool is_unsigned) { g_pp_cache.batch_unsigned_char = is_unsigned; }
+
+void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.chars = o.mixed_chars ? CHARS_MIXED : o.unsigned_char ? CHARS_UNSIGNED : CHARS_SIGNED; g_pp_cache.batch_unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; }
 
 namespace {
 // Text and tables of the last run, read back for a message.
@@ -217,9 +222,9 @@ std::vector<std::vector<int32_t>> gpu_frontend_included_files(uint32_t num_tus) 
     GpuPpCache& C = g_pp_cache;
     const uint32_t words = C.tmpl_once_words;
     std::vector<uint32_t> seen((size_t)num_tus * words);
-    HIP_CHECK(hipMemcpy(seen.data(), C.all_seen.ptr, seen.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(seen.data(), C.pass1[C.pass1_slot].seen.ptr, seen.size() * sizeof(uint32_t), hipMemcpyDeviceToHost));
     std::vector<PpTuState> st(num_tus);
-    HIP_CHECK(hipMemcpy(st.data(), C.states.ptr, sizeof(PpTuState) * num_tus, hipMemcpyDeviceToHost));
+    HIP_CHECK(hipMemcpy(st.data(), C.pass1[C.pass1_slot].states.ptr, sizeof(PpTuState) * num_tus, hipMemcpyDeviceToHost));
     std::vector<std::vector<int32_t>> out(num_tus);
     for (uint32_t t = 0; t < num_tus; t++) {
         out[t].push_back(st[t].base_fid);
@@ -268,7 +273,7 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
     out.assign(num_tus, "");
     if (macros) {
         std::vector<PpTuState> st(num_tus);
-        HIP_CHECK(hipMemcpy(st.data(), C.states.ptr, sizeof(PpTuState) * num_tus, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(st.data(), C.pass1[C.pass1_slot].states.ptr, sizeof(PpTuState) * num_tus, hipMemcpyDeviceToHost));
         std::vector<VfsMacroDef>   defs(C.num_vmd_defs);
         std::vector<VfsMacroParam> params(C.vmd_params.cap / sizeof(VfsMacroParam));
         std::vector<char>          text(C.vmd_text.cap);

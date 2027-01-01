@@ -191,7 +191,9 @@ __global__ void k_list_parts(const uint32_t* __restrict__ d_first, uint32_t n_se
 }
 // A declaration has two tokens at least, so half of the number of a part's first token is a place for its list.
 __host__ __device__ __forceinline__ uint32_t pre_part_room(uint32_t first_token, uint32_t part) { return first_token / 2u + part * 4u; }
-__global__ __launch_bounds__(32, 10) void k_decl_prescan(TokenStreamSoA ts, const PrePart* __restrict__ d_parts, uint32_t n_parts, uint32_t* __restrict__ d_next, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_place, uint32_t* __restrict__ d_cnts) {
+// d_cuts: where each part begins, UINT32_MAX if no declaration begins in its share of the tokens. A table can have 260,000 tokens:
+// a part that looked behind its share would go over the shares of all the others.
+__global__ __launch_bounds__(32, 10) void k_pre_cuts(TokenStreamSoA ts, const PrePart* __restrict__ d_parts, uint32_t n_parts, uint32_t* __restrict__ d_next, uint32_t* __restrict__ d_cuts) {
     __shared__ uint32_t s_part;
     const uint32_t lane = threadIdx.x;
     while (true) {
@@ -200,9 +202,29 @@ __global__ __launch_bounds__(32, 10) void k_decl_prescan(TokenStreamSoA ts, cons
         const uint32_t p = s_part;
         if (p >= n_parts) return;
         const PrePart part = d_parts[p];
-        const uint32_t start = ts.shared.d_desc[part.seg].tok_start, count = ts.shared.d_desc[part.seg].tok_count, end = start + count, step = count / part.n;
-        const uint32_t from = part.k == 0u ? start : find_safe_tu_cut_warp(ts, start + part.k * step, start, end, lane);
-        const uint32_t to = part.k + 1u == part.n ? end : find_safe_tu_cut_warp(ts, start + (part.k + 1u) * step, start, end, lane);
+        const uint32_t start = ts.shared.d_desc[part.seg].tok_start, count = ts.shared.d_desc[part.seg].tok_count, step = count / part.n, from = start + part.k * step;
+        const uint32_t cut = part.k == 0u ? start : find_safe_tu_cut_warp(ts, from, part.k + 1u == part.n ? start + count : from + step, lane);
+        if (lane == 0) d_cuts[p] = cut;
+        __syncwarp();
+    }
+}
+__global__ __launch_bounds__(32, 10) void k_decl_prescan(TokenStreamSoA ts, const PrePart* __restrict__ d_parts, const uint32_t* __restrict__ d_cuts, uint32_t n_parts, uint32_t* __restrict__ d_next, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_place, uint32_t* __restrict__ d_cnts) {
+    __shared__ uint32_t s_part;
+    const uint32_t lane = threadIdx.x;
+    while (true) {
+        if (lane == 0) s_part = atomicAdd(d_next, 1u);
+        __syncwarp();
+        const uint32_t p = s_part;
+        if (p >= n_parts) return;
+        const PrePart part = d_parts[p];
+        const uint32_t from = d_cuts[p], start = ts.shared.d_desc[part.seg].tok_start;
+        if (from == UINT32_MAX) {
+            if (lane == 0) { d_place[p] = pre_part_room(start, p); d_cnts[p] = 0u; }
+            continue;
+        }
+        uint32_t next = p + 1u; // the part that begins where this one ends
+        while (next < p + part.n - part.k && d_cuts[next] == UINT32_MAX) next++;
+        const uint32_t to = next < p + part.n - part.k ? d_cuts[next] : start + ts.shared.d_desc[part.seg].tok_count;
         uint32_t cnt = 0u;
         const uint32_t place = pre_part_room(from, p);
         if (from < to) run_giant_tu_prescan_warp(ts, from, to, d_items + place, (to - from) / 2u + 4u, cnt, lane);
@@ -214,6 +236,16 @@ __global__ __launch_bounds__(32, 10) void k_decl_prescan(TokenStreamSoA ts, cons
 __global__ void k_pack_items(const PreDeclItem* __restrict__ d_items, const uint32_t* __restrict__ d_place, const uint32_t* __restrict__ d_cnts, const uint32_t* __restrict__ d_first, uint32_t n_parts, PreDeclItem* __restrict__ d_out) {
     for (uint32_t p = blockIdx.x; p < n_parts; p += gridDim.x)
         for (uint32_t i = threadIdx.x; i < d_cnts[p]; i += blockDim.x) d_out[d_first[p] + i] = d_items[d_place[p] + i];
+}
+// The lengths of the asm texts outside of functions, see measure_top_asm(). A worker shares the work of those with many strings.
+__global__ void k_top_asm_measure(TokenStreamSoA ts, PreDeclItem* __restrict__ d_items, uint32_t n_items) {
+    const uint32_t lane = threadIdx.x & 31u;
+    for (uint32_t first = (blockIdx.x * blockDim.x + threadIdx.x) & ~31u; first < n_items; first += gridDim.x * blockDim.x) {
+        const PreDeclItem* it = first + lane < n_items ? &d_items[first + lane] : nullptr;
+        const bool is_asm = it && it->meta >> 24 == PRE_TOP_ASM, large = is_asm && it->aux1 - it->aux0 > 64u;
+        if (is_asm && !large) measure_top_asm(ts, d_items[first + lane], 0u, 1u);
+        for (uint32_t left = __ballot_sync(0xFFFFFFFFu, large); left; left &= left - 1u) measure_top_asm(ts, d_items[first + (uint32_t)__ffs(left) - 1u], lane, 32u);
+    }
 }
 // How many declarations each entry of SharedText::d_segs has, and each file
 __global__ void k_count_uses(SharedText st, const uint32_t* __restrict__ d_seg_parts, const uint32_t* __restrict__ d_first, uint32_t* __restrict__ d_n) {
@@ -236,10 +268,10 @@ __global__ void k_list_windows(SharedText st, const uint32_t* __restrict__ d_use
     }
 }
 // Writes the declarations of all files, each with its number in the file, and counts the kinds that need room elsewhere:
-// d_kinds[0] functions, [1] structs, [2] variables.
+// d_kinds[0] functions, [1] structs, [2] variables. d_room: how much room the asm texts outside of functions need, of each file, then the most.
 __global__ __launch_bounds__(PRE_WINDOW) void k_file_items(SharedText st, const uint32_t* __restrict__ d_seg_parts, const uint32_t* __restrict__ d_first, const PreDeclItem* __restrict__ d_packed, const uint32_t* __restrict__ d_use_first,
-                                                           const uint32_t* __restrict__ d_base, const uint32_t* __restrict__ d_cnts, const uint32_t* __restrict__ d_file_of, uint32_t n_windows, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_kinds) {
-    __shared__ uint32_t s_use, s_kinds[3];
+                                                           const uint32_t* __restrict__ d_base, const uint32_t* __restrict__ d_cnts, const uint32_t* __restrict__ d_file_of, uint32_t n_windows, uint32_t num_tus, PreDeclItem* __restrict__ d_items, uint32_t* __restrict__ d_kinds, uint32_t* __restrict__ d_room) {
+    __shared__ uint32_t s_use, s_kinds[3], s_room;
     const uint32_t lane = threadIdx.x;
     for (uint32_t w = blockIdx.x; w < n_windows; w += gridDim.x) {
         const uint32_t base = d_base[w], n = d_cnts[w], file = d_file_of[w], uses = st.d_tu_segs[file], end = st.d_tu_segs[file + 1u];
@@ -247,7 +279,7 @@ __global__ __launch_bounds__(PRE_WINDOW) void k_file_items(SharedText st, const 
             uint32_t lo = uses, hi = end;
             while (hi - lo > 1u) { const uint32_t mid = (lo + hi) / 2u; if (d_use_first[mid] <= base) lo = mid; else hi = mid; }
             s_use = lo;
-            s_kinds[0] = s_kinds[1] = s_kinds[2] = 0u;
+            s_kinds[0] = s_kinds[1] = s_kinds[2] = s_room = 0u;
         }
         __syncthreads();
         if (lane < n) {
@@ -262,9 +294,11 @@ __global__ __launch_bounds__(PRE_WINDOW) void k_file_items(SharedText st, const 
             if (kind == PRE_FUNC || kind == PRE_EXTERN_TYPEOF || kind == PRE_ADDRESSABLE) atomicAdd(&s_kinds[0], 1u);
             else if (kind == PRE_STRUCT) atomicAdd(&s_kinds[1], 1u);
             else if (kind == PRE_VAR) atomicAdd(&s_kinds[2], 1u);
+            else if (kind == PRE_TOP_ASM) atomicAdd(&s_room, it.extra + 2u);
         }
         __syncthreads();
         if (lane < 3u && s_kinds[lane]) atomicAdd(&d_kinds[lane], s_kinds[lane]);
+        if (lane == 0u && s_room) atomicMax(&d_room[num_tus], atomicAdd(&d_room[file], s_room) + s_room);
         __syncthreads();
     }
 }
@@ -296,16 +330,6 @@ __global__ void k_count_declared(FileItems f, const uint32_t* __restrict__ d_asm
     for (uint32_t k = 0; k < 16u; k++) if (n[k]) atomicAdd(&c.of_kind[k], n[k]);
     if (in_structs) atomicAdd(&c.struct_tokens, in_structs);
     if (in_enums) atomicAdd(&c.enum_tokens, in_enums);
-}
-
-// The lengths of all asm texts outside of functions, see measure_top_asm(). d_most: the most room in a file
-__global__ void k_top_asm_measure(TokenStreamSoA ts, FileItems f, uint32_t* __restrict__ d_room, uint32_t* __restrict__ d_most) {
-    const uint32_t w = blockIdx.x;
-    if (w >= f.n_windows) return;
-    PreDeclItem* items = f.items + f.base[w];
-    uint32_t room = 0u;
-    for (uint32_t i = threadIdx.x; i < f.cnts[w]; i += blockDim.x) if (items[i].meta >> 24 == PRE_TOP_ASM) room += measure_top_asm(ts, items[i]);
-    if (room) atomicMax(d_most, atomicAdd(&d_room[f.file_of[w]], room) + room);
 }
 
 // Writes these texts to the places that k_decl_pass has given them.
@@ -826,6 +850,150 @@ __global__ void k_expand_big_inits(
     }
 }
 
+// Large values: each member or element becomes an entry of its own, so that one worker doesn't compute them one after the other.
+// k_expand_big_inits() takes what has many small ones. A table in which each of 768 numbers is a formula of 77 tokens took a quarter of a second.
+// Runs again for what is still large then.
+static constexpr uint32_t SPLIT_TOKENS = 1500u, SPLIT_ENTRIES = 1024u;
+__global__ void k_list_big_inits(TokenStreamSoA ts, const DeferredGlobalInit* __restrict__ d_inits, uint32_t from, uint32_t to, uint32_t* __restrict__ d_list, uint32_t cap, uint32_t* __restrict__ d_n) {
+    for (uint32_t i = from + blockIdx.x * blockDim.x + threadIdx.x; i < to; i += gridDim.x * blockDim.x) {
+        const DeferredGlobalInit& di = d_inits[i];
+        if (di.pad[0] != 0u || di.rbrace < di.lbrace + SPLIT_TOKENS || __ldg(ts.d_kind + di.lbrace) != TK_LBRACE) continue;
+        const uint32_t k = atomicAdd(d_n, 1u);
+        if (k < cap) d_list[k] = i;
+    }
+}
+__global__ __launch_bounds__(128) void k_split_big_inits(TokenStreamSoA ts, DeferredGlobalInit* __restrict__ d_inits, const uint32_t* __restrict__ d_list, uint32_t n_list, uint32_t* __restrict__ d_init_cnt, uint32_t max_inits, TuEnv* __restrict__ d_envs) {
+    // Of each entry: the `,` after it, where its value starts, its index or member, and how many more indexes with `[a ... b] =`
+    __shared__ uint32_t s_end[SPLIT_ENTRIES + 1u], s_value[SPLIT_ENTRIES], s_place[SPLIT_ENTRIES], s_more[SPLIT_ENTRIES];
+    __shared__ uint32_t s_sum[4], s_seen[1024], s_n, s_ok, s_base;
+    static constexpr uint32_t NEXT = UINT32_MAX; // no [index] or .member: the one after the entry before
+    const uint32_t tid = threadIdx.x, lane = tid & 31u, warp = tid >> 5;
+    for (uint32_t li = blockIdx.x; li < n_list; li += gridDim.x) {
+        const uint32_t at = d_list[li];
+        const DeferredGlobalInit di = d_inits[at];
+        TuEnv& env = d_envs[di.tu_id];
+        const TypeRec& t = env.types[di.decl_tid];
+        const bool is_struct = t.kind == TY_STRUCT;
+        const uint32_t places = is_struct ? t.members_count : t.array_len;
+        if (!t.is_complete || (!is_struct && t.kind != TY_ARRAY) || places > 32u * 1024u) continue;
+        const uint8_t* kinds = ts.d_kind;
+        __syncthreads();
+        if (tid == 0u) { s_n = 0u; s_ok = 1u; }
+        __syncthreads();
+
+        // The commas that are in no brackets
+        int depth = 0;
+        for (uint32_t w = di.lbrace + 1u; w < di.rbrace; w += 128u) {
+            const uint32_t p = w + tid;
+            const uint8_t k = p < di.rbrace ? __ldg(kinds + p) : (uint8_t)TK_EOF;
+            const int step = k == TK_LPAREN || k == TK_LBRACK || k == TK_LBRACE ? 1 : k == TK_RPAREN || k == TK_RBRACK || k == TK_RBRACE ? -1 : 0;
+            int sum = step;
+            #pragma unroll
+            for (uint32_t d = 1u; d < 32u; d *= 2u) { const int up = __shfl_up_sync(0xFFFFFFFFu, sum, d); if (lane >= d) sum += up; }
+            if (lane == 31u) s_sum[warp] = (uint32_t)sum;
+            __syncthreads();
+            for (uint32_t q = 0u; q < warp; q++) sum += (int)s_sum[q];
+            const bool cut = k == TK_COMMA && depth + sum == 0;
+            depth += (int)(s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]);
+            __syncthreads();
+            uint32_t cuts = __ballot_sync(0xFFFFFFFFu, cut);
+            if (lane == 31u) s_sum[warp] = (uint32_t)__popc(cuts);
+            __syncthreads();
+            uint32_t before = s_n + (uint32_t)__popc(cuts & ((1u << lane) - 1u));
+            for (uint32_t q = 0u; q < warp; q++) before += s_sum[q];
+            if (cut && before < SPLIT_ENTRIES) s_end[before] = p;
+            __syncthreads();
+            if (tid == 0u) s_n += s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+            __syncthreads();
+            if (s_n >= SPLIT_ENTRIES) break;
+        }
+        if (s_n >= SPLIT_ENTRIES) continue;
+        if (tid == 0u && (s_n == 0u || s_end[s_n - 1u] + 1u < di.rbrace)) s_end[s_n++] = di.rbrace; // else there is a `,` at the end
+        __syncthreads();
+        const uint32_t n = s_n;
+        // One worker computes 32 small entries at a time.
+        if (!is_struct && n > 64u && (di.rbrace - di.lbrace) / n < 48u) continue;
+
+        // What each entry says about its place
+        for (uint32_t i = tid; i < n; i += 128u) {
+            uint32_t p = i ? s_end[i - 1u] + 1u : di.lbrace + 1u, place = NEXT;
+            const uint32_t end = s_end[i];
+            uint32_t more = 0u;
+            bool ok = p < end;
+            const uint8_t k = ok ? __ldg(kinds + p) : (uint8_t)TK_EOF;
+            if (k == TK_LBRACK) {
+                uint32_t q = p + 1u, dots = 0u;
+                for (int d = 1; q < end; q++) {
+                    const uint8_t x = __ldg(kinds + q);
+                    if (x == TK_ELLIPSIS) dots = q;
+                    if (x == TK_LBRACK) d++; else if (x == TK_RBRACK && --d == 0) break;
+                }
+                ok = ok && !is_struct && q + 2u < end && __ldg(kinds + q + 1u) == TK_ASSIGN;
+                if (ok) {
+                    TokCursor c{&ts, p + 1u, dots ? dots : q, nullptr};
+                    const int64_t v = parse_const_expr(c, env, 0);
+                    int64_t last = v;
+                    if (dots) { TokCursor c2{&ts, dots + 1u, q, nullptr}; last = parse_const_expr(c2, env, 0); ok = ty_is_int(env.types[t.base]); }
+                    ok = ok && v >= 0 && v <= last && last < (int64_t)places;
+                    place = (uint32_t)v; more = (uint32_t)(last - v);
+                    p = q + 2u;
+                }
+            } else if (k == TK_DOT) {
+                ok = is_struct && p + 3u < end && __ldg(kinds + p + 1u) == TK_IDENT && __ldg(kinds + p + 2u) == TK_ASSIGN;
+                if (ok) {
+                    const uint64_t h = __ldg(ts.d_val + p + 1u);
+                    const uint32_t len = __ldg(ts.d_len + p + 1u);
+                    for (place = 0u; place < t.members_count; place++) { const FieldRec& f = env.fields[t.members_start + place]; if (!f.is_anon && f.name_hash == h && f.name_len == len) break; }
+                    ok = place < t.members_count;
+                    p += 3u;
+                }
+            } else if (k == TK_IDENT && p + 1u < end && __ldg(kinds + p + 1u) == TK_COLON) ok = false;
+            s_value[i] = p; s_place[i] = place; s_more[i] = more;
+            if (!ok) s_ok = 0u;
+        }
+        __syncthreads();
+        if (!s_ok) continue;
+        for (uint32_t i = tid; i < 1024u; i += 128u) s_seen[i] = 0u;
+        __syncthreads();
+        if (tid == 0u) {
+            uint32_t next = 0u;
+            for (uint32_t i = 0u; i < n && s_ok; i++) {
+                uint32_t place = s_place[i];
+                if (place == NEXT) { place = next; if (is_struct) while (place < t.members_count && field_is_padding(env.fields[t.members_start + place])) place++; }
+                if (place >= places) { s_ok = 0u; break; }
+                for (uint32_t q = place; q <= place + s_more[i]; q++) { // Each only once: the last one would count, and they are computed in any order
+                    if (s_seen[q / 32u] >> (q % 32u) & 1u) s_ok = 0u;
+                    s_seen[q / 32u] |= 1u << (q % 32u);
+                }
+                s_place[i] = place;
+                next = place + s_more[i] + 1u;
+            }
+        }
+        __syncthreads();
+        if (!s_ok) continue;
+        auto type_of = [&](uint32_t i) { return is_struct ? env.fields[t.members_start + s_place[i]].type_id : t.base; };
+        for (uint32_t i = tid; i < n; i += 128u) {
+            const TypeRec& c = env.types[type_of(i)];
+            const uint8_t k = __ldg(kinds + s_value[i]);
+            bool ok = c.is_complete && c.size != 0u;
+            if (is_struct) { const FieldRec& f = env.fields[t.members_start + s_place[i]]; ok = ok && f.bit_width == 0 && !f.is_anon; } // two bit-fields can be in one byte
+            if (c.kind == TY_STRUCT || c.kind == TY_UNION || c.kind == TY_ARRAY) ok = ok && k == TK_LBRACE && ts.d_match[s_value[i]] + 1u == s_end[i]; // else it has no braces of its own
+            if (!ok) s_ok = 0u;
+        }
+        __syncthreads();
+        if (!s_ok) continue;
+        if (tid == 0u) s_base = atomicAdd(d_init_cnt, n);
+        __syncthreads();
+        if (s_base + n > max_inits) { for (uint32_t i = tid; i < n; i += 128u) if (s_base + i < max_inits) d_inits[s_base + i].pad[0] = 255u; continue; }
+        for (uint32_t i = tid; i < n; i += 128u) {
+            const uint32_t type = type_of(i), size = env.types[type].size;
+            const uint32_t off = is_struct ? env.fields[t.members_start + s_place[i]].offset : s_place[i] * size;
+            d_inits[s_base + i] = {di.tu_id, di.sid, type, di.doff + off, size, di.al, s_value[i], s_end[i] - 1u, di.vsec, {s_more[i] ? INIT_REPEAT : (uint8_t)0, 0, 0}, s_more[i]};
+        }
+        if (tid == 0u) d_inits[at].pad[0] = 255u;
+    }
+}
+
 __global__ void k_extract_init_lens(
     const DeferredGlobalInit* __restrict__ d_inits, uint32_t n,
     uint32_t* __restrict__ d_keys, uint32_t* __restrict__ d_vals)
@@ -890,6 +1058,11 @@ __global__ __launch_bounds__(32, 7) void k_decl_deferred_inits(
         uint32_t mode_fb = 0u;
         run_deferred_global_init_warp(ts, di, d_envs[di.tu_id], s_ws, lane, d_deferred,
                                       d_init_trace ? &mode_fb : nullptr);
+        if (di.pad[0] == INIT_REPEAT) {
+            __syncwarp();
+            uint8_t* const to = d_envs[di.tu_id].data + di.doff;
+            for (uint32_t b = lane; b < di.order * di.sz; b += 32u) to[di.sz + b] = to[b % di.sz];
+        }
         if (lane == 0 && d_init_trace) {
             if (mode_fb & 1u) atomicAdd(d_init_trace + 6, 1u);
             uint32_t kclk = (uint32_t)((clock64() - t0) >> 10);
@@ -3951,7 +4124,7 @@ struct BackendPool {
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
-    DevBuf file_counts, top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
+    DevBuf file_counts, big_inits, top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_cuts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
@@ -3978,7 +4151,7 @@ struct BackendPool {
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
-        file_counts.release(); top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
+        file_counts.release(); big_inits.release(); top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_cuts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -4199,13 +4372,14 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
         HIP_CHECK(hipMemcpy(&all, out + n - 1u, sizeof(all), hipMemcpyDeviceToHost));
         return all;
     };
-    uint32_t* d_next = P.pre_next.ensure<uint32_t>(4);
-    HIP_CHECK(hipMemsetAsync(d_next, 0, 16));
+    uint32_t* d_next = P.pre_next.ensure<uint32_t>(5); // for k_decl_prescan, the three counts of k_file_items, for k_pre_cuts
+    HIP_CHECK(hipMemsetAsync(d_next, 0, 5u * sizeof(uint32_t)));
     uint32_t* d_seg_n = P.pre_seg_n.ensure<uint32_t>(st.n_segs + 1u);
     uint32_t* d_seg_parts = P.pre_seg_parts.ensure<uint32_t>(st.n_segs + 1u);
     k_count_parts<<<groups(st.n_segs + 1u), 256>>>(st.d_desc, st.n_segs, d_seg_n);
     const uint32_t n_parts = sums(d_seg_n, d_seg_parts, st.n_segs + 1u);
     PrePart* d_parts = P.pre_parts.ensure<PrePart>(n_parts + 1u);
+    uint32_t* d_cuts = P.pre_cuts.ensure<uint32_t>(n_parts + 1u);
     uint32_t* d_place = P.pre_place.ensure<uint32_t>(n_parts + 1u);
     uint32_t* d_cnts = P.pre_part_n.ensure<uint32_t>(n_parts + 1u);
     uint32_t* d_first = P.pre_part_first.ensure<uint32_t>(n_parts + 1u);
@@ -4213,11 +4387,13 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
     HIP_CHECK(hipMemsetAsync(d_cnts + n_parts, 0, sizeof(uint32_t)));
     if (n_parts) {
         k_list_parts<<<groups(st.n_segs), 256>>>(d_seg_parts, st.n_segs, d_parts);
-        k_decl_prescan<<<std::min(n_parts, cores * 10u), 32>>>(ts, d_parts, n_parts, d_next, d_raw, d_place, d_cnts);
+        k_pre_cuts<<<std::min(n_parts, cores * 32u), 32>>>(ts, d_parts, n_parts, d_next + 4, d_cuts);
+        k_decl_prescan<<<std::min(n_parts, cores * 10u), 32>>>(ts, d_parts, d_cuts, n_parts, d_next, d_raw, d_place, d_cnts);
     }
     const uint32_t different = sums(d_cnts, d_first, n_parts + 1u);
     PreDeclItem* d_packed = P.pre_packed.ensure<PreDeclItem>(different + 1u);
     if (different) k_pack_items<<<std::min(n_parts, cores * 32u), 32>>>(d_raw, d_place, d_cnts, d_first, n_parts, d_packed);
+    if (different) k_top_asm_measure<<<groups(different), 256>>>(ts, d_packed, different);
 
     uint32_t* d_use_n = P.pre_use_n.ensure<uint32_t>(st.n_uses + 1u);
     uint32_t* d_use_first = P.pre_use_first.ensure<uint32_t>(st.n_uses + 1u);
@@ -4233,10 +4409,9 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
     f.file_of = P.pre_file_of.ensure<uint32_t>(f.n_windows + 1u);
     if (!f.n_items) return f;
     k_list_windows<<<std::min(num_tus, cores * 16u), 64>>>(st, d_use_first, f.file_windows, num_tus, f.base, f.cnts, f.file_of);
-    k_file_items<<<std::min(f.n_windows, cores * 8u), PRE_WINDOW>>>(st, d_seg_parts, d_first, d_packed, d_use_first, f.base, f.cnts, f.file_of, f.n_windows, f.items, d_next + 1);
     uint32_t* d_room = P.top_asm_room.ensure<uint32_t>(num_tus + 1u);
     HIP_CHECK(hipMemsetAsync(d_room, 0, sizeof(uint32_t) * (num_tus + 1u)));
-    k_top_asm_measure<<<f.n_windows, 256>>>(ts, f, d_room, d_room + num_tus);
+    k_file_items<<<std::min(f.n_windows, cores * 8u), PRE_WINDOW>>>(st, d_seg_parts, d_first, d_packed, d_use_first, f.base, f.cnts, f.file_of, f.n_windows, num_tus, f.items, d_next + 1, d_room);
     HIP_CHECK(hipMemcpy(&f.asm_room, d_room + num_tus, sizeof(uint32_t), hipMemcpyDeviceToHost));
     HIP_CHECK(hipMemcpy(f.kinds, d_next + 1, sizeof(f.kinds), hipMemcpyDeviceToHost));
     return f;
@@ -4638,6 +4813,21 @@ static uint32_t run_backend_once(
     if (tr) HIP_CHECK(hipEventRecord(de_3f));
     if (h_ni_pre > 0u) {
         place_noted_vars(D, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
+        uint32_t* d_big = D.big_inits.ensure<uint32_t>(4097u);
+        for (uint32_t pass = 0u, from = 0u; pass < 5u; pass++) {
+            uint32_t to = 0u, big = 0u;
+            HIP_CHECK(hipMemcpy(&to, d_bumps + 17, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            if (to > max_def_inits || from == to) break;
+            HIP_CHECK(hipMemsetAsync(d_big + 4096, 0, sizeof(uint32_t)));
+            k_list_big_inits<<<std::min((to - from + 127u) / 128u, sm_cnt * 16u), 128>>>(ts, d_def_inits, from, to, d_big, 4096u, d_big + 4096);
+            HIP_CHECK(hipMemcpy(&big, d_big + 4096, sizeof(uint32_t), hipMemcpyDeviceToHost));
+            if (!big) break;
+            big = std::min(big, 4096u);
+            k_split_big_inits<<<std::min(big, sm_cnt * 2u), 128>>>(ts, d_def_inits, d_big, big, d_bumps + 17, max_def_inits, d_envs);
+            from = to;
+        }
+        HIP_CHECK(hipMemcpy(&h_ni_pre, d_bumps + 17, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        h_ni_pre = std::min(h_ni_pre, max_def_inits);
         // Multi-warp expansion for giant 2D int-expr arrays (`crc32table_be`) & 1D braced arrays (`avcodec_options`)!
         k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
             ts, d_def_inits, h_ni_pre, d_bumps + 17, max_def_inits, d_envs);
@@ -5797,13 +5987,14 @@ static uint32_t run_backend_once(
     return 0u;
 }
 
-// A thread, and so a queue of the GPU, for the declarations of all batches. A queue keeps the memory for the stacks of the most workers
-// it ever had: 1 GB for the ones that read structs.
-class DeclThread {
+// A thread, and so a queue of the GPU, for one kind of work of all batches. A queue keeps the memory for the stacks of the most workers
+// it ever had: 1 GB for the ones that read structs, half of that for functions.
+class GpuThread {
     std::mutex m, one_at_a_time;
     std::condition_variable cv;
     const std::function<void()>* job = nullptr;
-    DeclThread() {
+public:
+    GpuThread() {
         std::thread([this] {
             std::unique_lock<std::mutex> lk(m);
             while (true) {
@@ -5816,16 +6007,17 @@ class DeclThread {
             }
         }).detach();
     }
-public:
-    static void run(const std::function<void()>& f) {
-        static DeclThread* t = new DeclThread; // never deleted: it may still wait when the process ends
-        std::lock_guard<std::mutex> turn(t->one_at_a_time);
-        std::unique_lock<std::mutex> lk(t->m);
-        t->job = &f;
-        t->cv.notify_all();
-        t->cv.wait(lk, [&] { return t->job == nullptr; });
+    void run(const std::function<void()>& f) { // returns when it is done
+        std::lock_guard<std::mutex> turn(one_at_a_time);
+        std::unique_lock<std::mutex> lk(m);
+        job = &f;
+        cv.notify_all();
+        cv.wait(lk, [&] { return job == nullptr; });
     }
 };
+// Never deleted: they may still wait when the process ends
+static GpuThread& declarations_thread() { static GpuThread* t = new GpuThread; return *t; }
+static GpuThread& functions_thread()    { static GpuThread* t = new GpuThread; return *t; }
 
 struct BackendRun {
     TokenStreamSoA ts;
@@ -5846,7 +6038,7 @@ struct BackendRun {
         scale.trace("batch", full);
         return true;
     }
-    void declarations(bool first) { DeclThread::run([&] { declare(first); }); }
+    void declarations(bool first) { declarations_thread().run([&] { declare(first); }); }
     void declare(bool first) {
         uint32_t full;
         do {
@@ -5866,11 +6058,14 @@ std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* 
     return run;
 }
 
-void gpu_finish_backend(BackendRun& run) {
-    while (run.functions) {
-        const uint32_t full = run.functions();
-        if (!full || !run.grow(full)) break;
-        run.declarations(false); // which the functions have added to
-    }
-    run.functions = nullptr;
+void gpu_finish_backend(BackendRun& run, bool own_thread) {
+    const std::function<void()> work = [&] {
+        while (run.functions) {
+            const uint32_t full = run.functions();
+            if (!full || !run.grow(full)) break;
+            run.declarations(false); // which the functions have added to
+        }
+        run.functions = nullptr;
+    };
+    if (own_thread) functions_thread().run(work); else work();
 }

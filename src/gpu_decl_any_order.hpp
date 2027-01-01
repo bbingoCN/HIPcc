@@ -60,6 +60,18 @@ __device__ __forceinline__ bool ao_same_name(const TokenStreamSoA& ts, uint32_t 
     return n == __ldg(ts.d_len + b) && dev_streq(ts.d_src + __ldg(ts.d_off + a), n, ts.d_src + __ldg(ts.d_off + b), n);
 }
 
+// Do these declare the same, word by word?
+__device__ __forceinline__ bool ao_same_tokens(const TokenStreamSoA& ts, const PreDeclItem& a, const PreDeclItem& b) {
+    const uint32_t n = a.end_pos - a.start_pos;
+    if (b.end_pos - b.start_pos != n || a.aux0 || b.aux0) return false; // one of a list: no
+    for (uint32_t i = 0u; i < n; i++) {
+        const uint8_t k = __ldg(ts.d_kind + a.start_pos + i);
+        if (k != __ldg(ts.d_kind + b.start_pos + i)) return false;
+        if ((k == TK_IDENT || k == TK_INT || k == TK_STR || k == TK_CHAR) && !ao_same_name(ts, a.start_pos + i, b.start_pos + i)) return false; // others have no value
+    }
+    return true;
+}
+
 // The keyword and name tokens of an item. AO_NONE: it has no such name
 __device__ inline void ao_name_tokens(const TokenStreamSoA& ts, const PreDeclItem& it, uint32_t& tag, uint32_t& name) {
     const uint32_t kind = it.meta >> 24, sub = it.meta >> 16 & 0xFFu;
@@ -76,7 +88,7 @@ __device__ inline void ao_name_tokens(const TokenStreamSoA& ts, const PreDeclIte
         if (sub & 2u) tag = sub & 4u ? it.extra : it.aux1;
         if (sub & 4u) name = it.aux1;
     } else if (kind == PRE_TYPEDEF) {
-        const uint8_t last = __ldg(kinds + it.end_pos - 1u);
+        const uint8_t last = __ldg(kinds + it.end_pos - 1u); // never an attribute
         if (last == TK_IDENT) { name = it.end_pos - 1u; return; }
         if (last == TK_RBRACK) { // `name[...]`
             uint32_t p = it.start_pos;
@@ -89,15 +101,15 @@ __device__ inline void ao_name_tokens(const TokenStreamSoA& ts, const PreDeclIte
             for (p += 2u; p < it.end_pos && __ldg(kinds + p) != TK_RPAREN; p++) if (__ldg(kinds + p) == TK_IDENT) { name = p; return; }
             return;
         }
-        for (uint32_t p = it.start_pos + 2u; p + 3u < it.end_pos; p++) { // `type name(...)`, `type (name)(...)`
+        for (uint32_t p = it.start_pos + 2u; p + 1u < it.end_pos; p++) { // `type name(...)`, `type (name)(...)`
             if (__ldg(kinds + p) != TK_LPAREN) continue;
             const uint8_t before = __ldg(kinds + p - 2u);
-            if (__ldg(kinds + p + 1u) == TK_IDENT && __ldg(kinds + p + 2u) == TK_RPAREN && __ldg(kinds + p + 3u) == TK_LPAREN) name = p + 1u;
+            if (p + 3u < it.end_pos && __ldg(kinds + p + 1u) == TK_IDENT && __ldg(kinds + p + 2u) == TK_RPAREN && __ldg(kinds + p + 3u) == TK_LPAREN) name = p + 1u;
             else if (__ldg(kinds + p - 1u) == TK_IDENT && before != TK_TYPEDEF && before != TK_EXTENSION && before != TK_CONST && before != TK_VOLATILE && before != TK_STRUCT && before != TK_UNION && before != TK_ENUM) name = p - 1u;
             return;
         }
     } else if (kind == PRE_EXTERN_VAR) {
-        if (it.aux0) { name = it.aux0; return; }
+        if (it.aux0 || (it.meta & PRE_FN_POINTER)) { name = it.aux0 ? it.aux0 : it.aux1; return; }
         int depth = 0;
         for (uint32_t p = it.start_pos; p < it.end_pos; p++) { // the last name outside of brackets
             const uint8_t k = __ldg(kinds + p);
@@ -190,6 +202,7 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                 if (others(0u, [&](uint32_t e, uint32_t) { first &= e > n * 2u; }) && first) flags |= AO_TAG;
             }
             if (kind == PRE_FWD_TAG) flags |= AO_DONE;
+            if (kind == PRE_ASSERT) { queue_assert(r.inits, r.num_inits, r.max_inits, g, it.start_pos + 1u, it.end_pos); flags |= AO_DONE; }
             const uint32_t name = r.names[(size_t)n * 2u + 1u].tok, me = n * 2u + 1u;
             if (name != AO_NONE) {
                 const uint32_t b = ao_bloom_bit(__ldg(ts.d_val + name));
@@ -212,12 +225,13 @@ __global__ __launch_bounds__(32) void k_ao_classify(AoRun r) {
                     // Which one counts: rank 0 has a value, 1 isn't extern, 2 is; then the first
                     auto rank = [](uint32_t w) { return w & AO_VALUE ? 0u : (w & AO_KIND) == PRE_VAR ? 1u : 2u; };
                     uint32_t best = me, best_what = r.names[me].what, values = rank(best_what) == 0u, special = (best_what & AO_SPECIAL) != 0u, externs = kind == PRE_EXTERN_VAR;
-                    bool same = true;
+                    bool same = true, alike = true; // alike: all say it with the same words
                     good = !elsewhere && others(1u, [&](uint32_t e, uint32_t w) {
+                        alike = alike && (w & AO_KIND) == kind && ao_same_tokens(ts, it, r.items[e / 2u]);
                         same &= (w & AO_KIND) == PRE_VAR || (w & AO_KIND) == PRE_EXTERN_VAR;
                         values += rank(w) == 0u; special += (w & AO_SPECIAL) != 0u; externs += (w & AO_KIND) == PRE_EXTERN_VAR;
                         if (rank(w) < rank(best_what) || (rank(w) == rank(best_what) && e < best)) { best = e; best_what = w; }
-                    }) && same && values <= 1u && special == ((best_what & AO_SPECIAL) != 0u) && (rank(best_what) < 2u || externs == 1u);
+                    }) && same && values <= 1u && special == ((best_what & AO_SPECIAL) != 0u) && (rank(best_what) < 2u || externs == 1u || alike);
                     mine = best == me;
                 }
                 if (good && kind == PRE_ENUM) flags |= AO_NAME;
@@ -584,6 +598,7 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
                 if ((defs >> lane & 1u) && d < r.max_structs) {
                     const bool mine = atomicCAS(&env.types[tid].base, 0u, d + 1u) == 0u;
                     r.structs[d] = {tu, tid, it.end_pos, it.aux0, sflags, salign, sub & 1u ? (uint8_t)1 : (uint8_t)0, mine ? (uint8_t)0 : (uint8_t)1, !mine ? (uint8_t)1 : sub & 16u ? STRUCT_WAITS : (uint8_t)0, (uint8_t)align};
+                    if (mine && (sub & 32u)) claim_inner_tags(ts, env, it.end_pos, it.aux0, d);
                     if (mine) { good = true; s.type_id = tid; s.kind = SYM_TYPEDEF; s.is_defined = 1; } else give_up = true;
                 } else if (defs >> lane & 1u) give_up = true;
             }
@@ -594,6 +609,12 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
             if (parse_fast_typedef(ts, env, it.start_pos, it.end_pos, tid, tok)) {
                 if (tok != name) give_up = true;
                 else { good = true; s.type_id = tid; s.kind = SYM_TYPEDEF; s.is_defined = 1; }
+            }
+            int64_t align = 0;
+            if (good && (it.meta & PRE_ALIGNED)) {
+                const TypeRec& t = env.types[tid];
+                good = t.is_complete && t.size && try_eval_simple_int_expr_dev(ts, env, it.aux0, it.aux1, align) && align > 0 && align <= 4096;
+                if (good) s.type_id = tu_align_type(env, tid, (uint32_t)align);
             }
         }
         if (open && kind == PRE_EXTERN_VAR) {
@@ -669,7 +690,7 @@ __global__ __launch_bounds__(32) void k_ao_rest(AoRun r, uint32_t n) {
         bool good = false;
         if (it.meta >> 24 == PRE_ENUM) good = ao_large_enum(r.ts, r.envs[tu], it, info, s_group, lane);
         else {
-            const uint32_t len = it.meta & 1u ? warp_string_length(r.ts, it.aux1 + 1u, it.end_pos, lane) : 0u;
+            const uint32_t len = it.meta & 1u ? warp_string_length(r.ts, it.aux1 + 1u, it.end_pos, lane) : it.meta & 2u ? warp_count_elements(r.ts, it.aux1 + 1u, it.end_pos - 1u, lane) : 0u;
             if (lane == 0) good = declare_var(r.ts, tu, r.envs[tu], it, len, r.inits, r.num_inits, r.max_inits, info.sid);
         }
         __syncwarp();
@@ -695,7 +716,10 @@ __global__ __launch_bounds__(32) void k_ao_finish(AoRun r) {
             const AoItem info = r.info[r.base[chunk] + i];
             const uint32_t kind = it.meta >> 24;
             keep = !(info.flags & AO_DONE);
-            if (keep) {
+            if (!keep && kind == PRE_FUNC && it.extra && (info.flags & AO_NAME)) { // the sections of a file are numbered in order
+                keep = true;
+                it.aux0 = info.sid; it.meta = (uint32_t)PRE_SECTION << 24;
+            } else if (keep) {
                 SymRec none{};
                 none.kind = SYM_TAG; none.type_id = TID_I32;
                 const uint32_t first = info.sid + (info.flags & AO_TAG ? 1u : 0u), n = (info.flags & AO_NAME ? 1u : 0u) + (kind == PRE_ENUM ? info.flags >> 8 : 0u);

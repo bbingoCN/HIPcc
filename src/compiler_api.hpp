@@ -135,12 +135,14 @@ void gpu_release_backend_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
 
-// frontend.hip
+// frontend.hip. The first part, following #include and #if, can run while the second is at work on another batch: see gpu_frontend_use_slot().
+void gpu_start_frontend(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, int slot);
 void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
-    CompileProfile& prof);
+    CompileProfile& prof,
+    bool pass1_done = false); // by gpu_start_frontend()
 
 // backend.hip (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
 
@@ -150,4 +152,5 @@ void gpu_run_frontend(
 struct BackendRun;
 std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
                                               const std::vector<uint32_t>& compile_flags, int slot);
-void gpu_finish_backend(BackendRun& run); // the functions and the object files. For one batch at a time
+// The functions and the object files. For one batch at a time. own_thread: on a thread that stays, for callers that come from several
+void gpu_finish_backend(BackendRun& run, bool own_thread);

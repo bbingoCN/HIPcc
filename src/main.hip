@@ -6,6 +6,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <deque>
+#include <list>
 #include <functional>
 #include <map>
 #include <set>
@@ -65,6 +66,7 @@ struct CliOpts {
     std::function<void(uint32_t, bool)> unit_done; // called with an index and whether its object is written
     bool    may_set_aside = true; // units that need larger tables than the others may be left out
     size_t* set_aside = nullptr;  // gets how many were
+    std::function<void(uint32_t)> unit_aside, unit_again; // called with the index of a unit that was left out, and of one that has to be compiled again through no fault of its own
     std::vector<std::string> inputs;
     std::vector<std::string> link_args; // objects, libraries and linker options, in command line order
     std::vector<std::string> inc_dirs;
@@ -188,7 +190,7 @@ static bool parse_std(const std::string& v, LangOpts& l) {
     return false;
 }
 
-static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
+static bool parse_cli_opts(int argc, char** argv, CliOpts& opt, bool print_warnings = true) {
     std::string lang; // of the files after -x
     std::string c_error; // an option that is only a problem if there is a C file
     // -Wp,-MMD,file and -Xpreprocessor hand over options to the preprocessor, where -MD and -MMD take a file name.
@@ -354,7 +356,7 @@ static bool parse_cli_opts(int argc, char** argv, CliOpts& opt) {
     if (opt.inputs.empty()) opt.warnings.clear(); // they are about compiled code
     else if (!c_error.empty()) { opt.error = c_error; return false; }
     if (opt.warnings_are_errors && !opt.warnings.empty()) { opt.error = opt.warnings[0] + " [-Werror]"; return false; }
-    for (const auto& w : opt.warnings) fprintf(stderr, "hip-cc: warning: %s\n", w.c_str());
+    if (print_warnings) for (const auto& w : opt.warnings) fprintf(stderr, "hip-cc: warning: %s\n", w.c_str());
     if (opt.lang.version < 199901) opt.compile_flags |= CF_IMPLICIT_FUNC;
     if ((opt.compile_flags & CF_KERNEL_MODEL) && opt.lang.pic) opt.compile_flags |= CF_KERNEL_PIC;
     opt.lang.unsigned_char = (opt.compile_flags & CF_UNSIGNED_CHAR) != 0;
@@ -580,12 +582,13 @@ static bool write_text_file(const std::string& path, const std::string& text) {
 // Output files are created before there is anything to write, and an empty or old one would look
 // finished to make. If the run ends early, by an error of the GPU or by a signal, they are removed.
 struct OutputGuard {
-    static inline const std::vector<std::string>* paths = nullptr;
+    static inline OutputGuard* of_process = nullptr;
     static inline std::atomic<bool> stop{false};
-    static inline std::vector<char> finished; // merged commands that have been answered: their objects stay
+    const std::vector<std::string>* paths;
+    std::vector<char> finished; // merged commands that have been answered: their objects stay
     bool done = false;
 
-    static void remove() { // also called from signal handlers
+    void remove() { // also called from signal handlers
         const std::vector<std::string>* p = paths;
         if (!p) return;
         stop = true;
@@ -602,53 +605,76 @@ struct OutputGuard {
         }
         paths = nullptr;
     }
-    OutputGuard(const std::vector<std::string>& outputs, bool one_shot) {
+    OutputGuard(const std::vector<std::string>& outputs, bool one_shot) : paths(&outputs), finished(outputs.size(), 0) {
         stop = false;
-        finished.assign(outputs.size(), 0);
-        paths = &outputs;
+        if (!one_shot) return;
+        of_process = this;
         static std::once_flag once;
-        if (one_shot) std::call_once(once, [] {
-            atexit(remove);
+        std::call_once(once, [] {
+            static auto remove_all = [] { if (of_process) of_process->remove(); };
+            atexit([] { remove_all(); });
             for (int s : {SIGABRT, SIGINT, SIGTERM, SIGHUP}) {
                 struct sigaction sa{};
-                sa.sa_handler = [](int sig) { remove(); ::signal(sig, SIG_DFL); ::raise(sig); };
+                sa.sa_handler = [](int sig) { remove_all(); ::signal(sig, SIG_DFL); ::raise(sig); };
                 ::sigaction(s, &sa, nullptr);
             }
         });
     }
-    ~OutputGuard() { if (!done) remove(); paths = nullptr; }
+    ~OutputGuard() { if (!done) remove(); if (of_process == this) of_process = nullptr; }
 };
 
 // A thread that stays, because its stream on the GPU and the stack of that are slow to make.
 struct StandingThread {
     std::mutex m;
     std::condition_variable cv;
-    std::function<void()> job;
+    std::deque<std::function<void()>> jobs;
     StandingThread() {
         std::thread([this] {
             while (true) {
                 std::function<void()> f;
                 {
                     std::unique_lock<std::mutex> lk(m);
-                    cv.wait(lk, [&] { return (bool)job; });
-                    f = std::move(job);
-                    job = nullptr;
+                    cv.wait(lk, [&] { return !jobs.empty(); });
+                    f = std::move(jobs.front());
+                    jobs.pop_front();
                 }
                 f();
             }
         }).detach();
     }
-    void run(std::function<void()> f) { // the last job has to have ended
+    void run(std::function<void()> f) { // after those before it
         std::lock_guard<std::mutex> lk(m);
-        job = std::move(f);
+        jobs.push_back(std::move(f));
         cv.notify_one();
     }
 };
 // Never deleted: they may still wait when the process ends
+static StandingThread& pass1_thread() { static StandingThread* t = new StandingThread; return *t; }
 static StandingThread& front_thread() { static StandingThread* t = new StandingThread; return *t; }
 static StandingThread& decl_thread()  { static StandingThread* t = new StandingThread; return *t; }
 
-static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector<std::pair<std::string, int32_t>>& extra) {
+// The batches in work, see `overlap` in run_compile_once(): how many have been through each part
+struct Pipeline {
+    std::mutex m;
+    std::condition_variable cv;
+    uint32_t pass1_done = 0, front_done = 0, decl_done = 0, back_done = 0;
+};
+// The daemon starts a run when the front end is done with the run before it, which may still have batches in the back end. So the
+// parts of the GPU that one run doesn't need any more go on with the next. Their batches are counted on, and each run has a thread.
+struct RunLink {
+    Pipeline& pipe;
+    uint32_t  first_batch = 0;     // the number of this run's first batch
+    bool      alone = true;        // no other run is in work
+    std::function<void(const std::function<void()>&)> on_gpu;   // does something that uses the GPU, on the thread of the daemon
+    std::function<bool(const std::function<void()>&)> in_front; // the same with the front end; false if that belongs to the next run
+    std::function<void(uint32_t)> front_ended;                  // called with the number of batches
+    std::function<void()> wait_for_last;                        // until the run before this one has ended
+};
+
+static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector<std::pair<std::string, int32_t>>& extra, RunLink* link = nullptr) {
+    Pipeline own_pipeline;
+    Pipeline& pipeline = link ? link->pipe : own_pipeline;
+    auto on_gpu = [&](const std::function<void()>& f) { if (link) link->on_gpu(f); else f(); };
     int out_dir_fd = -1;
     if (!opt.out_dir.empty() && opt.emit_archive.empty()) {
         out_dir_fd = ::open(opt.out_dir.c_str(), O_RDONLY | O_DIRECTORY | O_CLOEXEC);
@@ -691,7 +717,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     vfs_b.prefix_maps = opt.prefix_maps;
     for (const UnitOpts& u : opt.units) vfs_b.units.push_back(u.vfs);
     const bool units = !opt.units.empty();
-    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar});
+    const bool mixed_chars = std::any_of(opt.units.begin(), opt.units.end(), [&](const UnitOpts& u) { return ((u.compile_flags & CF_UNSIGNED_CHAR) != 0) != opt.lang.unsigned_char; });
+    on_gpu([&] { gpu_frontend_set_options({opt.lang.unsigned_char, mixed_chars, opt.lang.assembler, opt.lang.short_wchar}); });
     GpuVfs vfs{};
 
     // The daemon keeps the headers of a command for the next one like it. Merged commands never come twice.
@@ -773,11 +800,13 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
 
         // Phase 0B: Single-Slab Bulk H2D Upload
-        if (daemon) {
-            gpu_frontend_invalidate_pp_cache();
-            if (!units) have_tracking = vfs_b.collect_tracking(tracked_files, tracked_dirs);
-        }
-        vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        on_gpu([&] {
+            if (daemon) {
+                gpu_frontend_invalidate_pp_cache();
+                if (!units) have_tracking = vfs_b.collect_tracking(tracked_files, tracked_dirs);
+            }
+            vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
+        });
         if (daemon && have_tracking) {
             daemon->vfs_snap.req_key           = req_key;
             daemon->vfs_snap.tracked_files     = std::move(tracked_files);
@@ -823,6 +852,14 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             wave_order[w * opt.batch_size + w_fill[w]++] = sorted_idx[r];
         }
     }
+
+    // Batch w has the files at [batch_start[w], batch_start[w + 1]) in this order. Those whose `char` is the other way go last, in batches of their own.
+    std::vector<uint32_t> batch_start;
+    auto unsigned_char = [&](uint32_t pos) { return units ? (opt.units[wave_order[pos]].compile_flags & CF_UNSIGNED_CHAR) != 0 : opt.lang.unsigned_char; };
+    if (mixed_chars) std::stable_partition(wave_order.begin(), wave_order.end(), [&](uint32_t i) { return ((opt.units[i].compile_flags & CF_UNSIGNED_CHAR) != 0) == opt.lang.unsigned_char; });
+    for (uint32_t pos = 0; pos < total_tus; pos++) if (pos == 0 || pos - batch_start.back() == opt.batch_size || unsigned_char(pos) != unsigned_char(pos - 1u)) batch_start.push_back(pos);
+    num_waves = (uint32_t)batch_start.size();
+    batch_start.push_back(total_tus);
 
     // Precompute wave-ordered output paths & basenames (using original `orig_idx` for duplicate stems!)
     std::vector<std::string> all_out_paths(total_tus);
@@ -977,8 +1014,8 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     double async_wait_ms = 0.0;
 
     TuDesc* d_tus = nullptr;
-    if (daemon) d_tus = daemon->ensure_d_tus((size_t)opt.batch_size * 3u);
-    else HIP_CHECK(gpu_malloc(&d_tus, sizeof(TuDesc) * opt.batch_size * 3u));
+    if (daemon) on_gpu([&] { d_tus = daemon->ensure_d_tus((size_t)opt.batch_size * 4u); });
+    else HIP_CHECK(gpu_malloc(&d_tus, sizeof(TuDesc) * opt.batch_size * 4u));
 
     TokenStreamSoA local_ts[3] = {};
     TokenStreamSoA* const ts = daemon ? daemon->ts : local_ts;
@@ -1012,9 +1049,9 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     auto vfs_file_name = [&](int32_t f) { load_names(); const uint64_t n = h_files[(size_t)f].path_hash; return std::string(h_paths.data() + (n >> 32) + (uint32_t)n + 1); }; // see HostVfsBuilder::prefix_maps
     auto vfs_file_dir  = [&](int32_t f) { load_names(); return h_files[(size_t)f].include_dir_id; };
 
-    // Three batches are worked on at a time: one is in the front end (preprocessor, lexer), one in the first half of the back end
-    // (declarations) and one in the second (functions), each in a thread with a stream of its own. Much of all three is waiting for
-    // a few slow workers, which leave most of the GPU to the others.
+    // Four batches are worked on at a time: one in each of the two halves of the front end (the #includes; macros and the lexer) and of
+    // the back end (declarations; functions), each in a thread with a stream of its own. Much of all four is waiting for a few slow
+    // workers, which leave most of the GPU to the others.
     struct Batch {
         std::vector<uint32_t> members; // positions in wave_order of the files that have no error so far. A file with one is left out and the others are compiled again without it.
         std::vector<uint32_t> dropped;
@@ -1022,6 +1059,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         std::string    messages;
         int            failed = 0;
         bool           more_headers = false;
+        std::vector<TuDesc> tus;
         double         upload_ms = 0.0, front_ms = 0.0, decl_ms = 0.0;
         CompiledObjResult obj;
         std::shared_ptr<BackendRun> run;
@@ -1035,29 +1073,38 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             members.resize(n);
         }
     };
-    static constexpr uint32_t BATCHES = 3u;
+    static constexpr uint32_t BATCHES = 4u, TEXTS = 3u; // the first half of the front end has no text yet
     Batch batches[BATCHES];
-    const bool overlap = num_waves > 1 && !opt.preprocess && !opt.deps_only;
+    const bool overlap = (num_waves > 1 || link) && !opt.preprocess && !opt.deps_only;
+    const uint32_t w_begin = link ? link->first_batch : 0u, w_end = w_begin + num_waves; // the numbers of the batches
     auto tus_of  = [&](int slot) { return d_tus + (size_t)slot * opt.batch_size; };
-    auto front = [&](Batch& b, int slot) {
+    auto start_front = [&](Batch& b, uint32_t w) {
+        b.tus.assign(b.members.size(), TuDesc{});
+        for (uint32_t i = 0; i < b.tus.size(); i++) {
+            b.tus[i].tu_id = i;
+            b.tus[i].vfs_file_id = all_tu_fids[wave_order[b.members[i]]];
+        }
+        TuDesc* const d = tus_of(w % BATCHES);
+        HIP_CHECK(hipMemcpy(d, b.tus.data(), sizeof(TuDesc) * b.tus.size(), hipMemcpyHostToDevice));
+        if (!opt.preprocess && !opt.deps_only) gpu_start_frontend(vfs, d, (uint32_t)b.tus.size(), (int)(w & 1u));
+    };
+    auto front = [&](Batch& b, uint32_t w, bool started = false) {
+        TuDesc* const d_b = tus_of(w % BATCHES);
+        TokenStreamSoA& text = ts[w % TEXTS];
         while (!b.members.empty()) {
         const uint32_t w_count = (uint32_t)b.members.size();
         const auto t0 = std::chrono::high_resolution_clock::now();
-        std::vector<TuDesc> h_tus(w_count);
-        for (uint32_t i = 0; i < w_count; i++) {
-            uint32_t orig_idx = wave_order[b.members[i]];
-            memset(&h_tus[i], 0, sizeof(TuDesc));
-            h_tus[i].tu_id = i;
-            h_tus[i].vfs_file_id = all_tu_fids[orig_idx];
-        }
-        HIP_CHECK(hipMemcpy(tus_of(slot), h_tus.data(), sizeof(TuDesc) * w_count, hipMemcpyHostToDevice));
+        if (!started) start_front(b, w);
+        started = false; // the next time, some of the files are left out
+        const std::vector<TuDesc>& h_tus = b.tus;
         const auto t1 = std::chrono::high_resolution_clock::now();
 
         b.prof = {};
         std::vector<std::string> pp_text;
-        gpu_frontend_use_slot(slot);
-        if (opt.preprocess || opt.deps_only) gpu_run_preprocess_only(vfs, tus_of(slot), w_count, ts[slot], opt.no_markers, opt.dump_macros, pp_text);
-        else gpu_run_frontend(vfs, tus_of(slot), w_count, ts[slot], b.prof);
+        gpu_frontend_use_slot((int)(w % TEXTS), (int)(w & 1u));
+        gpu_frontend_batch_chars(unsigned_char(b.members[0]));
+        if (opt.preprocess || opt.deps_only) gpu_run_preprocess_only(vfs, d_b, w_count, text, opt.no_markers, opt.dump_macros, pp_text);
+        else gpu_run_frontend(vfs, d_b, w_count, text, b.prof, true);
         const auto t2 = std::chrono::high_resolution_clock::now();
         b.upload_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         b.front_ms  = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1090,10 +1137,12 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
 
         if (opt.deps || units) {
             const auto inc = gpu_frontend_included_files(w_count);
-            for (uint32_t i = 0; i < w_count; i++) {
+            load_names();
+            std::atomic<int> not_written{0};
+            global_vfs_pool().parallel_for(w_count, [&](size_t i) {
                 std::vector<std::string> names;
                 const UnitOpts* unit = units ? &opt.units[wave_order[b.members[i]]] : nullptr;
-                if (unit && !unit->deps) continue;
+                if (unit && !unit->deps) return;
                 if (unit) names.push_back(opt.inputs[wave_order[b.members[i]]]);
                 for (int32_t f : inc[i]) {
                     const int32_t dir = vfs_file_dir(f);
@@ -1106,8 +1155,9 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
                 std::string obj = all_out_paths[b.members[i]], dep = unit ? unit->dep_file : opt.dep_file;
                 if (opt.deps_only) obj = fast_stem(opt.inputs[wave_order[b.members[i]]]) + ".o";
                 if (dep.empty()) dep = opt.deps_only ? (opt.out_file.empty() ? "-" : opt.out_file) : (has_suffix(obj, ".o") ? obj.substr(0, obj.size() - 2) : obj) + ".d";
-                if (!write_text_file(dep, unit ? make_rule(unit->dep_targets, unit->deps_phony, obj, names) : make_rule(opt.dep_targets, opt.deps_phony, obj, names))) b.failed++;
-            }
+                if (!write_text_file(dep, unit ? make_rule(unit->dep_targets, unit->deps_phony, obj, names) : make_rule(opt.dep_targets, opt.deps_phony, obj, names))) not_written++;
+            }, units ? 8 : SIZE_MAX); // in order if several files can have the same output
+            b.failed += not_written;
         }
         if (opt.preprocess || opt.deps_only) {
             for (uint32_t i = 0; i < pp_text.size(); i++) {
@@ -1120,12 +1170,13 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
 
     };
 
-    std::mutex              m_batches;
-    std::condition_variable cv_batches;
-    uint32_t front_done = 0, decl_done = 0, back_done = 0; // how many batches have been through each part
-    bool     stop = false, front_runs = false, decl_runs = false;
+    std::mutex&              m_batches  = pipeline.m;
+    std::condition_variable& cv_batches = pipeline.cv;
+    uint32_t &pass1_done = pipeline.pass1_done, &front_done = pipeline.front_done, &decl_done = pipeline.decl_done, &back_done = pipeline.back_done;
+    if (!link || link->alone) pass1_done = front_done = decl_done = back_done = w_begin;
+    bool     stop = false, pass1_runs = false, front_runs = false, decl_runs = false;
     auto start_back = [&](Batch& b, uint32_t w) {
-        const int slot = (int)(w % BATCHES), half = (int)(w & 1u);
+        const int half = (int)(w & 1u);
         const auto t0 = std::chrono::high_resolution_clock::now();
         b.obj = CompiledObjResult{};
         b.obj.may_set_aside = units && opt.may_set_aside && b.members.size() > 1;
@@ -1142,39 +1193,57 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
         std::vector<uint32_t> flags;
         for (uint32_t m : b.members) flags.push_back(units ? opt.units[wave_order[m]].compile_flags : opt.compile_flags);
-        b.run = gpu_start_backend(ts[slot], tus_of(slot), (uint32_t)b.members.size(), b.prof, b.obj, flags, half);
+        b.run = gpu_start_backend(ts[w % TEXTS], tus_of(w % BATCHES), (uint32_t)b.members.size(), b.prof, b.obj, flags, half);
         b.decl_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     };
     auto first_members = [&](uint32_t w) {
         Batch& b = batches[w % BATCHES];
         b = Batch{};
-        const uint32_t start = w * opt.batch_size, count = std::min(opt.batch_size, total_tus - start);
-        for (uint32_t i = 0; i < count; i++) b.members.push_back(start + i);
+        for (uint32_t i = batch_start[w - w_begin]; i < batch_start[w - w_begin + 1u]; i++) b.members.push_back(i);
     };
     if (overlap) {
-        front_runs = true;
-        front_thread().run([&] {
-            for (uint32_t w = 0; w < num_waves; w++) {
+        pass1_runs = true;
+        pass1_thread().run([&] {
+            for (uint32_t w = w_begin; w < w_end; w++) {
                 {
                     std::unique_lock<std::mutex> lk(m_batches);
-                    cv_batches.wait(lk, [&] { return stop || w < back_done + BATCHES; });
+                    cv_batches.wait(lk, [&] { return stop || (w < front_done + 2u && w < back_done + BATCHES); });
                     if (stop) break;
                 }
                 first_members(w);
-                front(batches[w % BATCHES], (int)(w % BATCHES));
+                start_front(batches[w % BATCHES], w);
+                std::lock_guard<std::mutex> lk(m_batches);
+                pass1_done = w + 1u;
+                cv_batches.notify_all();
+            }
+            std::lock_guard<std::mutex> lk(m_batches);
+            pass1_runs = false;
+            cv_batches.notify_all();
+        });
+        front_runs = true;
+        front_thread().run([&] {
+            bool all = true;
+            for (uint32_t w = w_begin; w < w_end; w++) {
+                {
+                    std::unique_lock<std::mutex> lk(m_batches);
+                    cv_batches.wait(lk, [&] { return stop || (w < pass1_done && w < back_done + TEXTS); });
+                    if (stop) { all = false; break; }
+                }
+                front(batches[w % BATCHES], w, true);
                 HIP_CHECK(hipStreamSynchronize(nullptr));
                 std::lock_guard<std::mutex> lk(m_batches);
                 front_done = w + 1u;
                 cv_batches.notify_all();
-                if (batches[w % BATCHES].more_headers) break;
+                if (batches[w % BATCHES].more_headers) { all = false; break; }
             }
+            if (link && all) link->front_ended(num_waves);
             std::lock_guard<std::mutex> lk(m_batches);
             front_runs = false;
             cv_batches.notify_all();
         });
         decl_runs = true;
         decl_thread().run([&] {
-            for (uint32_t w = 0; w < num_waves; w++) {
+            for (uint32_t w = w_begin; w < w_end; w++) {
                 {
                     std::unique_lock<std::mutex> lk(m_batches);
                     cv_batches.wait(lk, [&] { return stop || (w < front_done && w < back_done + 2u); });
@@ -1196,42 +1265,49 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         std::unique_lock<std::mutex> lk(m_batches);
         stop = true;
         cv_batches.notify_all();
-        cv_batches.wait(lk, [&] { return !front_runs && !decl_runs; });
+        cv_batches.wait(lk, [&] { return !pass1_runs && !front_runs && !decl_runs; });
     };
     bool do_trace = (getenv("HIP_CC_TRACE") != nullptr);
-    for (uint32_t w = 0; w < num_waves; w++) {
-        const int slot = (int)(w % BATCHES);
+    if (link) link->wait_for_last(); // its last batches are before these, and use the same buffers for the objects
+    for (uint32_t w = w_begin; w < w_end; w++) {
         if (overlap) {
             std::unique_lock<std::mutex> lk(m_batches);
             cv_batches.wait(lk, [&] { return decl_done > w; });
         } else {
             first_members(w);
-            front(batches[slot], slot);
+            front(batches[w % BATCHES], w);
         }
-        Batch& b = batches[slot];
+        Batch& b = batches[w % BATCHES];
         fputs(b.messages.c_str(), stderr);
         b.messages.clear();
         const auto tw_s2 = std::chrono::high_resolution_clock::now();
         while (!b.more_headers && !b.members.empty() && !opt.preprocess && !opt.deps_only) {
             if (!b.run) start_back(b, w);
-            gpu_finish_backend(*b.run);
+            gpu_finish_backend(*b.run, daemon != nullptr);
             b.run = nullptr;
             if (b.obj.error.empty()) break;
             if (overlap) { // the front end, which knows where the place is, has gone on: it does this batch again once it is done with the next ones
-                {
-                    std::unique_lock<std::mutex> lk(m_batches);
-                    cv_batches.wait(lk, [&] { return !front_runs || front_done >= std::min(w + BATCHES, num_waves); });
-                }
-                front(b, slot);
-                if (b.more_headers) break;
+                std::unique_lock<std::mutex> lk(m_batches);
+                cv_batches.wait(lk, [&] { return (!front_runs || front_done >= std::min(w + TEXTS, w_end)) && (!pass1_runs || pass1_done >= std::min(w + BATCHES, w_end)); });
             }
             const uint32_t bad_tu = b.obj.error_tu;
-            const std::string at = b.obj.error_off != UINT32_MAX ? gpu_frontend_location(vfs, bad_tu, b.obj.error_off) : "";
-            fprintf(stderr, "%s: error: %s: %s\n", at.empty() ? "hip-cc" : at.c_str(), all_rel_names[b.members[bad_tu]].c_str(), b.obj.error.c_str());
-            std::vector<bool> bad_obj(b.members.size(), false);
-            bad_obj[bad_tu] = true;
-            b.drop(bad_obj);
-            front(b, slot);
+            auto without_bad_one = [&] {
+                if (overlap) front(b, w);
+                if (b.more_headers) return;
+                const std::string at = b.obj.error_off != UINT32_MAX ? gpu_frontend_location(vfs, bad_tu, b.obj.error_off) : "";
+                fprintf(stderr, "%s: error: %s: %s\n", at.empty() ? "hip-cc" : at.c_str(), all_rel_names[b.members[bad_tu]].c_str(), b.obj.error.c_str());
+                std::vector<bool> bad_obj(b.members.size(), false);
+                bad_obj[bad_tu] = true;
+                b.drop(bad_obj);
+                front(b, w);
+            };
+            if (!link) without_bad_one();
+            else if (!link->in_front(without_bad_one)) { // another run has the front end by now
+                if (getenv("HIP_CC_TRACE") || getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %s: %s\n", all_rel_names[b.members[bad_tu]].c_str(), b.obj.error.c_str());
+                for (uint32_t i = 0; i < b.members.size(); i++) if (i != bad_tu) opt.unit_again(wave_order[b.members[i]]);
+                b.members.clear();
+                b.obj = CompiledObjResult{};
+            }
         }
         Batch batch = std::move(b);
         CompiledObjResult obj_out = std::move(batch.obj);
@@ -1239,6 +1315,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         const uint32_t w_count = (uint32_t)members.size();
         CompileProfile& wp = batch.prof;
         if (opt.set_aside) *opt.set_aside += obj_out.set_aside.size();
+        if (opt.unit_aside) for (uint32_t i : obj_out.set_aside) opt.unit_aside(wave_order[members[i]]);
         failed += batch.failed;
         dropped.insert(dropped.end(), batch.dropped.begin(), batch.dropped.end());
         if (batch.more_headers) {
@@ -1284,11 +1361,11 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         bool wave_precreated = precreator.wait_wave(w);
         OutputSink sink;
         sink.dir_fd = (opt.inputs.size() == 1 && !opt.out_file.empty()) || units ? -1 : out_dir_fd;
-        auto report_units = [&opt, ids = [&] { std::vector<std::pair<uint32_t, uint32_t>> v; if (units) for (uint32_t m : members) v.push_back({m, wave_order[m]}); return v; }(), aside = obj_out.set_aside](bool written) {
+        auto report_units = [&opt, &output_guard, ids = [&] { std::vector<std::pair<uint32_t, uint32_t>> v; if (units) for (uint32_t m : members) v.push_back({m, wave_order[m]}); return v; }(), aside = obj_out.set_aside](bool written) {
             for (uint32_t i = 0; i < ids.size(); i++) {
                 const auto [output, id] = ids[i];
                 const bool ok = written && std::find(aside.begin(), aside.end(), i) == aside.end();
-                if (ok) OutputGuard::finished[output] = 1;
+                if (ok) output_guard.finished[output] = 1;
                 opt.unit_done(id, ok);
             }
         };
@@ -1654,6 +1731,8 @@ static bool is_kernel(const CliOpts& o) {
 // The macros that the options define, without those of -D. There are few different sets.
 static const Predefines& predefined(const CliOpts& o) {
     static std::map<std::vector<long>, Predefines> known;
+    static std::mutex m;
+    std::lock_guard<std::mutex> lk(m);
     const LangOpts& l = o.lang;
     const auto [it, is_new] = known.try_emplace({l.version, l.strict, l.freestanding, l.trigraphs, l.unsigned_char, l.short_wchar, l.m32, l.assembler, l.pic, l.pie, is_kernel(o)});
     if (is_new) {
@@ -1721,7 +1800,11 @@ static bool assemble(const std::string& text, const std::string& path, const Cli
 
 // Compiles files with different -I directories, macro values and outputs as one batch, and answers the requests
 // whose file compiled without a message. .S files are only preprocessed by the GPU; the processor assembles them.
-static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemon) {
+// link: for a run that others can follow, see RunLink. Then `aside` gets the files that need larger tables than the others, and is for a
+// run of its own with `large`; `again` gets those that have to be compiled again although nothing is wrong with them.
+struct UnitJob { std::vector<DaemonRequest*> reqs; bool large = false; };
+static int run_units(const UnitJob& job, DaemonState& daemon, RunLink* link, std::vector<DaemonRequest*>* aside, std::vector<DaemonRequest*>* repeat) {
+    const std::vector<DaemonRequest*>& reqs = job.reqs;
     CliOpts all = *reqs[0]->opt; // split_units() put the kind that most are of first
     const bool assembly = !all.asm_inputs.empty();
     all.inputs.clear();
@@ -1753,7 +1836,7 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
     std::vector<std::pair<std::string, int32_t>> extra;
     int rc = RC_MORE_HEADERS;
     bool again = false; // the files that were set aside because they need larger tables are left: together they are faster than one after the other
-    while ((rc == RC_MORE_HEADERS || again) && left.size() > (assembly ? 0u : 1u)) {
+    while ((rc == RC_MORE_HEADERS || again) && left.size() > (assembly || link ? 0u : 1u)) {
         std::vector<std::string> text(left.size());
         CliOpts o = all;
         for (const DaemonRequest* r : left) {
@@ -1775,7 +1858,11 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             o.inputs.push_back(assembly ? c.asm_inputs[0].first : c.inputs[0]);
             o.units.push_back(std::move(u));
         }
-        o.may_set_aside = !again;
+        o.may_set_aside = !again && !job.large;
+        if (link) {
+            o.unit_aside = [&](uint32_t i) { aside->push_back(left[i]); };
+            o.unit_again = [&](uint32_t i) { repeat->push_back(left[i]); };
+        }
         size_t set_aside = 0;
         o.set_aside = &set_aside;
         if (assembly) o.asm_text = &text;
@@ -1785,14 +1872,15 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             for (const UnitOpts& u : o.units) fprintf(stderr, " %s", u.out_file.c_str());
             fprintf(stderr, "\n");
         }
-        rc = run_compile_once(o, &daemon, extra);
+        rc = run_compile_once(o, &daemon, extra, link);
+        if (link) link->alone = true; // if this has to be done again, the run before has ended
         if (assembly && rc != RC_MORE_HEADERS) global_vfs_pool().parallel_for(left.size(), [&](size_t i) {
             std::vector<std::string> messages;
             const CliOpts& c = *left[i]->opt;
             if (!text[i].empty() && assemble(text[i], c.asm_inputs[0].first, c, c.out_file, messages) && messages.empty()) left[i]->answer(0, "", "");
         }, 1);
         left.erase(std::remove_if(left.begin(), left.end(), [](const DaemonRequest* r) { return r->fd < 0; }), left.end());
-        again = rc != RC_MORE_HEADERS && rc != RC_NOT_ALIKE && !again && set_aside > 1u;
+        again = !link && rc != RC_MORE_HEADERS && rc != RC_NOT_ALIKE && !again && set_aside > 1u;
     }
     return rc;
 }
@@ -1861,7 +1949,7 @@ static int run_daemon_server(const std::string& sock_path) {
             std::lock_guard<std::mutex> g(mtx);
             if (ok && r->cmd == DCMD_STOP) stopping = true;
             if (ok) queue.push_back(std::move(r)); else ::close(cfd);
-            arrived.notify_one();
+            arrived.notify_all();
         }
     }).detach();
 
@@ -1895,6 +1983,139 @@ static int run_daemon_server(const std::string& sock_path) {
         t = now;
         return ms;
     };
+    // Sorts requests into groups that can be compiled together.
+    auto group = [&](const std::vector<DaemonRequest*>& reqs, std::deque<UnitJob>& jobs) {
+        std::map<std::string, std::vector<DaemonRequest*>> groups;
+        for (DaemonRequest* r : reqs) if (const std::string key = merge_key(*r, daemon.exact_macros); !key.empty()) groups[key].push_back(r);
+        while (!groups.empty()) {
+            std::vector<DaemonRequest*> alike = std::move(groups.begin()->second);
+            const std::string key = groups.begin()->first;
+            groups.erase(groups.begin());
+            if (std::vector<DaemonRequest*> others = split_units(alike); !others.empty()) groups[key + "+"] = std::move(others);
+            jobs.push_back({std::move(alike)});
+        }
+        std::stable_sort(jobs.begin(), jobs.end(), [](const UnitJob& a, const UnitJob& b) { return a.reqs.size() > b.reqs.size(); });
+    };
+    // Reads the options of requests and sorts these into groups. Those with a mistake or a warning about them are left: they are compiled alone, which shows it.
+    auto read_and_group = [&](std::vector<DaemonRequest*> reqs, std::deque<UnitJob>& jobs) {
+        global_vfs_pool().parallel_for(reqs.size(), [&](size_t i) {
+            std::vector<char*> argv;
+            for (auto& a : reqs[i]->args) argv.push_back(&a[0]);
+            CliOpts opt;
+            if (parse_cli_opts((int)argv.size(), argv.data(), opt, false) && opt.warnings.empty()) reqs[i]->opt = std::make_unique<CliOpts>(std::move(opt));
+        }, 16);
+        reqs.erase(std::remove_if(reqs.begin(), reqs.end(), [](const DaemonRequest* r) { return !r->opt; }), reqs.end());
+        group(reqs, jobs);
+    };
+    auto same_place = [](const DaemonRequest& a, const DaemonRequest& b) { return a.cwd == b.cwd && a.envs == b.envs; };
+    // Compiles `jobs`, and whatever else comes in the meantime and can be compiled in the same place, as runs that follow each other without
+    // a gap, see RunLink. All but the assembly files and those of other places. Called in this place. `work` owns the requests.
+    auto run_chain = [&](std::deque<UnitJob>& jobs, std::vector<std::unique_ptr<DaemonRequest>>& work) {
+        struct Run {
+            UnitJob job;
+            RunLink link;
+            std::thread thread;
+            bool front_ended = false, ended = false, has_next = false, seen = false;
+            uint32_t batches = 0;
+            int rc = 0;
+            std::vector<DaemonRequest*> aside, again;
+        };
+        struct Task { const std::function<void()>* f; bool done = false; };
+        auto since = [t = std::chrono::steady_clock::now()] { return std::chrono::duration<double, std::milli>(std::chrono::steady_clock::now() - t).count(); };
+        const DaemonRequest& first = *jobs[0].reqs[0];
+        Pipeline pipe;
+        std::list<Run> runs;
+        std::deque<Task*> tasks; // for this thread, from those of the runs
+        auto here = [&](const UnitJob& j) { return !j.reqs[0]->is_assembly() && same_place(*j.reqs[0], first); };
+        auto start = [&](UnitJob job) { // with the lock
+            if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms: run %zu with %zu files%s\n", since(), runs.size(), job.reqs.size(), job.large ? ", large tables" : "");
+            Run* const last = runs.empty() ? nullptr : &runs.back();
+            runs.push_back({std::move(job), {pipe}});
+            Run& r = runs.back();
+            if (last) { last->has_next = true; r.link.first_batch = last->link.first_batch + last->batches; }
+            r.link.alone  = std::all_of(runs.begin(), std::prev(runs.end()), [](const Run& o) { return o.ended; }); // the last one may have ended early, and not those before
+            r.link.on_gpu = [&](const std::function<void()>& f) {
+                Task t{&f};
+                std::unique_lock<std::mutex> lk(mtx);
+                tasks.push_back(&t);
+                arrived.notify_all();
+                arrived.wait(lk, [&] { return t.done; });
+            };
+            r.link.in_front = [&](const std::function<void()>& f) {
+                bool ours = false;
+                r.link.on_gpu([&] { ours = !r.has_next; if (ours) f(); });
+                return ours;
+            };
+            r.link.front_ended = [&](uint32_t n) {
+                std::lock_guard<std::mutex> lk(mtx);
+                r.batches = n; r.front_ended = true;
+                arrived.notify_all();
+            };
+            r.link.wait_for_last = [&] {
+                std::unique_lock<std::mutex> lk(mtx);
+                arrived.wait(lk, [&] { for (const Run& o : runs) { if (&o == &r) break; if (!o.ended) return false; } return true; });
+            };
+            r.thread = std::thread([&] {
+                const int rc = run_units(r.job, daemon, &r.link, &r.aside, &r.again);
+                std::lock_guard<std::mutex> lk(mtx);
+                r.rc = rc; r.ended = true;
+                arrived.notify_all();
+            });
+        };
+        std::unique_lock<std::mutex> lk(mtx);
+        while (true) {
+            if (!tasks.empty()) {
+                Task* const t = tasks.front();
+                tasks.pop_front();
+                lk.unlock();
+                (*t->f)();
+                HIP_CHECK(hipStreamSynchronize(nullptr)); // others go on with it
+                lk.lock();
+                t->done = true;
+                arrived.notify_all();
+                continue;
+            }
+            for (Run& r : runs) if (r.ended && !r.seen) {
+                r.seen = true;
+                if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "[DAEMON] %.0f ms: a run of %zu files has ended with %d; %zu need larger tables, %zu again\n", since(), r.job.reqs.size(), r.rc, r.aside.size(), r.again.size());
+                if (r.rc == RC_NOT_ALIKE) group(r.job.reqs, jobs);
+                if (!r.aside.empty()) jobs.push_back({std::move(r.aside), true});
+                if (!r.again.empty()) jobs.push_back({std::move(r.again)});
+            }
+            const bool idle = runs.empty() || runs.back().ended;
+            if (idle || runs.back().front_ended) {
+                if (const auto j = std::find_if(jobs.begin(), jobs.end(), here); j != jobs.end()) {
+                    UnitJob job = std::move(*j);
+                    jobs.erase(j);
+                    start(std::move(job));
+                    continue;
+                }
+                auto fits = [&](const std::unique_ptr<DaemonRequest>& r) { return r->cmd == DCMD_COMPILE && r->may_merge() && !r->is_assembly() && same_place(*r, first); };
+                const size_t n = stopping ? 0u : (size_t)std::count_if(queue.begin(), queue.end(), fits), full = daemon.units();
+                if (n) {
+                    if (n < full && !idle) { // while the back end has something to do, more can come
+                        const size_t before = queue.size();
+                        arrived.wait_for(lk, std::chrono::milliseconds(10), [&] { return !tasks.empty() || queue.size() >= before + full - n; });
+                        if (!tasks.empty() || queue.size() > before) continue;
+                    }
+                    std::vector<DaemonRequest*> fresh;
+                    const size_t take = n >= full ? n / full * full : n;
+                    for (auto& r : queue) if (fresh.size() < take && fits(r)) { fresh.push_back(r.get()); work.push_back(std::move(r)); }
+                    queue.erase(std::remove(queue.begin(), queue.end(), nullptr), queue.end());
+                    lk.unlock();
+                    read_and_group(std::move(fresh), jobs);
+                    lk.lock();
+                    continue;
+                }
+                if (std::all_of(runs.begin(), runs.end(), [](const Run& r) { return r.ended; })) break;
+            }
+            arrived.wait(lk);
+        }
+        lk.unlock();
+        for (Run& r : runs) r.thread.join();
+        return 0;
+    };
+
     while (true) {
         std::vector<std::unique_ptr<DaemonRequest>> work;
         bool stop;
@@ -1908,42 +2129,39 @@ static int run_daemon_server(const std::string& sock_path) {
                 arrived.wait(g, [&] { return !queue.empty(); });
             }
             // `make -j` starts many commands at once. As long as more keep coming, it pays to wait for them, until the GPU has enough to do.
-            const size_t enough = daemon.units() * 2u;
+            const size_t enough = daemon.units();
             for (size_t seen = 0; queue.size() > seen && !stopping && queue.size() < enough && queue.back()->may_merge(); ) {
                 const auto quiet = std::chrono::milliseconds(seen == 0 && queue.size() == 1 ? 2 : 25);
                 seen = queue.size();
                 arrived.wait_for(g, quiet, [&] { return queue.size() > seen + 64u || stopping; });
             }
-            while (!queue.empty()) { work.push_back(std::move(queue.front())); queue.pop_front(); }
+            // More are probably on their way then, and a batch that isn't full takes almost as long as one that is: the rest waits for them.
+            const size_t take = queue.size() >= enough && !stopping ? queue.size() / daemon.units() * daemon.units() : queue.size();
+            while (work.size() < take) { work.push_back(std::move(queue.front())); queue.pop_front(); }
             stop = stopping;
         }
         const double wait_ms = lap();
         std::string out_s, err_s;
         // Merge what can be merged. What fails there is done again below, on its own.
-        std::map<std::string, std::vector<DaemonRequest*>> groups;
-        auto add_to_group = [&](DaemonRequest* r) { if (const std::string key = merge_key(*r, daemon.exact_macros); !key.empty()) groups[key].push_back(r); };
-        for (auto& r : work) {
-            if (r->cmd != DCMD_COMPILE || !r->may_merge()) continue;
-            run_for(*r, [&] {
-                std::vector<char*> argv;
-                for (auto& a : r->args) argv.push_back(&a[0]);
-                CliOpts opt;
-                if (parse_cli_opts((int)argv.size(), argv.data(), opt)) r->opt = std::make_unique<CliOpts>(std::move(opt));
-                return 0;
-            }, out_s, err_s);
-            if (r->opt && out_s.empty() && err_s.empty()) add_to_group(r.get());
-        }
+        std::deque<UnitJob> jobs;
+        std::vector<DaemonRequest*> mergeable;
+        for (auto& r : work) if (r->cmd == DCMD_COMPILE && r->may_merge()) mergeable.push_back(r.get());
+        read_and_group(std::move(mergeable), jobs);
         const double parse_ms = lap();
         size_t num_groups = 0;
-        while (!groups.empty()) {
-            std::vector<DaemonRequest*> reqs = std::move(groups.begin()->second);
-            const std::string key = groups.begin()->first;
-            groups.erase(groups.begin());
-            if (std::vector<DaemonRequest*> others = split_units(reqs); !others.empty()) groups[key + "+"] = std::move(others);
-            if (reqs.size() < 2 && !reqs[0]->is_assembly()) continue;
-            const int rc = run_for(*reqs[0], [&] { GpuLock lock; return run_units(reqs, daemon); }, out_s, err_s);
+        while (!jobs.empty()) {
+            const DaemonRequest& first = *jobs[0].reqs[0];
+            const bool assembly = first.is_assembly();
+            if (jobs[0].reqs.size() < 2 && !assembly) { jobs.pop_front(); continue; }
+            run_for(first, [&] {
+                GpuLock lock;
+                if (!assembly) return run_chain(jobs, work);
+                const UnitJob job = std::move(jobs.front());
+                jobs.pop_front();
+                if (run_units(job, daemon, nullptr, nullptr, nullptr) == RC_NOT_ALIKE) group(job.reqs, jobs);
+                return 0;
+            }, out_s, err_s);
             if (getenv("HIP_CC_DAEMON_LOG")) fprintf(stderr, "%s", err_s.c_str());
-            if (rc == RC_NOT_ALIKE) for (DaemonRequest* r : reqs) add_to_group(r);
             num_groups++;
         }
         const double merged_ms = lap();
