@@ -80,7 +80,7 @@ enum PpErr : int32_t {
     PPE_NONE = 0,
     PPE_INCLUDE, PPE_INCLUDE_FORM, PPE_INCLUDE_DEPTH, PPE_ERROR, PPE_DIRECTIVE, PPE_IF, PPE_NO_NAME, PPE_DEFINE, PPE_LINE,
     PPE_OPEN_IF, PPE_ELSE, PPE_ENDIF, PPE_AFTER_ELSE, PPE_OPEN_COMMENT, PPE_IF_DEPTH,
-    PPE_OPEN_CALL, PPE_FEW_ARGS, PPE_MANY_ARGS, PPE_TOO_BIG, PPE_COUNTER, PPE_HAS_INCLUDE, PPE_PCH,
+    PPE_OPEN_CALL, PPE_FEW_ARGS, PPE_MANY_ARGS, PPE_TOO_BIG, PPE_COUNTER, PPE_HAS_INCLUDE, PPE_BASE_FILE,
     PPE_OPEN_STR, PPE_OPEN_CHR, PPE_EMPTY_CHR, PPE_STRAY, PPE_INT_SUFFIX, PPE_FLOAT_SUFFIX, PPE_OCTAL, PPE_NO_DIGITS, PPE_IMAGINARY,
     PPE_NO_FLOAT128, PPE_PRAGMA, PPE_PASTE, PPE_HAS,
     PPN_WARNING,     // not an error: #warning
@@ -355,7 +355,7 @@ struct PpTuState {
     uint32_t    epoch;
     int32_t     err_code;
     uint32_t*   seen;     // bit per file: included at least once, for make dependencies
-    int32_t     base_fid; // the main file, for __BASE_FILE__; -1 in a shared header
+    int32_t     base_fid; // the main file, for __BASE_FILE__; -1 in the -include files, which are expanded once for all
 };
 
 // Something to tell the user about a file. The slots [0, num_tus) hold the error that ended each
@@ -595,7 +595,7 @@ __host__ __device__ __noinline__ int32_t vfs_resolve_include(
 
     int start_dir = is_next ? (cur_inc_dir + 1) : 0;
     if (start_dir < 0) start_dir = 0;
-    const bool unknown = vfs.own_hi > vfs.own_lo && (unit < 0 || vfs.d_files[unit].guard_len == VFS_OWN_DIRS_UNKNOWN);
+    const bool unknown = vfs.own_hi > vfs.own_lo && unit < 0;
     const uint32_t own_from = unit >= 0 ? vfs.d_files[unit].guard_off : 0u, own_to = unit >= 0 ? own_from + vfs.d_files[unit].guard_len : 0u;
     for (int d = start_dir; d < (int)vfs.num_inc_dirs; d++) {
         const bool own = (uint32_t)d >= vfs.own_lo && (uint32_t)d < vfs.own_hi;
@@ -1644,7 +1644,7 @@ __host__ __device__ __noinline__ bool pp_emit_builtin_ni(PpExpCtx& ctx, uint8_t 
         case PPB_FILE_NAME:     pp_put_file_name_ni(vfs, ctx.file_id, true, out); break;
         case PPB_INCLUDE_LEVEL: out.put_uint(ctx.inc_level); break;
         case PPB_BASE_FILE:
-            if (ctx.st->base_fid < 0) ctx.fail(PPE_PCH, line, 0u);
+            if (ctx.st->base_fid < 0) ctx.fail(PPE_BASE_FILE, line, 0u);
             pp_put_file_name_ni(vfs, ctx.st->base_fid, false, out);
             break;
         case PPB_COUNTER:
@@ -6541,7 +6541,6 @@ __device__ __noinline__ void run_pp_skeleton_one(
     const uint32_t* __restrict__ d_gap_sub_off,
     const struct VfsSubChunk* __restrict__ d_vfs_subchunks,
     uint32_t* d_tmpl_fids = nullptr,
-    bool skip_tmpl_blob = false,
     uint32_t* d_p1_prof = nullptr,
     PpP1HdrCache p1h = {},
     PpIfStack* s_if_vals = nullptr,
@@ -6820,8 +6819,8 @@ __device__ __noinline__ void run_pp_skeleton_one(
             if (vfs.force_inc_fids[fi] >= 0) push_file(vfs.force_inc_fids[fi]);
         }
     } else {
-        // Emit cached pre-expanded forced-header blob as chunk 0 (skipped if cloned from a Multi-PCH!)
-        if (!skip_tmpl_blob && sh.tmpl_pp_len > 0) {
+        // Emit cached pre-expanded forced-header blob as chunk 0
+        if (sh.tmpl_pp_len > 0) {
             emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
         }
         push_file(root_fid);
@@ -7232,7 +7231,7 @@ __global__ void k_pp_build_template(
     run_pp_skeleton_one(0, -1, true, vfs, sh, d_tmpl_state[0], scr,
                         d_dirs, total_dirs, d_fdir_s, d_fdir_e, d_fbase_nl, d_file_pure_guard,
                         d_predef_ids, num_predefs, d_tmpl_chunks, max_tmpl_chunks, nc,
-                        d_file_err, nullptr, nullptr, nullptr, d_tmpl_fids, false, nullptr, {}, &s_if_vals);
+                        d_file_err, nullptr, nullptr, nullptr, d_tmpl_fids, nullptr, {}, &s_if_vals);
     *d_tmpl_nchunks = nc;
 }
 
@@ -7871,11 +7870,9 @@ __global__ void k_vfs_compile_ifs(
     d.macro_def_id = base;
 }
 
-// Vectorized 240 GB/s template/PCH clone into all TUs in wave (1 block per TU!)
+// Vectorized 240 GB/s template clone into all TUs in wave (1 block per TU!)
 __global__ void k_pp_clone_template(
     const PpTuState* __restrict__ d_tmpl,
-    const PpTuState* __restrict__ d_pch_states,
-    const int8_t* __restrict__ d_tu_pch_id,
     PpTuState* __restrict__ d_states,
     uint32_t num_tus,
     uint32_t once_words,
@@ -7884,8 +7881,7 @@ __global__ void k_pp_clone_template(
     uint32_t idx = blockIdx.x;
     if (idx >= num_tus) return;
     uint32_t tu = d_tu_list ? d_tu_list[idx] : idx;
-    int8_t pid = d_tu_pch_id ? d_tu_pch_id[tu] : -1;
-    const PpTuState& src = (pid >= 0 && d_pch_states) ? d_pch_states[(uint32_t)pid] : d_tmpl[0];
+    const PpTuState& src = d_tmpl[0];
     PpTuState& dst = d_states[tu];
 
     // Copy hash_head (uint4 vectorized)
@@ -7913,42 +7909,6 @@ __global__ void k_pp_clone_template(
         dst.num_macros = src.num_macros;
         dst.epoch      = src.epoch;
         dst.err_code   = 0;
-    }
-}
-
-// Save built PCH PpTuState snapshots into persistent cache (1 block per PCH!)
-__global__ void k_pp_save_pch_states(
-    const PpTuState* __restrict__ d_src_states,
-    PpTuState* __restrict__ d_pch_states,
-    uint32_t num_pchs,
-    uint32_t once_words)
-{
-    uint32_t k = blockIdx.x;
-    if (k >= num_pchs) return;
-    const PpTuState& src = d_src_states[k];
-    PpTuState& dst = d_pch_states[k];
-
-    uint32_t h8 = src.hash_cap >> 3;
-    const uint4* hs = (const uint4*)src.hash_head;
-    uint4*       hd = (uint4*)dst.hash_head;
-    for (uint32_t i = threadIdx.x; i < h8; i += blockDim.x) hd[i] = hs[i];
-
-    uint32_t nm = (src.num_macros < dst.max_macros) ? src.num_macros : dst.max_macros;
-    const uint4* ms = (const uint4*)src.macros;
-    uint4*       md = (uint4*)dst.macros;
-    for (uint32_t i = threadIdx.x; i < nm; i += blockDim.x) md[i] = ms[i];
-
-    uint32_t b4 = PP_BLOOM_WORDS >> 2;
-    const uint4* bs = (const uint4*)src.bloom;
-    uint4*       bd = (uint4*)dst.bloom;
-    for (uint32_t i = threadIdx.x; i < b4; i += blockDim.x) bd[i] = bs[i];
-
-    for (uint32_t i = threadIdx.x; i < once_words; i += blockDim.x) { dst.pragma_once[i] = src.pragma_once[i]; dst.seen[i] = src.seen[i]; }
-
-    if (threadIdx.x == 0) {
-        dst.num_macros = nm;
-        dst.epoch      = src.epoch;
-        dst.err_code   = src.err_code;
     }
 }
 
@@ -8184,7 +8144,6 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
     PpChunk* __restrict__ d_chunks,
     uint32_t* __restrict__ d_tu_chunk_counts,
     uint32_t max_chunks_per_tu,
-    const int8_t* __restrict__ d_tu_pch_id,
     uint32_t* d_p1_prof,
     PpP1HdrCache p1h,
     PpIfFbCache iffb,
@@ -8411,8 +8370,7 @@ __global__ __launch_bounds__(32, 6) void k_pp_skeleton_fast(
 
         if (lane == 0) {
             scr.pos = 0;
-            bool skip_tmpl = (d_tu_pch_id && d_tu_pch_id[tu] >= 0);
-            if (!skip_tmpl && sh.tmpl_pp_len > 0) emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
+            if (sh.tmpl_pp_len > 0) emit_chunk(-1, 0, sh.tmpl_pp_len, 1, CHK_TMPL_BLOB);
             push_file_scalar(root_fid);
             s_ctrl[0] = (uint32_t)inc_sp;
             s_ctrl[1] = nchunks;
@@ -9119,7 +9077,6 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
     PpChunk* __restrict__ d_chunks,
     uint32_t* __restrict__ d_tu_chunk_counts,
     uint32_t max_chunks_per_tu,
-    const int8_t* __restrict__ d_tu_pch_id = nullptr,
     uint32_t* d_p1_prof = nullptr,
     PpP1HdrCache p1h = {},
     uint32_t once_words = 0u,
@@ -9176,12 +9133,11 @@ __global__ __launch_bounds__(32, 2) void k_pp_skeleton(
             scr.pos = 0;
             uint32_t nc = 0;
             const uint64_t t0 = d_p1_prof ? clock64() : 0ULL;
-            bool skip_tmpl = (d_tu_pch_id && d_tu_pch_id[tu] >= 0);
             run_pp_skeleton_one(tu, d_tus[tu].vfs_file_id, false, vfs, sh, lst, scr,
                                 d_dirs, total_dirs, d_fdir_start, d_fdir_end, d_fbase_nl, d_file_pure_guard,
                                 nullptr, 0,
                                 d_chunks + (size_t)tu * max_chunks_per_tu, max_chunks_per_tu, nc,
-                                d_file_err, d_gap_sub_cnt, d_gap_sub_off, d_vfs_subchunks, nullptr, skip_tmpl, d_p1_prof, p1h, &s_if_vals, iffb);
+                                d_file_err, d_gap_sub_cnt, d_gap_sub_off, d_vfs_subchunks, nullptr, d_p1_prof, p1h, &s_if_vals, iffb);
             pp_note_time(d_p1_prof, 24u, t0);
             d_tu_chunk_counts[tu]   = nc;
             d_states[tu].num_macros = lst.num_macros;
@@ -10828,12 +10784,6 @@ struct GpuPpCache {
     PpDevBuf if_fb_state, if_fb_meta, if_fb_deps, if_fb_bump;
     uint32_t if_fb_deps_cap = 0;
     PpDevBuf fb_tus;
-    // Persistent Multi-PCH PpTuState snapshots (K <= 4, cloned in ~0.5ms per wave!)
-    uint32_t num_pch_states = 0;
-    // Per-file table sizes, raised when a file needs more and kept for the next batches.
-    uint32_t macro_cap = 0;
-    uint32_t chunk_cap = 0;
-    PpDevBuf pch_hash, pch_macros, pch_bloom, pch_once, pch_states;
     // Persistent cross-wave content-keyed 2-way header expansion cache
     PpDevBuf hcache_state, hcache_meta, hcache_deps, hcache_buf, hcache_bumps;
     uint32_t hcache_buckets  = 0;
@@ -10850,18 +10800,20 @@ struct GpuPpCache {
 
     // Sizes that are raised when they turn out too small, and kept.
     uint32_t def_scale = 1;           // of the macro pool
+    // Per-file table sizes, raised when a file needs more and kept for the next batches.
+    uint32_t macro_cap = 0;
+    uint32_t chunk_cap = 0;
     uint32_t skel_scr_sz = 262144u;   // scratch of one k_pp_skeleton worker
     uint32_t notes_cap = 256u;
     uint64_t stage_min = 0;
     // Diagnostics
     bool unsigned_char = false, assembler = false, short_wchar = false;
-    PpDevBuf file_err, notes, note_cnt, text_before, tmpl_seen, pch_seen, all_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
+    PpDevBuf file_err, notes, note_cnt, text_before, tmpl_seen, all_seen, exp_err, exp_cnt, big_list, big_jobs, big_done, ctr_list, ctr_exact, ctr_used, ctr_before, ctr_cids, ctr_base, ctr_len, ctr_off, ctr_tu, counted, digit_names;
     PpMirror mirror;                       // for the CPU, of what stays the same until the next Pass 0
     std::vector<PpHostWorker> host_workers;
     bool     has_mark_byte = false;        // a file has PP_CTR_MARK in it
     std::vector<PpNote> tmpl_notes;   // of the -include files
     uint32_t tmpl_counter = 0;        // __COUNTER__ after the -include files, and after each shared header
-    std::vector<uint32_t> pch_counter;
     struct Report {
         std::vector<PpNote>             notes;    // errors and notes of the directives
         std::vector<unsigned long long> exp_err;  // see PpExpandOut::d_err
@@ -10870,8 +10822,6 @@ struct GpuPpCache {
         const char*                     d_text = nullptr;
         SharedText                      shared;
     } report;
-    uint32_t bad_pchs = 0;
-    bool units = false; // the files are units, see VfsUnit
 
     void init_events() {
         if (!e0) {
@@ -10895,8 +10845,6 @@ struct GpuPpCache {
         p1_hdr_state.release(); p1_hdr_meta.release(); p1_hdr_acts.release(); p1_hdr_deps.release(); p1_hdr_bumps.release();
         for (StBufs& b : shared) b.release();
         if_fb_state.release(); if_fb_meta.release(); if_fb_deps.release(); if_fb_bump.release(); fb_tus.release();
-        num_pch_states = 0;
-        pch_hash.release(); pch_macros.release(); pch_bloom.release(); pch_once.release(); pch_states.release();
         hcache_state.release(); hcache_meta.release(); hcache_deps.release();
         hcache_buf.release(); hcache_bumps.release();
         all_hash.release(); all_macros.release(); all_bloom.release(); all_once.release(); states.release();
@@ -10906,7 +10854,7 @@ struct GpuPpCache {
         tiles.release(); miss_cids.release(); dedup_ht.release(); heavy_cids.release(); uniq_cids.release(); dup_cids.release(); rem_cids.release(); cout_len.release(); cout_off.release(); stage_off.release(); stage_buf.release(); exp_scr.release(); worker_out.release(); exp_ccache.release(); exp_cc_text.release();
         tu_mcnt.release(); tu_hcnt.release(); tu_moff.release(); tu_hoff.release(); tu_hpos.release(); tu_upos.release(); sorted_cids.release();
         prim_tmp.release(); counters.release();
-        file_err.release(); notes.release(); note_cnt.release(); tmpl_seen.release(); pch_seen.release(); all_seen.release();
+        file_err.release(); notes.release(); note_cnt.release(); tmpl_seen.release(); all_seen.release();
         text_before.release(); exp_err.release(); exp_cnt.release(); big_list.release(); big_jobs.release(); big_done.release(); ctr_list.release(); ctr_exact.release(); ctr_used.release();
         ctr_before.release(); ctr_cids.release(); ctr_base.release(); ctr_len.release(); ctr_off.release(); ctr_tu.release(); counted.release(); digit_names.release(); mirror.clear();
         if (e0) { hipEventDestroy(e0); e0 = nullptr; }
@@ -11128,14 +11076,13 @@ inline void pp_expand_big(PpExpandRun& r) {
 // Runs what the first pass left: big chunks, and __COUNTER__, whose numbers depend on the chunks before.
 // tu_base[t] is the first number of file t, and is moved past those it uses.
 // Returns false if the text did not fit; there is more room now.
-inline bool pp_finish_expand(PpExpandRun& r, const std::vector<uint32_t>& tu_off, const std::function<void(std::vector<uint32_t>&)>& load_bases,
-                             std::vector<uint32_t>& tu_base, std::vector<unsigned long long>& err) {
+inline bool pp_finish_expand(PpExpandRun& r, const std::vector<uint32_t>& tu_off, std::vector<uint32_t>& tu_base,
+                             std::vector<unsigned long long>& err) {
     GpuPpCache& C = g_pp_cache;
     pp_expand_big(r);
     uint32_t cnt[2] = {};
     HIP_CHECK(hipMemcpy(cnt, r.eo.d_num_ctr, sizeof(cnt), hipMemcpyDeviceToHost));
     if (cnt[0] + cnt[1]) {
-        load_bases(tu_base);
         uint32_t* d_before = C.ctr_before.ensure<uint32_t>(r.total_chunks + 1);
         size_t tb = 0;
         HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb, r.eo.d_ctr_used, d_before, r.total_chunks + 1));
@@ -11189,6 +11136,7 @@ inline bool pp_finish_expand(PpExpandRun& r, const std::vector<uint32_t>& tu_off
     if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] preprocessor: the CPU expanded %u big pieces in %.2f ms; %u pieces with marks for __COUNTER__, %u expanded again\n", r.num_big, r.big_ms, cnt[0], cnt[1]);
     uint64_t used = 0;
     HIP_CHECK(hipMemcpy(&used, r.d_stage_bump, sizeof(used), hipMemcpyDeviceToHost));
+    if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] room: preprocessor %.1f of %.1f MB\n", used / 1e6, r.stage_cap / 1e6);
     if (used > r.stage_cap) {
         if (used >= (4ULL << 30)) { fprintf(stderr, "hip-cc: error: the preprocessed text is too large\n"); exit(1); }
         C.stage_min = used + used / 4u;
@@ -11237,7 +11185,6 @@ inline void pp_invalidate_cache() {
     g_pp_cache.cached_vfs_data = nullptr;
     g_pp_cache.cached_num_files = 0;
     g_pp_cache.cached_predefs_len = 0;
-    g_pp_cache.num_pch_states = 0;
 }
 
 inline void pp_release_cache() {
@@ -11627,7 +11574,7 @@ inline void pp_ensure_vfs_pass0(const GpuVfs& vfs, bool heavy_hdrs, bool linux_h
             d_escr, 262144u, d_wout, PP_WORKER_OUT, d_sbuf, d_sbump, tstage, d_clen, d_soff, nullptr, run.eo);
         std::vector<uint32_t> base(1, 0u);
         std::vector<unsigned long long> terr;
-        fits = pp_finish_expand(run, {0u, tmpl_nc}, [](std::vector<uint32_t>&) {}, base, terr);
+        fits = pp_finish_expand(run, {0u, tmpl_nc}, base, terr);
         if (!fits) continue;
         C.tmpl_counter = base[0];
         if (terr[0] != ~0ULL && C.tmpl_notes.empty()) {
@@ -11721,8 +11668,6 @@ inline bool run_gpu_preprocessor_once(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     double& out_ms,
-    bool save_as_pchs,
-    const int8_t* d_tu_pch_id,
     bool whole) // the text of each file by itself, instead of what they share
 {
     GpuPpCache& C = g_pp_cache;
@@ -11782,15 +11727,13 @@ inline bool run_gpu_preprocessor_once(
         s.bloom       = d_all_bloom  + (size_t)t * PP_BLOOM_WORDS;
         s.pragma_once = d_all_once   + (size_t)t * once_words;
         s.seen        = d_all_seen   + (size_t)t * once_words;
-        s.base_fid    = save_as_pchs ? -1 : h_tus[t].vfs_file_id;
+        s.base_fid    = h_tus[t].vfs_file_id;
     }
     HIP_CHECK(hipMemcpy(d_states, h_states.data(), sizeof(PpTuState) * num_tus, hipMemcpyHostToDevice));
 
-    // Clone pre-expanded -D + -include template (or Multi-PCH snapshot!) into all TUs in wave (~0.3ms!)
-    const PpTuState* d_pch_st = (!save_as_pchs && C.num_pch_states > 0 && d_tu_pch_id)
-                                ? (const PpTuState*)C.pch_states.ptr : nullptr;
+    // Clone pre-expanded -D + -include template into all TUs in wave (~0.3ms!)
     k_pp_clone_template<<<num_tus, 256>>>(
-        (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
+        (const PpTuState*)C.tmpl_state.ptr,
         d_states, num_tus, once_words);
 
     PpVfsShared sh{
@@ -11846,7 +11789,7 @@ inline bool run_gpu_preprocessor_once(
         (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
         (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
         (const uint8_t*)C.file_pure_guard.ptr,
-        d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
+        d_raw_chunks, d_tu_ccnt, max_chunks_per_tu,
         d_p1_prof, p1h, iffb, once_words, d_fb_tus, d_cnts + 16,
         (const PpFileErr*)C.file_err.ptr, (const uint32_t*)C.gap_sub_cnt.ptr, (const uint32_t*)C.gap_sub_off.ptr, (const VfsSubChunk*)C.vfs_subchunks.ptr, d_fb_diag);
     uint32_t h_num_fb = 0;
@@ -11875,7 +11818,7 @@ inline bool run_gpu_preprocessor_once(
     }
     if (h_num_fb > 0) {
         k_pp_clone_template<<<h_num_fb, 256>>>(
-            (const PpTuState*)C.tmpl_state.ptr, d_pch_st, d_pch_st ? d_tu_pch_id : nullptr,
+            (const PpTuState*)C.tmpl_state.ptr,
             d_states, h_num_fb, once_words, d_fb_tus);
         uint32_t fb_workers = std::max(1u, std::min({h_num_fb, max_w2, (512u << 20) / C.skel_scr_sz}));
         d_skel_scr = C.skel_scr.ensure<char>((size_t)fb_workers * C.skel_scr_sz);
@@ -11884,7 +11827,7 @@ inline bool run_gpu_preprocessor_once(
             (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
             (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
             (const uint8_t*)C.file_pure_guard.ptr,
-            d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, d_pch_st ? d_tu_pch_id : nullptr,
+            d_raw_chunks, d_tu_ccnt, max_chunks_per_tu,
             d_p1_prof, p1h, once_words, iffb, d_fb_tus,
             (const PpFileErr*)C.file_err.ptr, (const uint32_t*)C.gap_sub_cnt.ptr, (const uint32_t*)C.gap_sub_off.ptr, (const VfsSubChunk*)C.vfs_subchunks.ptr);
     }
@@ -11900,29 +11843,6 @@ inline bool run_gpu_preprocessor_once(
         return false;
     }
     if (!pp_read_notes(sh.notes, C.report.notes)) { pp_reset_header_caches(vfs); return false; }
-    if (save_as_pchs && num_tus > 0) {
-        // Persist post-skeleton PCH macro & pragma_once states in VRAM for all subsequent waves!
-        uint16_t*   dp_hash   = C.pch_hash.ensure<uint16_t>((size_t)num_tus * hash_cap_per_tu);
-        PpMacroVer* dp_macros = C.pch_macros.ensure<PpMacroVer>((size_t)num_tus * max_macros_per_tu);
-        uint32_t*   dp_bloom  = C.pch_bloom.ensure<uint32_t>((size_t)num_tus * PP_BLOOM_WORDS);
-        uint32_t*   dp_once   = C.pch_once.ensure<uint32_t>((size_t)num_tus * once_words);
-        uint32_t*   dp_seen   = C.pch_seen.ensure<uint32_t>((size_t)num_tus * once_words);
-        PpTuState*  dp_states = C.pch_states.ensure<PpTuState>(num_tus);
-        std::vector<PpTuState> hp_st(num_tus);
-        for (uint32_t k = 0; k < num_tus; k++) {
-            memset(&hp_st[k], 0, sizeof(PpTuState));
-            hp_st[k].hash_head   = dp_hash   + (size_t)k * hash_cap_per_tu;
-            hp_st[k].hash_cap    = hash_cap_per_tu;
-            hp_st[k].macros      = dp_macros + (size_t)k * max_macros_per_tu;
-            hp_st[k].max_macros  = max_macros_per_tu;
-            hp_st[k].bloom       = dp_bloom  + (size_t)k * PP_BLOOM_WORDS;
-            hp_st[k].pragma_once = dp_once   + (size_t)k * once_words;
-            hp_st[k].seen        = dp_seen   + (size_t)k * once_words;
-        }
-        HIP_CHECK(hipMemcpy(dp_states, hp_st.data(), sizeof(PpTuState) * num_tus, hipMemcpyHostToDevice));
-        k_pp_save_pch_states<<<num_tus, 256>>>(d_states, dp_states, num_tus, once_words);
-        C.num_pch_states = num_tus;
-    }
     if (tr) hipEventRecord(et1);
 
     size_t tb = 0;
@@ -12031,9 +11951,7 @@ inline bool run_gpu_preprocessor_once(
         if (tr) hipEventRecord(et_fr);
         HIP_CHECK(hipMemcpy(&num_misses, d_cnts + 7, sizeof(uint32_t), hipMemcpyDeviceToHost));
         if (num_misses > 0) {
-            uint64_t stage_cap = (uint64_t)num_misses * 8192ULL + (64ULL * 1024 * 1024);
-            if (stage_cap < 128ULL * 1024 * 1024) stage_cap = 128ULL * 1024 * 1024;
-            if (stage_cap > 512ULL * 1024 * 1024) stage_cap = 512ULL * 1024 * 1024;
+            uint64_t stage_cap = std::min((uint64_t)num_misses * 512ULL + (32ULL << 20), 128ULL << 20); // Linux needs 21 MB at most
             if (stage_cap < C.stage_min) stage_cap = C.stage_min;
             d_stage_buf = C.stage_buf.ensure<char>(stage_cap);
             uint32_t exp_scratch_sz = 262144u; // a piece that needs more is left to the CPU
@@ -12137,21 +12055,14 @@ inline bool run_gpu_preprocessor_once(
             if (tr) hipEventRecord(et_exp1);
         }
         std::vector<uint32_t> base(num_tus, C.tmpl_counter);
-        auto load_bases = [&](std::vector<uint32_t>& b) { // the headers a file shares have used some numbers
-            if (!d_pch_st) return;
-            std::vector<int8_t> pid(num_tus);
-            HIP_CHECK(hipMemcpy(pid.data(), d_tu_pch_id, num_tus, hipMemcpyDeviceToHost));
-            for (uint32_t t = 0; t < num_tus; t++) if (pid[t] >= 0 && (size_t)pid[t] < C.pch_counter.size()) b[t] = C.pch_counter[(size_t)pid[t]];
-        };
         if (!num_misses) run.stage_cap = C.stage_buf.cap;
-        if (!pp_finish_expand(run, h_tu_coff, load_bases, base, C.report.exp_err)) {
+        if (!pp_finish_expand(run, h_tu_coff, base, C.report.exp_err)) {
             if (d_p1_prof) gpu_free(d_p1_prof);
             pp_reset_header_caches(vfs);
             HIP_CHECK(hipMemset(C.hcache_state.ptr, 0, sizeof(uint32_t) * (size_t)C.hcache_buckets * 2u));
             HIP_CHECK(hipMemset(C.hcache_bumps.ptr, 0, sizeof(uint32_t) * 16));
             return false;
         }
-        if (save_as_pchs) C.pch_counter = base;
     } else {
         if (tr) { hipEventRecord(et_fr); hipEventRecord(et_exp1); }
     }
@@ -12246,7 +12157,6 @@ inline bool run_gpu_preprocessor_once(
         hipEventDestroy(et0); hipEventDestroy(et1); hipEventDestroy(et2); hipEventDestroy(et3);
     }
     out_ms = ms;
-    if (save_as_pchs && C.pch_counter.size() != num_tus) C.pch_counter.assign(num_tus, C.tmpl_counter);
     return true;
 }
 
@@ -12255,143 +12165,9 @@ inline void run_gpu_preprocessor(
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
     double& out_ms,
-    bool save_as_pchs = false,
-    const int8_t* d_tu_pch_id = nullptr,
     bool whole = false)
 {
-    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, save_as_pchs, d_tu_pch_id, whole)) {}
-}
-
-// Fast Tier-2 PCH macro-state refresh (when .c files changed while PCH headers are unchanged):
-// Runs ONLY Pass 0 + Pass 1 on the K synthetic PCH files to populate C.pch_states with the new VFS's
-// vmd_defs & file_ids, skipping Pass 1.5, Pass 2, Gather, Lex, Idx, and ALL of PCH Decl!
-inline void run_gpu_pp_refresh_pch_states(
-    const GpuVfs& vfs,
-    TuDesc* d_pch_tus, uint32_t num_pchs,
-    double& out_ms)
-{
-    out_ms = 0.0;
-    if (num_pchs == 0) return;
-    GpuPpCache& C = g_pp_cache;
-    C.init_events();
-
-    bool linux_hdrs = (vfs.num_force_inc > 0);
-    bool heavy_hdrs = (vfs.num_files > 400 || linux_hdrs);
-    HIP_CHECK(hipEventRecord(C.e0));
-
-    pp_ensure_vfs_pass0(vfs, heavy_hdrs, linux_hdrs);
-
-    const uint32_t hash_cap_per_tu   = C.tmpl_hash_cap;
-    const uint32_t max_macros_per_tu = pp_macros_per_tu(linux_hdrs);
-    const uint32_t once_words        = C.tmpl_once_words;
-    const uint32_t max_chunks_per_tu = std::max(65536u, g_pp_cache.chunk_cap);
-    const uint32_t skel_scratch_sz   = C.skel_scr_sz;
-
-    uint16_t*   d_all_hash   = C.all_hash.ensure<uint16_t>((size_t)num_pchs * hash_cap_per_tu);
-    PpMacroVer* d_all_macros = C.all_macros.ensure<PpMacroVer>((size_t)num_pchs * max_macros_per_tu);
-    uint32_t*   d_all_bloom  = C.all_bloom.ensure<uint32_t>((size_t)num_pchs * PP_BLOOM_WORDS);
-    uint32_t*   d_all_once   = C.all_once.ensure<uint32_t>((size_t)num_pchs * once_words);
-    uint32_t*   d_all_seen   = C.all_seen.ensure<uint32_t>((size_t)num_pchs * once_words);
-    PpTuState*  d_states     = C.states.ensure<PpTuState>(num_pchs);
-    char*       d_skel_scr   = C.skel_scr.ensure<char>((size_t)num_pchs * skel_scratch_sz);
-    PpChunk*    d_raw_chunks = C.raw_chunks.ensure<PpChunk>((size_t)num_pchs * max_chunks_per_tu);
-    uint32_t*   d_tu_ccnt    = C.tu_ccnt.ensure<uint32_t>(num_pchs + 1);
-    uint32_t*   d_cnts       = C.counters.ensure<uint32_t>(20);
-
-    HIP_CHECK(hipMemset(d_tu_ccnt, 0, (num_pchs + 1) * sizeof(uint32_t)));
-    HIP_CHECK(hipMemset(d_cnts + 5, 0, 15 * sizeof(uint32_t)));
-
-    std::vector<PpTuState> h_states(num_pchs);
-    for (uint32_t t = 0; t < num_pchs; t++) {
-        PpTuState& s = h_states[t];
-        memset(&s, 0, sizeof(s));
-        s.hash_head   = d_all_hash   + (size_t)t * hash_cap_per_tu;
-        s.hash_cap    = hash_cap_per_tu;
-        s.macros      = d_all_macros + (size_t)t * max_macros_per_tu;
-        s.max_macros  = max_macros_per_tu;
-        s.bloom       = d_all_bloom  + (size_t)t * PP_BLOOM_WORDS;
-        s.pragma_once = d_all_once   + (size_t)t * once_words;
-        s.seen        = d_all_seen   + (size_t)t * once_words;
-        s.base_fid    = -1;
-    }
-    HIP_CHECK(hipMemcpy(d_states, h_states.data(), sizeof(PpTuState) * num_pchs, hipMemcpyHostToDevice));
-
-    k_pp_clone_template<<<num_pchs, 256>>>(
-        (const PpTuState*)C.tmpl_state.ptr, nullptr, nullptr,
-        d_states, num_pchs, once_words);
-
-    PpVfsShared sh{
-        (const VfsMacroDef*)C.vmd_defs.ptr,
-        (const VfsMacroParam*)C.vmd_params.ptr,
-        (const char*)C.vmd_text.ptr,
-        (const char*)C.tmpl_pp_buf.ptr,
-        C.tmpl_pp_len,
-        (const IfBcInst*)C.if_bc.ptr,
-        (const VfsNrSeg*)C.vmd_nr_segs.ptr,
-        C.unsigned_char,
-        {},
-        C.assembler,
-        C.has_mark_byte ? nullptr : (const uint32_t*)C.digit_names.ptr
-    };
-
-    sh.notes = pp_start_notes(num_pchs);
-    PpP1HdrCache p1h{
-        (uint32_t*)C.p1_hdr_state.ptr,
-        (PpP1HdrMeta*)C.p1_hdr_meta.ptr,
-        (PpP1Act*)C.p1_hdr_acts.ptr,
-        (HdrCacheDep*)C.p1_hdr_deps.ptr,
-        (uint32_t*)C.p1_hdr_bumps.ptr,
-        C.p1_hdr_acts_cap,
-        C.p1_hdr_deps_cap
-    };
-
-    PpIfFbCache iffb{
-        (uint32_t*)C.if_fb_state.ptr,
-        (PpIfFbMeta*)C.if_fb_meta.ptr,
-        (HdrCacheDep*)C.if_fb_deps.ptr,
-        (uint32_t*)C.if_fb_bump.ptr,
-        C.if_fb_deps_cap,
-        (const uint32_t*)C.global_bloom.ptr
-    };
-    k_pp_skeleton<<<num_pchs, 32>>>(
-        vfs, sh, d_pch_tus, num_pchs, d_cnts + 5, d_states, d_skel_scr, skel_scratch_sz,
-        (const VfsDirEntry*)C.dirs.ptr, C.total_dirs, (const uint32_t*)C.fdir_s.ptr,
-        (const uint32_t*)C.fdir_e.ptr, (const uint32_t*)C.fbase_nl.ptr,
-        (const uint8_t*)C.file_pure_guard.ptr,
-        d_raw_chunks, d_tu_ccnt, max_chunks_per_tu, nullptr, nullptr, p1h, once_words, iffb, nullptr,
-        (const PpFileErr*)C.file_err.ptr, (const uint32_t*)C.gap_sub_cnt.ptr, (const uint32_t*)C.gap_sub_off.ptr, (const VfsSubChunk*)C.vfs_subchunks.ptr);
-
-    if (pp_grow_tables(vfs, d_states, num_pchs, max_macros_per_tu, max_chunks_per_tu)) {
-        run_gpu_pp_refresh_pch_states(vfs, d_pch_tus, num_pchs, out_ms);
-        return;
-    }
-
-    uint16_t*   dp_hash   = C.pch_hash.ensure<uint16_t>((size_t)num_pchs * hash_cap_per_tu);
-    PpMacroVer* dp_macros = C.pch_macros.ensure<PpMacroVer>((size_t)num_pchs * max_macros_per_tu);
-    uint32_t*   dp_bloom  = C.pch_bloom.ensure<uint32_t>((size_t)num_pchs * PP_BLOOM_WORDS);
-    uint32_t*   dp_once   = C.pch_once.ensure<uint32_t>((size_t)num_pchs * once_words);
-    uint32_t*   dp_seen   = C.pch_seen.ensure<uint32_t>((size_t)num_pchs * once_words);
-    PpTuState*  dp_states = C.pch_states.ensure<PpTuState>(num_pchs);
-    std::vector<PpTuState> hp_st(num_pchs);
-    for (uint32_t k = 0; k < num_pchs; k++) {
-        memset(&hp_st[k], 0, sizeof(PpTuState));
-        hp_st[k].hash_head   = dp_hash   + (size_t)k * hash_cap_per_tu;
-        hp_st[k].hash_cap    = hash_cap_per_tu;
-        hp_st[k].macros      = dp_macros + (size_t)k * max_macros_per_tu;
-        hp_st[k].max_macros  = max_macros_per_tu;
-        hp_st[k].bloom       = dp_bloom  + (size_t)k * PP_BLOOM_WORDS;
-        hp_st[k].pragma_once = dp_once   + (size_t)k * once_words;
-            hp_st[k].seen        = dp_seen   + (size_t)k * once_words;
-    }
-    HIP_CHECK(hipMemcpy(dp_states, hp_st.data(), sizeof(PpTuState) * num_pchs, hipMemcpyHostToDevice));
-    k_pp_save_pch_states<<<num_pchs, 256>>>(d_states, dp_states, num_pchs, once_words);
-    C.num_pch_states = num_pchs;
-
-    HIP_CHECK(hipEventRecord(C.e1));
-    HIP_CHECK(hipEventSynchronize(C.e1));
-    float ms = 0;
-    HIP_CHECK(hipEventElapsedTime(&ms, C.e0, C.e1));
-    out_ms = ms;
+    while (!run_gpu_preprocessor_once(vfs, d_tus, num_tus, ts, out_ms, whole)) {}
 }
 
 #undef is_ident_start_ch

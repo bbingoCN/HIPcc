@@ -83,7 +83,7 @@ bool ir_optimize_flat(const FlatOptimize& o) {
     FxBundle* d_bundles = (FxBundle*)(d_state + ((sizeof(State) + 15u) & ~15u));
     HIP_CHECK(hipMemcpy(d_state, &h, sizeof(h), hipMemcpyHostToDevice));
     HIP_CHECK(hipMemcpy(d_bundles, bundles.data(), bundles.size() * sizeof(FxBundle), hipMemcpyHostToDevice));
-    const FxCopyArgs c{o.d_src, o.d_jobs, o.d_envs, o.d_pch_envs, o.d_tu_pch_id, o.d_ir_arena, o.d_meta, o.d_icf_canon, o.d_info, F, o.copy_calls};
+    const FxCopyArgs c{o.d_src, o.d_jobs, o.d_envs, o.d_ir_arena, o.d_meta, o.d_icf_canon, o.d_info, F, o.copy_calls};
     const FxArgs args{c, o.d_order, d_bundles, (uint32_t)bundles.size(), &((State*)d_state)->next, o.d_ir_arena, o.d_ir_bump, o.ir_arena_cap, o.d_meta, o.d_info, o.d_icf_ok, d_scratch, &((State*)d_state)->heap, d_scratch + rooms, o.trace};
     k_ir_flat<<<groups, FX_LANES>>>(args);
     HIP_CHECK(hipMemcpy(&h, d_state, sizeof(h), hipMemcpyDeviceToHost));

@@ -85,7 +85,7 @@ __device__ __forceinline__ uint32_t fx_search(const uint32_t* start, uint32_t n,
     return lo;
 }
 struct FxCopyArgs {
-    const char* d_src; FuncJob* d_jobs; const TuEnv* d_envs; const TuEnv* d_pch_envs; const int8_t* d_tu_pch_id; const IrOp* arena; const IrFuncMeta* d_meta; const uint32_t* d_icf_canon; const IrInfo* d_info;
+    const char* d_src; FuncJob* d_jobs; const TuEnv* d_envs; const IrOp* arena; const IrFuncMeta* d_meta; const uint32_t* d_icf_canon; const IrInfo* d_info;
     uint32_t total_funcs; bool copy_calls;
 };
 // A kernel that never ends takes the whole desktop with it, so every loop that waits for something ends after this time, and the host
@@ -160,7 +160,7 @@ __device__ __forceinline__ void fx_copy(const FxCopyArgs& c, const Fx& x, const 
         return;
     }
     const FxCall& call = calls[which[from]];
-    const uint32_t k = p - call.to, code = call.code, shared = ir_shared_syms(c.d_pch_envs, c.d_tu_pch_id, fn.env);
+    const uint32_t k = p - call.to, code = call.code;
     const int32_t below = (int32_t)ir_frame_size(ops), args_at = (int32_t)call.args_at;
     IrOp o = c.arena[c.d_meta[code].ir_off + k];
     if (k == 2u) o = {IR_FRESH, 0, 0, 0, (uint32_t)o.imm, (uint64_t)(-(int64_t)below - (int64_t)o.imm)};
@@ -172,7 +172,7 @@ __device__ __forceinline__ void fx_copy(const FxCopyArgs& c, const Fx& x, const 
         o.imm = (uint64_t)(d >= 16 ? args_at + d - 16 : d - below); // 16: behind the saved RBP and the return address
     }
     if (o.op == IR_CLABEL || o.op == IR_INLINE_ASM) ir_set_copy(o, call.copy + ir_copy(o));
-    if (c.d_jobs[code].tu_id != fn.env && ir_refs_sym(o.op, o.r2) && o.imm >= shared) { // shared with another file
+    if (c.d_jobs[code].tu_id != fn.env && ir_refs_sym(o.op, o.r2)) { // shared with another file
         const int32_t s = icf_remap_sym(c.d_envs[c.d_jobs[code].tu_id], c.d_envs[fn.env], c.d_src, (uint32_t)o.imm);
         if (s >= 0) o.imm = (uint32_t)s;
     }
@@ -1185,7 +1185,7 @@ __device__ __forceinline__ FxStep fx_step_args() {
     FxShared& s = fx_shared();
     FxStep k;
     const FxArgs& a = s.a;
-    k.a.c.d_src = fx_same_for_all(a.c.d_src); k.a.c.d_jobs = fx_same_for_all(a.c.d_jobs); k.a.c.d_envs = fx_same_for_all(a.c.d_envs); k.a.c.d_pch_envs = fx_same_for_all(a.c.d_pch_envs); k.a.c.d_tu_pch_id = fx_same_for_all(a.c.d_tu_pch_id);
+    k.a.c.d_src = fx_same_for_all(a.c.d_src); k.a.c.d_jobs = fx_same_for_all(a.c.d_jobs); k.a.c.d_envs = fx_same_for_all(a.c.d_envs);
     k.a.c.arena = fx_same_for_all(a.c.arena); k.a.c.d_meta = fx_same_for_all(a.c.d_meta); k.a.c.d_icf_canon = fx_same_for_all(a.c.d_icf_canon); k.a.c.d_info = fx_same_for_all(a.c.d_info); k.a.c.total_funcs = uniform(a.c.total_funcs); k.a.c.copy_calls = a.c.copy_calls;
     k.a.d_order = fx_same_for_all(a.d_order); k.a.d_arena = fx_same_for_all(a.d_arena); k.a.d_bump = fx_same_for_all(a.d_bump); k.a.arena_cap = uniform(a.arena_cap); k.a.d_meta = fx_same_for_all(a.d_meta); k.a.d_info = fx_same_for_all(a.d_info); k.a.d_icf_ok = fx_same_for_all(a.d_icf_ok);
     k.num = uniform(s.num); k.total = uniform(s.total); k.num_calls = uniform(s.num_calls); k.start = s.start;

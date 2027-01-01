@@ -7,41 +7,6 @@
 #include <immintrin.h>
 #endif
 
-// Notes the segments whose text has UNIT_MARK in it, and then the files with one of them.
-__global__ void k_find_unit_marks(TokenStreamSoA ts, uint32_t* __restrict__ d_segs) {
-    static constexpr char MARK[] = UNIT_MARK;
-    static constexpr uint32_t LEN = sizeof(MARK) - 1u;
-    const uint32_t* words = (const uint32_t*)ts.d_src;
-    for (uint32_t w = blockIdx.x * blockDim.x + threadIdx.x; w < ts.src_size / 4u; w += gridDim.x * blockDim.x) {
-        const uint32_t v = words[w];
-        for (uint32_t k = 0; k < 4u; k++) { // the mark can start up to 3 bytes before a word
-            const uint32_t part = (uint8_t)MARK[k] | (uint32_t)(uint8_t)MARK[k + 1u] << 8 | (uint32_t)(uint8_t)MARK[k + 2u] << 16 | (uint32_t)(uint8_t)MARK[k + 3u] << 24;
-            if (v != part || w * 4u < k || w * 4u - k + LEN > ts.src_size) continue;
-            const uint32_t at = w * 4u - k;
-            bool same = true;
-            for (uint32_t i = 0; i < LEN && same; i++) same = ts.d_src[at + i] == MARK[i];
-            if (same) d_segs[st_segment(ts.shared, at)] = 1u;
-        }
-    }
-}
-__global__ void k_files_with_marks(SharedText st, const uint32_t* __restrict__ d_segs, uint32_t num_tus, uint32_t* __restrict__ d_found) {
-    for (uint32_t t = blockIdx.x; t < num_tus; t += gridDim.x)
-        for (uint32_t k = st.d_tu_segs[t] + threadIdx.x; k < st.d_tu_segs[t + 1u]; k += blockDim.x) if (d_segs[st.d_segs[k]]) atomicOr(&d_found[t / 32u], 1u << (t % 32u));
-}
-std::vector<uint32_t> gpu_find_unit_marks(const TokenStreamSoA& ts, const TuDesc*, uint32_t num_tus) {
-    std::vector<uint32_t> found((num_tus + 31u) / 32u);
-    if (!ts.shared.n_segs) return found;
-    static PpDevBuf bits, segs;
-    uint32_t* d_found = bits.ensure<uint32_t>(found.size());
-    uint32_t* d_segs = segs.ensure<uint32_t>(ts.shared.n_segs);
-    HIP_CHECK(hipMemsetAsync(d_found, 0, found.size() * 4u));
-    HIP_CHECK(hipMemsetAsync(d_segs, 0, sizeof(uint32_t) * ts.shared.n_segs));
-    k_find_unit_marks<<<1024, 256>>>(ts, d_segs);
-    k_files_with_marks<<<std::min(num_tus, 256u), 256>>>(ts.shared, d_segs, num_tus, d_found);
-    HIP_CHECK(hipMemcpy(found.data(), d_found, found.size() * 4u, hipMemcpyDeviceToHost));
-    return found;
-}
-
 // The number of tokens that each file would have by itself, and all of them.
 __global__ void k_count_file_tokens(SharedText st, TuDesc* __restrict__ d_tus, uint32_t num_tus, unsigned long long* __restrict__ d_all) {
     for (uint32_t t = blockIdx.x; t < num_tus; t += gridDim.x) {
@@ -72,12 +37,11 @@ void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
-    CompileProfile& prof,
-    const int8_t* d_tu_pch_id)
+    CompileProfile& prof)
 {
     bool tr = (getenv("HIP_CC_TRACE") != nullptr);
     if (tr) { fprintf(stderr, "[TRACE] PP start (tus=%u)\n", num_tus); fflush(stderr); }
-    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms, false, d_tu_pch_id);
+    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, prof.gpu_preprocess_ms);
     prof.total_pp_bytes = ts.src_size;
     if (const char* path = getenv("HIP_CC_DUMP_PP")) { // the text of the batch with a zero after each segment, for debugging: path.0, path.1, ...
         static int batches = 0;
@@ -92,47 +56,6 @@ void gpu_run_frontend(
     if (tr) { fprintf(stderr, "[TRACE] Idx done (%.2fms)\n", prof.gpu_struct_idx_ms); fflush(stderr); }
 }
 
-void gpu_run_frontend_pchs(
-    const GpuVfs& vfs,
-    TuDesc* d_pch_tus, uint32_t num_pchs,
-    TokenStreamSoA& pch_ts,
-    double& out_ms)
-{
-    double m_pp = 0, m_dfa = 0, m_tok = 0, m_idx = 0;
-    run_gpu_preprocessor(vfs, d_pch_tus, num_pchs, pch_ts, m_pp, true, nullptr);
-    tokenize_shared_text(pch_ts, d_pch_tus, num_pchs, m_dfa, m_tok, m_idx);
-    // Each file that uses a shared header with an error or a #warning in it has to show that itself.
-    const GpuPpCache::Report& R = g_pp_cache.report;
-    uint32_t bad = 0;
-    for (const PpNote& n : R.notes) if (n.code != PPN_HAS_INCLUDE) bad |= 1u << n.tu;
-    for (uint32_t t = 0; t < R.exp_err.size(); t++) if (R.exp_err[t] != ~0ULL) bad |= 1u << t;
-    if (!R.lex_err.empty()) bad = ~0u;
-    if (g_pp_cache.units) bad |= gpu_find_unit_marks(pch_ts, d_pch_tus, num_pchs)[0];
-    g_pp_cache.bad_pchs = bad;
-    out_ms = m_pp + m_dfa + m_tok + m_idx;
-}
-
-void gpu_pp_refresh_pch_states(
-    const GpuVfs& vfs,
-    const std::vector<int32_t>& synth_pch_fids,
-    double& out_ms)
-{
-    out_ms = 0.0;
-    uint32_t K = (uint32_t)synth_pch_fids.size();
-    if (K == 0) return;
-    std::vector<TuDesc> h_ptus(K);
-    for (uint32_t k = 0; k < K; k++) {
-        memset(&h_ptus[k], 0, sizeof(TuDesc));
-        h_ptus[k].tu_id = k;
-        h_ptus[k].vfs_file_id = synth_pch_fids[k];
-    }
-    TuDesc* d_ptus = nullptr;
-    HIP_CHECK(gpu_malloc(&d_ptus, sizeof(TuDesc) * K));
-    HIP_CHECK(hipMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, hipMemcpyHostToDevice));
-    run_gpu_pp_refresh_pch_states(vfs, d_ptus, K, out_ms);
-    gpu_free(d_ptus);
-}
-
 void gpu_frontend_invalidate_pp_cache() {
     pp_invalidate_cache();
 }
@@ -145,9 +68,7 @@ void gpu_frontend_release_cache() {
 
 void gpu_frontend_use_slot(int slot) { g_pp_cache.slot = slot; }
 
-uint32_t gpu_frontend_bad_pchs() { return g_pp_cache.bad_pchs; }
-
-void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; g_pp_cache.units = o.units; }
+void gpu_frontend_set_options(const FrontendOptions& o) { g_pp_cache.unsigned_char = o.unsigned_char; g_pp_cache.assembler = o.assembler; g_pp_cache.short_wchar = o.short_wchar; }
 
 namespace {
 // Text and tables of the last run, read back for a message.
@@ -341,7 +262,7 @@ void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus,
                              bool no_markers, bool macros, std::vector<std::string>& out)
 {
     double ms = 0;
-    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, ms, false, nullptr, true);
+    run_gpu_preprocessor(vfs, d_tus, num_tus, ts, ms, true);
     GpuPpCache& C = g_pp_cache;
     ReportReader rd{vfs};
     out.assign(num_tus, "");

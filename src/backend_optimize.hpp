@@ -8,7 +8,7 @@
 struct IrInfo;
 // The optimizer for -O1, see gpu_ir_flat.hpp. All pointers are to memory of the GPU.
 struct FlatOptimize {
-    const char* d_src; FuncJob* d_jobs; const TuEnv* d_envs; const TuEnv* d_pch_envs; const int8_t* d_tu_pch_id;
+    const char* d_src; FuncJob* d_jobs; const TuEnv* d_envs;
     uint32_t total_funcs;
     uint32_t* d_order; const uint32_t* d_keys; // the functions by level, and the level from bit 24 on
     const uint32_t* d_edges; uint32_t num_edges; // pairs of a function and one that it can copy

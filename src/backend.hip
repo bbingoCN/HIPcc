@@ -81,8 +81,7 @@ __global__ void k_compact_and_seed_d(
     const FuncJob* __restrict__ d_raw_jobs,
     const uint32_t* __restrict__ d_tu_counts,
     const uint32_t* __restrict__ d_tu_offsets,
-    uint32_t num_tus, uint32_t max_jobs_per_tu,
-    uint32_t max_syms_tu,
+    uint32_t num_tus,
     TuDesc* __restrict__ d_tus,
     const TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_flat_jobs,
@@ -102,8 +101,8 @@ __global__ void k_compact_and_seed_d(
     if (tid == 0u) d_tus[tu].func_start = dst_base;
 
     // 1. Clear ONLY [0 .. env.num_syms) in this TU's sym_to_job slice (vectorized uint4!)
-    uint32_t nsyms = (env.num_syms <= max_syms_tu) ? env.num_syms : max_syms_tu;
-    uint32_t* my_s2j = d_sym_to_job + (size_t)tu * max_syms_tu;
+    uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
+    uint32_t* my_s2j = d_sym_to_job + env.sym_base;
     uint32_t n4 = nsyms >> 2;
     uint4* s2j4 = (uint4*)my_s2j;
     uint4 ff4 = make_uint4(UINT32_MAX, UINT32_MAX, UINT32_MAX, UINT32_MAX);
@@ -112,7 +111,7 @@ __global__ void k_compact_and_seed_d(
     __syncthreads();
 
     // 2. Coalesced uint32 raw FuncJob compaction (100% coalesced 128B transactions!)
-    const FuncJob* src = d_raw_jobs + (size_t)tu * max_jobs_per_tu;
+    const FuncJob* src = d_raw_jobs + env.job_base;
     uint32_t total_u32 = cnt * (uint32_t)(sizeof(FuncJob) / sizeof(uint32_t));
     const uint32_t* src_u32 = (const uint32_t*)src;
     uint32_t* dst_u32 = (uint32_t*)(d_flat_jobs + dst_base);
@@ -156,55 +155,6 @@ __global__ void k_extract_tu_toks(
     d_vals[tu] = tu;
 }
 
-// Tag all non-synth string offsets in built Multi-PCH TuEnvs with 0x40000000u (pch_src)
-// and mark all PCH FuncJobs with FJ_IN_PCH_TS (256u)!
-__global__ void k_tag_pch_env_offsets(
-    TuEnv* __restrict__ d_pch_envs,
-    FuncJob* __restrict__ d_pch_raw_jobs,
-    const uint32_t* __restrict__ d_pch_fcnt,
-    uint32_t num_pchs,
-    uint32_t pch_max_jobs)
-{
-    uint32_t k = blockIdx.x;
-    if (k >= num_pchs) return;
-    TuEnv& env = d_pch_envs[k];
-    uint32_t tid = threadIdx.x;
-    uint32_t bsz = blockDim.x;
-    auto tag = [](uint32_t& off, uint32_t len) {
-        if (len > 0 && !(off & 0x80000000u)) off |= 0x40000000u;
-    };
-    uint32_t ns = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
-    for (uint32_t i = tid; i < ns; i += bsz) {
-        tag(env.syms[i].name_off, env.syms[i].name_len);
-        tag(env.syms[i].asm_name_off, env.syms[i].asm_name_len);
-        tag(env.syms[i].alias_off, env.syms[i].alias_len);
-    }
-    uint32_t nf = (env.num_fields <= env.max_fields) ? env.num_fields : env.max_fields;
-    for (uint32_t i = tid; i < nf; i += bsz) {
-        tag(env.fields[i].name_off, env.fields[i].name_len);
-    }
-    // `base` of a deferred struct indexes the list it was built from; the files that clone this
-    // environment have a list of their own.
-    uint32_t nt = (env.num_types <= env.max_types) ? env.num_types : env.max_types;
-    for (uint32_t i = tid; i < nt; i += bsz) {
-        TypeRec& t = env.types[i];
-        if ((t.kind == TY_STRUCT || t.kind == TY_UNION) && t.is_complete) t.base = 0u;
-    }
-    uint32_t np = (env.num_params <= env.max_params) ? env.num_params : env.max_params;
-    for (uint32_t i = tid; i < np; i += bsz) {
-        tag(env.params[i].name_off, env.params[i].name_len);
-    }
-    uint32_t nc = (env.num_custom_secs <= env.max_custom_secs) ? env.num_custom_secs : env.max_custom_secs;
-    for (uint32_t i = tid; i < nc; i += bsz) {
-        tag(env.custom_secs[i].name_off, env.custom_secs[i].name_len);
-    }
-    uint32_t nj = d_pch_fcnt[k];
-    FuncJob* jobs = d_pch_raw_jobs + (size_t)k * pch_max_jobs;
-    for (uint32_t i = tid; i < nj; i += bsz) {
-        jobs[i].func_flags |= 256u; // FJ_IN_PCH_TS
-    }
-}
-
 // Alignment-safe vectorized 128-bit block zeroing for [byte_off, byte_end)
 static __device__ __forceinline__ void block_zero_bytes(
     void* ptr, size_t byte_off, size_t byte_end, uint32_t tid, uint32_t bsz)
@@ -224,110 +174,6 @@ static __device__ __forceinline__ void block_zero_bytes(
         for (uintptr_t p = a1 + tid; p < p1; p += bsz) *(uint8_t*)p = 0u;
     } else {
         for (uintptr_t p = p0 + tid; p < p1; p += bsz) *(uint8_t*)p = 0u;
-    }
-}
-
-// Coalesced 250+ GB/s Multi-PCH TuEnv + raw FuncJob clone + exact-tail zeroing (1 block per TU!)
-// Also initializes non-PCH TUs (pid < 0) so ZERO pre-Decl giant hipMemsets are needed!
-__global__ void k_clone_pch_envs(
-    const TuEnv* __restrict__ d_pch_envs,
-    const FuncJob* __restrict__ d_pch_raw_jobs,
-    const uint32_t* __restrict__ d_pch_fcnt,
-    uint32_t pch_max_jobs,
-    const int8_t* __restrict__ d_tu_pch_id,
-    TuEnv* __restrict__ d_envs,
-    FuncJob* __restrict__ d_raw_jobs,
-    uint32_t max_jobs_per_tu,
-    uint32_t* __restrict__ d_tu_func_counts,
-    uint32_t num_tus)
-{
-    uint32_t tu = blockIdx.x;
-    if (tu >= num_tus) return;
-    int8_t pid = d_tu_pch_id[tu];
-    TuEnv& dst = d_envs[tu];
-    uint32_t tid = threadIdx.x;
-    uint32_t bsz = blockDim.x;
-    uint32_t h4 = TU_SYM_HASH_CAP >> 2;
-    uint4* shd = (uint4*)dst.sym_hash;
-    uint4* thd = (uint4*)dst.tag_hash;
-
-    if (pid < 0) {
-        uint4 ff4 = make_uint4(0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu, 0xFFFFFFFFu);
-        for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = ff4; thd[i] = ff4; }
-        block_zero_bytes(dst.syms, 0, (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
-        block_zero_bytes(dst.data, 0, (size_t)dst.data_cap, tid, bsz);
-        return;
-    }
-    const TuEnv& src = d_pch_envs[(uint32_t)pid];
-
-    uint32_t nt = (src.num_types  < dst.max_types)  ? src.num_types  : dst.max_types;
-    uint32_t nf = (src.num_fields < dst.max_fields) ? src.num_fields : dst.max_fields;
-    uint32_t np = (src.num_params < dst.max_params) ? src.num_params : dst.max_params;
-    uint32_t ns = (src.num_syms   < dst.max_syms)   ? src.num_syms   : dst.max_syms;
-    for (uint32_t i = tid; i < nt; i += bsz) dst.types[i]  = src.types[i];
-    for (uint32_t i = tid; i < nf; i += bsz) dst.fields[i] = src.fields[i];
-    for (uint32_t i = tid; i < np; i += bsz) dst.params[i] = src.params[i];
-    for (uint32_t i = tid; i < ns; i += bsz) dst.syms[i]   = src.syms[i];
-    // Zero ONLY the unused tail [ns .. dst.max_syms) instead of double-writing all of d_all_syms!
-    block_zero_bytes(dst.syms, (size_t)ns * sizeof(SymRec), (size_t)dst.max_syms * sizeof(SymRec), tid, bsz);
-
-    // Copy sym_hash & tag_hash (uint4 vectorized!)
-    const uint4* shs = (const uint4*)src.sym_hash;
-    const uint4* ths = (const uint4*)src.tag_hash;
-    for (uint32_t i = tid; i < h4; i += bsz) { shd[i] = shs[i]; thd[i] = ths[i]; }
-
-    uint32_t rsz = (src.rodata_size <= dst.rodata_cap) ? src.rodata_size : dst.rodata_cap;
-    for (uint32_t i = tid; i < rsz; i += bsz) dst.rodata[i] = src.rodata[i];
-    uint32_t dsz = (src.data_size <= dst.data_cap) ? src.data_size : dst.data_cap;
-    for (uint32_t i = tid; i < dsz; i += bsz) dst.data[i] = src.data[i];
-    block_zero_bytes(dst.data, (size_t)dsz, (size_t)dst.data_cap, tid, bsz);
-    uint32_t ndr = (src.num_data_relocs <= dst.max_data_relocs) ? src.num_data_relocs : dst.max_data_relocs;
-    for (uint32_t i = tid; i < ndr; i += bsz) dst.data_relocs[i] = src.data_relocs[i];
-    uint32_t ssz = (src.synth_used <= dst.synth_cap) ? src.synth_used : dst.synth_cap;
-    for (uint32_t i = tid; i < ssz; i += bsz) dst.synth_names[i] = src.synth_names[i];
-    uint32_t ncs = (src.num_custom_secs <= dst.max_custom_secs) ? src.num_custom_secs : dst.max_custom_secs;
-    for (uint32_t i = tid; i < ncs; i += bsz) dst.custom_secs[i] = src.custom_secs[i];
-    uint32_t ncd = (src.num_cdata_items <= dst.max_cdata_items) ? src.num_cdata_items : dst.max_cdata_items;
-    for (uint32_t i = tid; i < ncd; i += bsz) dst.cdata_items[i] = src.cdata_items[i];
-    uint32_t asz = (src.asm_text_used <= dst.asm_text_cap) ? src.asm_text_used : dst.asm_text_cap;
-    for (uint32_t i = tid; i < asz; i += bsz) dst.asm_text[i] = src.asm_text[i];
-
-    uint32_t nj = d_pch_fcnt[(uint32_t)pid];
-    if (nj > max_jobs_per_tu) nj = max_jobs_per_tu;
-    const FuncJob* sj = d_pch_raw_jobs + (size_t)((uint32_t)pid) * pch_max_jobs;
-    FuncJob*       dj = d_raw_jobs     + (size_t)tu * max_jobs_per_tu;
-    for (uint32_t i = tid; i < nj; i += bsz) {
-        FuncJob fj = sj[i];
-        fj.tu_id = tu;
-        dj[i] = fj;
-    }
-
-    if (tid == 0) {
-        dst.num_types       = nt;
-        dst.num_fields      = nf;
-        dst.init_error_len  = src.init_error_len;
-        dst.init_error_off  = src.init_error_off | 0x40000000u;
-        dst.num_params      = np;
-        dst.num_syms        = ns;
-        dst.rodata_size     = rsz;
-        dst.data_size       = dsz;
-        dst.bss_size        = src.bss_size;
-        dst.data_align      = src.data_align;
-        dst.num_data_relocs = ndr;
-        dst.synth_used      = ssz;
-        dst.num_custom_secs = ncs;
-        dst.num_cdata_items = ncd;
-        dst.asm_text_used   = src.asm_text_used; // more than its room if the shared header alone doesn't fit
-        dst.num_top_asms    = src.num_top_asms;
-        for (uint32_t i = 0; i < src.num_top_asms && i < 64u; i++) {
-            dst.top_asm_offs[i] = src.top_asm_offs[i];
-            dst.top_asm_lens[i] = src.top_asm_lens[i];
-        }
-        dst.has_real_asm    = src.has_real_asm;
-        dst.pack_align      = src.pack_align;
-        dst.pack_sp         = src.pack_sp;
-        for (int i = 0; i < 8; i++) dst.pack_stk[i] = src.pack_stk[i];
-        d_tu_func_counts[tu] = nj;
     }
 }
 
@@ -431,6 +277,27 @@ struct FileItems {
     uint32_t* file_windows;          // [files + 1]: the first window of each file
 };
 
+// What a file declares, to choose the sizes of its tables
+struct FileCounts { uint32_t of_kind[16], struct_tokens, enum_tokens, asm_room; };
+__global__ void k_count_declared(FileItems f, const uint32_t* __restrict__ d_asm_room, FileCounts* __restrict__ d_counts) {
+    const uint32_t w = blockIdx.x;
+    if (w >= f.n_windows) return;
+    const PreDeclItem* items = f.items + f.base[w];
+    FileCounts& c = d_counts[f.file_of[w]];
+    if (threadIdx.x == 0u) c.asm_room = d_asm_room[f.file_of[w]];
+    uint32_t n[16] = {}, in_structs = 0u, in_enums = 0u;
+    for (uint32_t i = threadIdx.x; i < f.cnts[w]; i += blockDim.x) {
+        const PreDeclItem& it = items[i];
+        const uint32_t kind = it.meta >> 24;
+        n[kind & 15u]++;
+        if (kind == PRE_STRUCT) in_structs += it.aux0 - it.end_pos;
+        else if (kind == PRE_ENUM) in_enums += it.end_pos - it.start_pos;
+    }
+    for (uint32_t k = 0; k < 16u; k++) if (n[k]) atomicAdd(&c.of_kind[k], n[k]);
+    if (in_structs) atomicAdd(&c.struct_tokens, in_structs);
+    if (in_enums) atomicAdd(&c.enum_tokens, in_enums);
+}
+
 // The lengths of all asm texts outside of functions, see measure_top_asm(). d_most: the most room in a file
 __global__ void k_top_asm_measure(TokenStreamSoA ts, FileItems f, uint32_t* __restrict__ d_room, uint32_t* __restrict__ d_most) {
     const uint32_t w = blockIdx.x;
@@ -466,7 +333,6 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
     uint32_t* __restrict__ d_next_tu,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_raw_jobs,
-    uint32_t max_jobs_per_tu,
     uint32_t* __restrict__ d_tu_func_counts,
     DeclScratch* __restrict__ d_decl_scratches,
     DeferredFuncDecl* __restrict__ d_deferred,
@@ -507,8 +373,8 @@ __global__ __launch_bounds__(32, 7) void k_decl_pass(
         }
         uint32_t stats3a[3] = {0u, 0u, 0u};
         run_tu_decl_pass_dev_warp(
-            ts, d_tus[tu], d_envs[tu], d_raw_jobs + (size_t)tu * max_jobs_per_tu,
-            max_jobs_per_tu, cnt, my_dscr, init_jobs, s_ws,
+            ts, d_tus[tu], d_envs[tu], d_raw_jobs + d_envs[tu].job_base,
+            d_envs[tu].max_jobs, cnt, my_dscr, init_jobs, s_ws,
             d_deferred, d_deferred_cnt, max_deferred,
             d_def_structs, d_def_struct_cnt, max_def_structs,
             d_def_inits, d_def_init_cnt, max_def_inits,
@@ -595,34 +461,6 @@ __global__ void k_decl_deferred_structs_slow(
         uint32_t end = (base + step < n_slow) ? (base + step) : n_slow;
         for (uint32_t slot = base; slot < end; slot++) {
             uint32_t idx = d_slow_structs[slot];
-            DeferredStructDef& def = d_def_structs[idx];
-            if (!def.done && !def.parsed) {
-                run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
-                                              d_def_structs, d_def_struct_cnt, max_def_structs);
-            }
-        }
-    }
-}
-
-// Phase 3B-Struct Part 1 (legacy all-in-one, kept for PCH): Zero-divergence 1-thread-per-block parallel field-list parser
-__global__ void k_decl_deferred_structs(
-    TokenStreamSoA ts,
-    DeferredStructDef* __restrict__ d_def_structs,
-    uint32_t* __restrict__ d_def_struct_cnt,
-    uint32_t max_def_structs,
-    uint32_t* __restrict__ d_next_struct,
-    TuEnv* __restrict__ d_envs,
-    DeclScratch* __restrict__ d_decl_scratches)
-{
-    uint32_t n = *d_def_struct_cnt;
-    if (n > max_def_structs) n = max_def_structs;
-    if (n == 0u) return;
-    DeclScratch* my_dscr = &d_decl_scratches[blockIdx.x];
-    while (true) {
-        uint32_t base = atomicAdd(d_next_struct, 8u);
-        if (base >= n) break;
-        uint32_t end = (base + 8u < n) ? (base + 8u) : n;
-        for (uint32_t idx = base; idx < end; idx++) {
             DeferredStructDef& def = d_def_structs[idx];
             if (!def.done && !def.parsed) {
                 run_deferred_struct_parse_dev(ts, def, d_envs[def.tu_id], my_dscr,
@@ -723,31 +561,6 @@ __global__ void k_read_waiting_structs(
         if (def.done || def.parsed != STRUCT_WAITS || !(force || struct_can_be_read(ts, def, env))) continue;
         def.parsed = 0;
         run_deferred_struct_parse_dev(ts, def, env, &d_scratch[blockIdx.x], d_defs, d_def_cnt, max_defs);
-    }
-}
-
-// Phase 3B (PCH eager): Massively parallel high-occupancy TU-chunked deferred function signature parser on all cores
-__global__ __launch_bounds__(32, 10) void k_decl_deferred_funcs(
-    TokenStreamSoA ts,
-    DeferredFuncDecl* __restrict__ d_deferred,
-    const uint32_t* __restrict__ d_deferred_cnt,
-    uint32_t max_deferred,
-    TuEnv* __restrict__ d_envs,
-    FuncJob* __restrict__ d_raw_jobs,
-    uint32_t max_jobs_per_tu)
-{
-    __shared__ FuncParamRec s_pbuf[32 * 8]; // 6,144 B SMEM -> 10 blocks/SM = 320 threads/SM!
-    uint32_t n_def = *d_deferred_cnt;
-    if (n_def > max_deferred) n_def = max_deferred;
-    uint32_t n_chunks = (n_def + 31u) >> 5;
-    FuncParamRec* my_pbuf = s_pbuf + threadIdx.x * 8u;
-    for (uint32_t c = blockIdx.x; c < n_chunks; c += gridDim.x) {
-        uint32_t i = (c << 5) + threadIdx.x;
-        if (i >= n_def) continue;
-        const DeferredFuncDecl& df = d_deferred[i];
-        if (df.skip) continue;
-        run_deferred_func_decl_dev(ts, df, d_envs[df.tu_id],
-                                   d_raw_jobs + (size_t)df.tu_id * max_jobs_per_tu, my_pbuf, 8u, d_deferred);
     }
 }
 
@@ -1368,7 +1181,7 @@ __device__ __forceinline__ bool fast_may_be_const_range(
 // They have to be inlined where the value is known. first: those with the asm. Then, once for each level of calls,
 // those that pass a parameter on to one: static_key_false(key) { return arch_static_branch(key, false); }
 __global__ void k_classify_const_params(
-    TokenStreamSoA ts, TokenStreamSoA pch_ts, FuncJob* __restrict__ d_flat_raw, const uint32_t* __restrict__ d_bfs_queue,
+    TokenStreamSoA ts, FuncJob* __restrict__ d_flat_raw, const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive, uint32_t bfs_alive, TuEnv* __restrict__ d_envs, bool first, uint32_t* __restrict__ d_found)
 {
     const uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1380,8 +1193,7 @@ __global__ void k_classify_const_params(
     if (fj.sym_id >= env.max_syms || fj.type_id >= env.max_types) return;
     SymRec& self = env.syms[fj.sym_id];
     if ((self.marks & SM_CONST_PARAM) || (first ? self.is_inline_asm != 1 : self.is_inline_asm != 0 && self.is_inline_asm != 1 && self.is_inline_asm != 4)) return;
-    const bool in_pch = (fj.func_flags & 256u) && pch_ts.d_src;
-    const TokenStreamSoA& t = in_pch ? pch_ts : ts;
+    const TokenStreamSoA& t = ts;
     const uint32_t s = fj.body_start, e = fj.body_end;
     const uint32_t ms = env.types[fj.type_id].members_start, np = env.types[fj.type_id].members_count;
     // Is there a parameter in the parentheses that open at p? p moves to the closing one.
@@ -1421,7 +1233,7 @@ __global__ void k_classify_const_params(
     }
     if (!needs) return;
     self.is_inline_asm = 1;
-    self.body_start = s | (in_pch ? 0x80000000u : 0u);
+    self.body_start = s;
     self.body_end   = e;
     self.marks |= SM_CONST_PARAM;
     fj.func_flags |= 2u; // no copy of its own
@@ -1432,7 +1244,6 @@ __global__ void k_classify_const_params(
 // ONLY on functions that are ACTUALLY directly called somewhere in their TU (`d_job_alive[jid] & 4u`)!
 __global__ void k_classify_trivial(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive,
@@ -1450,13 +1261,11 @@ __global__ void k_classify_trivial(
     uint32_t sid = fj.sym_id;
     if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) return;
 
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-    const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
-    const uint32_t* f_off  = in_pch ? pch_ts.d_off  : ts.d_off;
-    const uint32_t* f_len  = in_pch ? pch_ts.d_len  : ts.d_len;
-    const uint64_t* f_val  = in_pch ? pch_ts.d_val  : ts.d_val;
-    const char*     f_src  = in_pch ? pch_ts.d_src  : ts.d_src;
-    uint32_t pch_body_bit = in_pch ? 0x80000000u : 0u;
+    const uint8_t*  f_kind = ts.d_kind;
+    const uint32_t* f_off  = ts.d_off;
+    const uint32_t* f_len  = ts.d_len;
+    const uint64_t* f_val  = ts.d_val;
+    const char*     f_src  = ts.d_src;
 
     uint32_t body_s = fj.body_start;
     uint32_t body_e = fj.body_end;
@@ -1549,7 +1358,7 @@ __global__ void k_classify_trivial(
         }
         if (has_asm && must_inline) {
             env.syms[sid].is_inline_asm = 1;
-            env.syms[sid].body_start = body_s | pch_body_bit;
+            env.syms[sid].body_start = body_s;
             env.syms[sid].body_end   = body_e;
             // Only suppress out-of-line emission when asm() references a parameter (may require constant "i" constraint!)
             if (asm_uses_param) fj.func_flags |= 2u;
@@ -1615,34 +1424,16 @@ __global__ void k_classify_trivial(
     }
 }
 
-struct PchClsMemo {
-    uint32_t key_bs;   // fj.body_start + 1u (0 = empty)
-    uint32_t key_be;   // fj.body_end
-    uint32_t res_kind; // 0 = non-const, 2 = is_inline_asm == 2
-    uint32_t val_lo;
-    uint32_t val_hi;
-    uint32_t pad;
-};
-static constexpr uint32_t PCH_CLS_MEMO_CAP = 16384u;
-
 // Stage A2 (ZERO STACK): strictly filters directly-called `bfs_alive` using `fast_may_be_const_range`
-// AND deduplicates identical PCH functions (`FJ_IN_PCH_TS`) across all TUs so each PCH helper is
-// evaluated ONCE instead of 400x!
 __global__ void k_classify_filter(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive,
     uint32_t bfs_alive,
     TuEnv* __restrict__ d_envs,
     uint32_t* __restrict__ d_const_cands,
-    uint32_t* __restrict__ d_cand_slots,
     uint32_t* __restrict__ d_cand_cnt,
-    PchClsMemo* __restrict__ d_pch_memo,
-    uint32_t* __restrict__ d_pch_dups,
-    uint32_t* __restrict__ d_pch_dup_slots,
-    uint32_t* __restrict__ d_dup_cnt,
     uint32_t pass1_only_calls_inline2)
 {
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
@@ -1656,12 +1447,11 @@ __global__ void k_classify_filter(
     uint32_t sid = fj.sym_id;
     if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) return;
 
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-    const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
-    const uint32_t* f_off  = in_pch ? pch_ts.d_off  : ts.d_off;
-    const uint32_t* f_len  = in_pch ? pch_ts.d_len  : ts.d_len;
-    const uint64_t* f_val  = in_pch ? pch_ts.d_val  : ts.d_val;
-    const char*     f_src  = in_pch ? pch_ts.d_src  : ts.d_src;
+    const uint8_t*  f_kind = ts.d_kind;
+    const uint32_t* f_off  = ts.d_off;
+    const uint32_t* f_len  = ts.d_len;
+    const uint64_t* f_val  = ts.d_val;
+    const char*     f_src  = ts.d_src;
 
     uint32_t body_s = fj.body_start;
     uint32_t body_e = fj.body_end;
@@ -1672,34 +1462,6 @@ __global__ void k_classify_filter(
     bool is_ret_cand = (tlen <= 4096u && k1 == TK_RETURN && __ldg(f_kind + body_e - 1) == TK_SEMI);
     bool is_if_cand  = (!is_ret_cand && k1 == TK_IF && body_s + 2 < body_e && __ldg(f_kind + body_s + 2) == TK_LPAREN);
     if (!is_ret_cand && !is_if_cand) return;
-
-    // Deduplicate identical PCH functions BEFORE running fast_may_be_const_range (400x less filter work!)
-    uint32_t pch_slot = UINT32_MAX;
-    if (in_pch && d_pch_memo) {
-        uint32_t kbs = body_s + 1u;
-        uint32_t slot = (body_s * 2654435761u) & (PCH_CLS_MEMO_CAP - 1u);
-        bool claimed = false, dup = false;
-        for (int pr = 0; pr < 64; pr++) {
-            uint32_t cur = atomicCAS(&d_pch_memo[slot].key_bs, 0u, kbs);
-            if (cur == 0u) {
-                d_pch_memo[slot].key_be = body_e;
-                claimed = true;
-                break;
-            }
-            if (cur == kbs) {
-                dup = true;
-                break;
-            }
-            slot = (slot + 1u) & (PCH_CLS_MEMO_CAP - 1u);
-        }
-        if (dup) {
-            uint32_t dpos = atomicAdd(d_dup_cnt, 1u);
-            d_pch_dups[dpos]      = jid;
-            d_pch_dup_slots[dpos] = slot;
-            return;
-        }
-        if (claimed) pch_slot = slot;
-    }
 
     bool accept = false;
     if (is_ret_cand) {
@@ -1731,14 +1493,12 @@ __global__ void k_classify_filter(
 
     uint32_t pos = atomicAdd(d_cand_cnt, 1u);
     d_const_cands[pos] = jid;
-    d_cand_slots[pos]  = pch_slot;
 }
 
 // Match `(` <-> `)` and `[` <-> `]` for ONLY the deduplicated `d_const_cands` (~50-1000 funcs, ~0.03ms!)
 // Enables O(1) paren peeling and O(1) sub-expression skipping inside `eval_const_cand_range`!
 __global__ void k_match_cand_parens(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_const_cands,
     uint32_t n_cands)
@@ -1746,9 +1506,8 @@ __global__ void k_match_cand_parens(
     uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
     if (idx >= n_cands) return;
     const FuncJob fj = d_flat_raw[d_const_cands[idx]];
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
-    const uint8_t* kinds = in_pch ? pch_ts.d_kind : ts.d_kind;
-    uint32_t*      match = in_pch ? pch_ts.d_match : ts.d_match;
+    const uint8_t* kinds = ts.d_kind;
+    uint32_t*      match = ts.d_match;
     uint32_t bs = fj.body_start, be = fj.body_end;
     if (!match || bs >= be) return;
     // For huge `if (cond) return expr; ...` funcs (e.g. t=9606), only match through the end of the `if` condition + return stmt!
@@ -2095,14 +1854,11 @@ __device__ bool eval_const_cand_range(
 // Stage B (1-thread/block persistent workers on ONLY deduplicated candidates!):
 __global__ void k_classify_const_eval(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_const_cands,
-    const uint32_t* __restrict__ d_cand_slots,
     uint32_t n_cands,
     uint32_t* __restrict__ d_next_cand,
     TuEnv* __restrict__ d_envs,
-    PchClsMemo* __restrict__ d_pch_memo,
     uint32_t* __restrict__ d_found_cnt,
     uint32_t* __restrict__ d_slow_trace = nullptr)
 {
@@ -2116,8 +1872,7 @@ __global__ void k_classify_const_eval(
         if (sid >= env.max_syms || env.syms[sid].is_inline_asm != 0) continue;
 
         uint64_t t0 = d_slow_trace ? clock64() : 0ULL;
-        bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-        const TokenStreamSoA& fts = in_pch ? pch_ts : ts;
+        const TokenStreamSoA& fts = ts;
         uint32_t body_s = fj.body_start;
         uint32_t body_e = fj.body_end;
         uint32_t tlen   = fj.tok_len;
@@ -2153,12 +1908,6 @@ __global__ void k_classify_const_eval(
                 env.syms[sid].is_inline_asm = 2;
                 env.syms[sid].body_start = vlo;
                 env.syms[sid].body_end   = vhi;
-                uint32_t slot = d_cand_slots[idx];
-                if (slot != UINT32_MAX && d_pch_memo) {
-                    d_pch_memo[slot].val_lo   = vlo;
-                    d_pch_memo[slot].val_hi   = vhi;
-                    d_pch_memo[slot].res_kind = 2u;
-                }
                 if (d_found_cnt) atomicAdd(d_found_cnt, 1u);
             }
         }
@@ -2173,34 +1922,9 @@ __global__ void k_classify_const_eval(
     }
 }
 
-// Scatter deduplicated PCH const-eval results back to all duplicate TUs in ~0.01ms!
-__global__ void k_classify_scatter_pch(
-    const FuncJob* __restrict__ d_flat_raw,
-    const uint32_t* __restrict__ d_pch_dups,
-    const uint32_t* __restrict__ d_pch_dup_slots,
-    uint32_t n_dups,
-    const PchClsMemo* __restrict__ d_pch_memo,
-    TuEnv* __restrict__ d_envs)
-{
-    uint32_t idx = blockIdx.x * blockDim.x + threadIdx.x;
-    if (idx >= n_dups) return;
-    uint32_t slot = d_pch_dup_slots[idx];
-    const PchClsMemo& m = d_pch_memo[slot];
-    if (m.res_kind != 2u) return;
-    const FuncJob& fj = d_flat_raw[d_pch_dups[idx]];
-    TuEnv& env = d_envs[fj.tu_id];
-    uint32_t sid = fj.sym_id;
-    if (sid < env.max_syms && env.syms[sid].is_inline_asm == 0) {
-        env.syms[sid].is_inline_asm = 2;
-        env.syms[sid].body_start    = m.val_lo;
-        env.syms[sid].body_end      = m.val_hi;
-    }
-}
-
 // Stage C (ZERO STACK, NO ConstEval, KERNEL-ONLY!): detects `is_inline_asm == 4` on ONLY directly-called live funcs!
 __global__ void k_classify_inline4(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_bfs_queue,
     const uint32_t* __restrict__ d_job_alive,
@@ -2233,13 +1957,11 @@ __global__ void k_classify_inline4(
         phash[pi] = env.params[ms + pi].name_hash;
     }
 
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-    const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
-    const uint32_t* f_off  = in_pch ? pch_ts.d_off  : ts.d_off;
-    const uint32_t* f_len  = in_pch ? pch_ts.d_len  : ts.d_len;
-    const uint64_t* f_val  = in_pch ? pch_ts.d_val  : ts.d_val;
-    const char*     f_src  = in_pch ? pch_ts.d_src  : ts.d_src;
-    uint32_t pch_body_bit = in_pch ? 0x80000000u : 0u;
+    const uint8_t*  f_kind = ts.d_kind;
+    const uint32_t* f_off  = ts.d_off;
+    const uint32_t* f_len  = ts.d_len;
+    const uint64_t* f_val  = ts.d_val;
+    const char*     f_src  = ts.d_src;
     uint32_t body_s = fj.body_start;
     uint32_t body_e = fj.body_end;
     uint64_t self_h = env.syms[sid].name_hash;
@@ -2302,7 +2024,7 @@ __global__ void k_classify_inline4(
     }
     if (if_param_mask != 0u && needs_inline4) {
         env.syms[sid].is_inline_asm = 4;
-        env.syms[sid].body_start = body_s | pch_body_bit;
+        env.syms[sid].body_start = body_s;
         env.syms[sid].body_end   = body_e;
         env.syms[sid].val        = (int64_t)if_param_mask;
     }
@@ -2315,11 +2037,9 @@ __global__ void k_classify_inline4(
 // Skips d_src string fetches for 98% of tokens (locals, typedefs, enums, vars, already-alive calls)!
 __global__ void k_reach_expand_block(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     FuncJob* __restrict__ d_flat_raw,
     TuEnv* __restrict__ d_envs,
     const uint32_t* __restrict__ d_sym_to_job,
-    uint32_t max_syms_tu,
     const uint32_t* __restrict__ d_front_curr,
     uint32_t front_cnt,
     uint32_t* __restrict__ d_job_alive,
@@ -2338,14 +2058,13 @@ __global__ void k_reach_expand_block(
 
     uint32_t tu_id = fj.tu_id;
     const TuEnv& env = d_envs[tu_id];
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
-    const uint8_t*  f_kind = in_pch ? pch_ts.d_kind : ts.d_kind;
-    const uint32_t* f_off  = in_pch ? pch_ts.d_off  : ts.d_off;
-    const uint32_t* f_len  = in_pch ? pch_ts.d_len  : ts.d_len;
-    const uint64_t* f_val  = in_pch ? pch_ts.d_val  : ts.d_val;
-    const char*     f_src  = in_pch ? pch_ts.d_src  : ts.d_src;
-    const uint32_t* my_s2j = d_sym_to_job + (size_t)tu_id * max_syms_tu;
-    uint32_t nsyms = (env.num_syms <= max_syms_tu) ? env.num_syms : max_syms_tu;
+    const uint8_t*  f_kind = ts.d_kind;
+    const uint32_t* f_off  = ts.d_off;
+    const uint32_t* f_len  = ts.d_len;
+    const uint64_t* f_val  = ts.d_val;
+    const char*     f_src  = ts.d_src;
+    const uint32_t* my_s2j = d_sym_to_job + env.sym_base;
+    uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
     const int32_t* sym_hash = env.sym_hash;
     const SymRec*  syms     = env.syms;
     uint32_t bs = fj.body_start;
@@ -2556,11 +2275,11 @@ __global__ void k_reach_compact_live(
 }
 
 // ============================================================
-// Cross-TU GPU Identical-Function Deduplication (GPU ICF — PCH + Non-PCH static inline!)
+// Cross-TU GPU Identical-Function Deduplication (GPU ICF of static inline functions)
 // ============================================================
 struct IcfHtEntry {
-    uint64_t key_lo; // 0 = empty (always OR'd with 1ULL for non-PCH, or (bs+1)<<32 for PCH)
-    uint64_t key_hi; // bit 63 = 1 for PCH, 0 for non-PCH
+    uint64_t key_lo; // 0 = empty
+    uint64_t key_hi;
     uint32_t canon_jid;
     uint32_t pad;
 };
@@ -2622,28 +2341,13 @@ __device__ inline bool icf_hash_func_sig(const TuEnv& env, uint32_t ftid, uint64
 __device__ inline bool icf_compute_key(
     const TokenStreamSoA& ts,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     const FuncJob& fj,
     uint64_t& out_lo,
-    uint64_t& out_hi,
-    bool& out_is_pch)
+    uint64_t& out_hi)
 {
     const TuEnv& env = d_envs[fj.tu_id];
-    int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
-    uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
-
-    // Case 1: PCH-resident function (`FJ_IN_PCH_TS`) -> O(1) exact token-range key (up to 4096 toks)!
-    if ((fj.func_flags & 256u) != 0u) {
-        if (pid < 0 || fj.sym_id >= pch_ns || fj.tok_len > 4096u) return false;
-        out_lo = ((uint64_t)(fj.body_start + 1u) << 32) | ((uint64_t)fj.body_end ^ ((uint64_t)(uint32_t)pid * 0x9e3779b1u));
-        out_hi = ((uint64_t)(uint32_t)pid) | ((uint64_t)env.compile_flags << 16) | (1ULL << 63);
-        out_is_pch = true;
-        return true;
-    }
-
-    // Case 2: Non-PCH `static inline` function -> 128-bit deep signature + token + symbol fingerprint!
-    // Supports post-PCH external/static function calls & global variables via zero-copy code + reloc remapping!
+    // A `static inline` function: fingerprint of its signature, tokens and symbols. Those of other files can have other numbers,
+    // so their names count, and calls of external or static functions and global variables are fine.
     if (!(fj.func_flags & 1u) || fj.tok_len < 4u || fj.tok_len > 2048u) return false;
     if (fj.type_id >= env.max_types) return false;
     const TypeRec& ft = env.types[fj.type_id];
@@ -2652,7 +2356,6 @@ __device__ inline bool icf_compute_key(
 
     uint64_t h0 = 14695981039346656037ULL;
     uint64_t h1 = 0x243f6a8885a308d3ULL;
-    icf_mix(h0, h1, (uint64_t)(uint32_t)(pid + 2));
     icf_mix(h0, h1, (uint64_t)env.compile_flags);
     icf_mix(h0, h1, (uint64_t)fj.tok_len);
     if (!icf_hash_type_deep(env, ft.base, 0, h0, h1)) return false;
@@ -2704,37 +2407,31 @@ __device__ inline bool icf_compute_key(
                 int32_t sid = tu_find_sym_ro(env, ts.d_src, env.sym_hash, tv, ts.d_src + off, len);
                 if (sid >= 0) {
                     const SymRec& sr = env.syms[sid];
-                    if ((uint32_t)sid < pch_ns) {
-                        icf_mix(h0, h1, ((uint64_t)sid << 8) | (uint64_t)sr.is_inline_asm | ((uint64_t)sr.kind << 4));
-                        if (sr.kind == SYM_ENUMVAL) icf_mix(h0, h1, (uint64_t)sr.val);
-                        else if (sr.is_inline_asm == 2) icf_mix(h0, h1, ((uint64_t)sr.body_end << 32) | (uint64_t)sr.body_start);
-                    } else {
-                        if (sr.kind == SYM_ENUMVAL) {
-                            icf_mix(h0, h1, (uint64_t)sr.val ^ 0xE11EULL);
-                        } else if (sr.kind == SYM_TYPEDEF) {
-                            if (!icf_hash_type_deep(env, sr.type_id, 0, h0, h1)) return false;
-                        } else if (sr.kind == SYM_FUNC) {
-                            if (sr.is_inline_asm == 1 || sr.is_inline_asm == 4) return false;
-                            uint64_t fmeta = ((uint64_t)sr.is_inline_asm << 16) | ((uint64_t)sr.linkage << 8) |
-                                             ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xF1000000ULL | ((uint64_t)(sr.marks & SM_NORETURN) << 32);
-                            icf_mix(h0, h1, fmeta);
-                            icf_mix(h0, h1, sr.name_hash ^ ((uint64_t)sr.name_len << 48));
-                            if (sr.is_inline_asm == 2) {
-                                icf_mix(h0, h1, ((uint64_t)sr.body_end << 32) | (uint64_t)sr.body_start);
-                            }
-                            if (sr.is_inline_asm != 3) {
-                                if (!icf_hash_func_sig(env, sr.type_id, h0, h1)) return false;
-                            }
-                        } else if (sr.kind == SYM_VAR) {
-                            if (sr.type_id >= env.max_types || env.types[sr.type_id].addr_space != 0) return false;
-                            uint64_t vmeta = ((uint64_t)sr.linkage << 8) |
-                                             ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xB1000000ULL;
-                            icf_mix(h0, h1, vmeta);
-                            icf_mix(h0, h1, sr.name_hash ^ ((uint64_t)sr.name_len << 48));
-                            if (!icf_hash_type_deep(env, sr.type_id, 0, h0, h1)) return false;
-                        } else {
-                            return false;
+                    if (sr.kind == SYM_ENUMVAL) {
+                        icf_mix(h0, h1, (uint64_t)sr.val ^ 0xE11EULL);
+                    } else if (sr.kind == SYM_TYPEDEF) {
+                        if (!icf_hash_type_deep(env, sr.type_id, 0, h0, h1)) return false;
+                    } else if (sr.kind == SYM_FUNC) {
+                        if (sr.is_inline_asm == 1 || sr.is_inline_asm == 4) return false;
+                        uint64_t fmeta = ((uint64_t)sr.is_inline_asm << 16) | ((uint64_t)sr.linkage << 8) |
+                                         ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xF1000000ULL | ((uint64_t)(sr.marks & SM_NORETURN) << 32);
+                        icf_mix(h0, h1, fmeta);
+                        icf_mix(h0, h1, sr.name_hash ^ ((uint64_t)sr.name_len << 48));
+                        if (sr.is_inline_asm == 2) {
+                            icf_mix(h0, h1, ((uint64_t)sr.body_end << 32) | (uint64_t)sr.body_start);
                         }
+                        if (sr.is_inline_asm != 3) {
+                            if (!icf_hash_func_sig(env, sr.type_id, h0, h1)) return false;
+                        }
+                    } else if (sr.kind == SYM_VAR) {
+                        if (sr.type_id >= env.max_types || env.types[sr.type_id].addr_space != 0) return false;
+                        uint64_t vmeta = ((uint64_t)sr.linkage << 8) |
+                                         ((sr.is_defined && sr.section != SEC_UNDEF) ? 1ULL : 0ULL) | 0xB1000000ULL;
+                        icf_mix(h0, h1, vmeta);
+                        icf_mix(h0, h1, sr.name_hash ^ ((uint64_t)sr.name_len << 48));
+                        if (!icf_hash_type_deep(env, sr.type_id, 0, h0, h1)) return false;
+                    } else {
+                        return false;
                     }
                 }
             }
@@ -2743,17 +2440,13 @@ __device__ inline bool icf_compute_key(
     }
 
     out_lo = h0 | 1ULL;
-    out_hi = h1 & ~(1ULL << 63);
-    out_is_pch = false;
+    out_hi = h1;
     return true;
 }
 
 __global__ void k_icf_claim(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     const FuncJob* __restrict__ d_jobs,
     uint32_t total_funcs,
     IcfHtEntry* __restrict__ d_ht,
@@ -2762,10 +2455,8 @@ __global__ void k_icf_claim(
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= total_funcs) return;
     uint64_t klo = 0ULL, khi = 0ULL;
-    bool is_pch = false;
     const FuncJob fj = d_jobs[jid];
-    if (!(fj.func_flags & (1u | 256u)) ||
-        !icf_compute_key(ts, d_envs, d_pch_envs, d_tu_pch_id, fj, klo, khi, is_pch)) {
+    if (!(fj.func_flags & 1u) || !icf_compute_key(ts, d_envs, fj, klo, khi)) {
         d_job_keys[jid * 2u] = 0ULL;
         return;
     }
@@ -2778,17 +2469,6 @@ __global__ void k_icf_claim(
         if (prev == 0ULL) {
             d_ht[slot].key_hi    = khi;
             d_ht[slot].canon_jid = jid;
-            // ONLY 1 winning thread per unique PCH body checks for TK_ASM/TK_STR/TK_STATIC!
-            // (C `goto` is 100% intra-function and safe to deduplicate!)
-            uint32_t bad_pch = 0u;
-            if (is_pch && pch_ts.d_kind != nullptr) {
-                uint32_t bs = fj.body_start, be = fj.body_end;
-                for (uint32_t p = bs; p <= be; p++) {
-                    uint8_t k = __ldg(pch_ts.d_kind + p);
-                    if (k == TK_ASM || k == TK_STR || k == TK_STATIC) { bad_pch = 1u; break; }
-                }
-            }
-            d_ht[slot].pad = bad_pch;
             return;
         }
         if (prev == klo) return; // someone already claimed this key_lo; Pass 2 verifies key_hi!
@@ -2804,7 +2484,7 @@ __global__ void k_icf_assign(
     uint32_t* __restrict__ d_job_par_id,
     uint32_t* __restrict__ d_icf_canon,
     uint8_t* __restrict__ d_icf_has_dup,
-    uint32_t* __restrict__ d_icf_stats) // [0]=pch_dups, [1]=nonpch_dups, [2]=fb_cnt
+    uint32_t* __restrict__ d_icf_stats) // [0]: duplicates, [1]: of these, compiled on their own after all
 {
     uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= total_funcs) return;
@@ -2818,14 +2498,13 @@ __global__ void k_icf_assign(
         uint64_t hlo = d_ht[slot].key_lo;
         if (hlo == 0ULL) return;
         if (hlo == klo && d_ht[slot].key_hi == khi) {
-            if (d_ht[slot].pad != 0u) return; // PCH body has TK_ASM/TK_STR/TK_STATIC -> skip ICF!
             uint32_t cid = d_ht[slot].canon_jid;
             if (cid != jid && cid < total_funcs) {
                 d_icf_canon[jid] = cid;
                 d_jobs[jid].func_flags |= 512u; // FJ_ICF_DUP
                 d_job_par_id[jid] = 0xFFFFFFFDu;
                 d_icf_has_dup[cid] = 1u;
-                atomicAdd(&d_icf_stats[(khi >> 63) ? 0u : 1u], 1u);
+                atomicAdd(&d_icf_stats[0], 1u);
             }
             return;
         }
@@ -2835,8 +2514,6 @@ __global__ void k_icf_assign(
 
 __global__ void k_icf_verify_canons(
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     const FuncJob* __restrict__ d_jobs,
     const IrOp* __restrict__ d_ir_arena,
     const IrFuncMeta* __restrict__ d_meta,
@@ -2851,8 +2528,6 @@ __global__ void k_icf_verify_canons(
         if (!d_icf_has_dup[cid]) continue;
         const FuncJob& fj = d_jobs[cid];
         const TuEnv& env = d_envs[fj.tu_id];
-        int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
-        uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
         const IrFuncMeta fm = d_meta[cid];
         uint32_t bad = (fj.error_code != 0 || fm.ir_len == 0u) ? 1u : 0u;
         uint32_t remap = 0u;
@@ -2867,12 +2542,12 @@ __global__ void k_icf_verify_canons(
                 } else {
                     uint32_t sid = (uint32_t)o.imm;
                     if (sid >= env.num_syms) bad = 1u;
-                    else if (sid >= pch_ns) remap = 1u;
+                    else remap = 1u;
                 }
             } else if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t sid = (uint32_t)o.imm;
                 if (sid >= env.num_syms) bad = 1u;
-                else if (sid >= pch_ns) remap = 1u;
+                else remap = 1u;
             }
         }
         bool any_bad   = (__ballot_sync(0xFFFFFFFFu, bad != 0u) != 0u);
@@ -2886,8 +2561,6 @@ __global__ void k_icf_verify_canons(
 __global__ void k_icf_resolve_dups(
     const char* __restrict__ d_src,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     FuncJob* __restrict__ d_jobs,
     const IrOp* __restrict__ d_ir_arena,
     IrFuncMeta* __restrict__ d_meta,
@@ -2908,11 +2581,9 @@ __global__ void k_icf_resolve_dups(
         return;
     }
     if (ok == 2u) {
-        // Verify every post-PCH sym_id referenced by canonical IR resolves with matching linkage in dup TU!
+        // Verify every sym_id referenced by canonical IR resolves with matching linkage in dup TU!
         const TuEnv& dup_env = d_envs[fj.tu_id];
         const TuEnv& can_env = d_envs[d_jobs[cid].tu_id];
-        int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
-        uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
         bool is_kern = (dup_env.compile_flags & CF_KERNEL_MODEL) != 0;
         const IrFuncMeta fm = d_meta[cid];
         const IrOp* ops = d_ir_arena + fm.ir_off;
@@ -2921,16 +2592,14 @@ __global__ void k_icf_resolve_dups(
             const IrOp o = ops[k];
             if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t csid = (uint32_t)o.imm;
-                if (csid >= pch_ns) {
-                    int32_t dsid = icf_remap_sym(can_env, dup_env, d_src, csid);
-                    if (dsid < 0) { all_ok = false; break; }
-                    if (!is_kern && o.op != IR_CALL_SYM) {
-                        const SymRec& csr = can_env.syms[csid];
-                        const SymRec& dsr = dup_env.syms[dsid];
-                        bool c_loc = (csr.linkage == LINK_STATIC || (csr.is_defined && csr.section != SEC_UNDEF));
-                        bool d_loc = (dsr.linkage == LINK_STATIC || (dsr.is_defined && dsr.section != SEC_UNDEF));
-                        if (c_loc != d_loc) { all_ok = false; break; }
-                    }
+                int32_t dsid = icf_remap_sym(can_env, dup_env, d_src, csid);
+                if (dsid < 0) { all_ok = false; break; }
+                if (!is_kern && o.op != IR_CALL_SYM) {
+                    const SymRec& csr = can_env.syms[csid];
+                    const SymRec& dsr = dup_env.syms[dsid];
+                    bool c_loc = (csr.linkage == LINK_STATIC || (csr.is_defined && csr.section != SEC_UNDEF));
+                    bool d_loc = (dsr.linkage == LINK_STATIC || (dsr.is_defined && dsr.section != SEC_UNDEF));
+                    if (c_loc != d_loc) { all_ok = false; break; }
                 }
             }
         }
@@ -2961,8 +2630,6 @@ __global__ void k_icf_mark_keep(
 __global__ void k_icf_scatter_code(
     const char* __restrict__ d_src,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     FuncJob* __restrict__ d_jobs,
     IrFuncMeta* __restrict__ d_meta,
     const uint32_t* __restrict__ d_icf_canon,
@@ -2988,11 +2655,9 @@ __global__ void k_icf_scatter_code(
             if (roff + cj.reloc_count <= reloc_arena_cap) {
                 const TuEnv& dup_env = d_envs[fj.tu_id];
                 const TuEnv& can_env = d_envs[cj.tu_id];
-                int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[fj.tu_id] : -1;
-                uint32_t pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
                 for (uint32_t r = 0; r < cj.reloc_count; r++) {
                     RelocRec rr = d_reloc_arena[cj.reloc_off + r];
-                    if (rr.target_kind == REL_SYM && rr.target_id >= pch_ns) {
+                    if (rr.target_kind == REL_SYM) {
                         int32_t dsid = icf_remap_sym(can_env, dup_env, d_src, rr.target_id);
                         if (dsid >= 0) rr.target_id = (uint32_t)dsid;
                     }
@@ -3030,10 +2695,9 @@ __global__ void k_icf_clear_dead_canons(
 // Kernel D1: Zero-Divergence 1-Warp-Per-Function Parser -> Compact Flat IR Arena!
 // Launched as <<<min(total_funcs, 640), 1>>> (up to 640 independent warps across 40 SMs = 16 blocks/SM, ZERO divergence!).
 // Warp-cooperative ballot-accelerated `(` <-> `)` and `[` <-> `]` matcher for all live functions!
-// Populates `ts.d_match` & `pch_ts.d_match` in <0.4ms so O(1) paren peeling, const_memo, & paren fast-paths fire!
+// Populates `ts.d_match` in <0.4ms so O(1) paren peeling, const_memo, & paren fast-paths fire!
 __global__ void k_match_func_parens(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const TuEnv* __restrict__ d_envs,
     const FuncJob* __restrict__ d_jobs,
     const uint32_t* __restrict__ d_sorted_job_idx,
@@ -3056,10 +2720,8 @@ __global__ void k_match_func_parens(
         if (slot >= num_jobs) break;
         uint32_t jid = d_sorted_job_idx ? d_sorted_job_idx[slot] : slot;
         const FuncJob fj = d_jobs[jid];
-        bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
-        if (in_pch && (fj.func_flags & 512u)) continue; // Canonical PCH job already matches pch_ts.d_match!
-        const uint8_t* kinds = in_pch ? pch_ts.d_kind : ts.d_kind;
-        uint32_t*      match = in_pch ? pch_ts.d_match : ts.d_match;
+        const uint8_t* kinds = ts.d_kind;
+        uint32_t*      match = ts.d_match;
         uint32_t bs = fj.body_start;
         uint32_t be = fj.body_end;
         if (!match || bs >= be) continue;
@@ -3119,7 +2781,6 @@ __global__ void k_match_func_parens(
 // Runs ONLY on `bfs_alive` functions (~55K instead of 3.04M)!
 __global__ void k_match_inline_helper_parens(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     const FuncJob* __restrict__ d_flat_raw,
     const uint32_t* __restrict__ d_bfs_queue,
     uint32_t bfs_alive,
@@ -3130,9 +2791,8 @@ __global__ void k_match_inline_helper_parens(
     uint32_t jid = d_bfs_queue[idx];
     const FuncJob fj = d_flat_raw[jid];
     if (!(fj.func_flags & 2u)) return; // only pruned inline-only helpers (standalone live funcs matched above!)
-    bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_kind != nullptr);
-    const uint8_t* kinds = in_pch ? pch_ts.d_kind : ts.d_kind;
-    uint32_t*      match = in_pch ? pch_ts.d_match : ts.d_match;
+    const uint8_t* kinds = ts.d_kind;
+    uint32_t*      match = ts.d_match;
     uint32_t bs = fj.body_start, be = fj.body_end;
     if (!match || bs >= be) return;
     uint32_t pstk[64], bstk[32];
@@ -3484,7 +3144,6 @@ __device__ __noinline__ bool par_static_eval_fp(
 
 __global__ void k_par_local_static_init(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     TuEnv* __restrict__ d_envs,
     const DeferredLocalStaticInit* __restrict__ d_items,
     uint32_t n_items)
@@ -3504,7 +3163,7 @@ __global__ void k_par_local_static_init(
 
     const DeferredLocalStaticInit it = d_items[bi];
     TuEnv& env = d_envs[it.tu_id];
-    const TokenStreamSoA& cts = (it.in_pch && pch_ts.d_kind) ? pch_ts : ts;
+    const TokenStreamSoA& cts = ts;
     const uint8_t*  kinds = cts.d_kind;
     const uint32_t* dm    = cts.d_match;
     const TypeRec& at = env.types[it.decl_tid];
@@ -3686,7 +3345,7 @@ __global__ void k_par_local_static_init(
 
 // In backend_parse_*.hip
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
-__global__ void k_parse_to_ir(TokenStreamSoA ts, TokenStreamSoA pch_ts, TuEnv* __restrict__ d_envs, FuncJob* __restrict__ d_jobs, const uint32_t* __restrict__ d_sorted_job_idx, uint32_t num_jobs, uint32_t* __restrict__ d_next_job,
+__global__ void k_parse_to_ir(TokenStreamSoA ts, TuEnv* __restrict__ d_envs, FuncJob* __restrict__ d_jobs, const uint32_t* __restrict__ d_sorted_job_idx, uint32_t num_jobs, uint32_t* __restrict__ d_next_job,
     FuncScratch* __restrict__ d_scratches, IrOp* __restrict__ d_ir_arena, uint32_t* __restrict__ d_ir_bump, uint32_t ir_arena_cap, IrFuncMeta* __restrict__ d_meta, ForkQueue forks, const uint32_t* __restrict__ d_skip,
     const uint32_t* __restrict__ d_again, uint32_t n_again, DeferredLocalStaticInit* __restrict__ d_def_static, uint32_t* __restrict__ d_def_static_cnt, uint32_t table_mul, ParseTraceRec* __restrict__ d_trace);
 
@@ -3850,8 +3509,6 @@ __global__ void k_post_ir_scan(
     const uint8_t* __restrict__ d_data,
     const char* __restrict__ d_src,
     TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     FuncJob* __restrict__ d_jobs,
     const IrOp* __restrict__ d_ir_arena,
     const IrFuncMeta* __restrict__ d_meta,
@@ -3869,14 +3526,12 @@ __global__ void k_post_ir_scan(
         TuEnv& env = d_envs[tu];
         uint32_t nsyms = (env.num_syms <= env.max_syms) ? env.num_syms : env.max_syms;
         bool need_remap = false;
-        uint32_t can_tu = tu, pch_ns = 0u;
+        uint32_t can_tu = tu;
         if ((fl & 512u) && d_icf_canon && d_icf_ok) {
             uint32_t cid = d_icf_canon[jid];
             if (cid < total_funcs && d_icf_ok[cid] == 2u) {
                 need_remap = true;
                 can_tu = d_jobs[cid].tu_id;
-                int32_t pid = (d_pch_envs && d_tu_pch_id) ? (int32_t)d_tu_pch_id[tu] : -1;
-                pch_ns = (pid >= 0) ? d_pch_envs[pid].num_syms : 0u;
             }
         }
         const IrFuncMeta fm = d_meta[jid];
@@ -3887,7 +3542,7 @@ __global__ void k_post_ir_scan(
             if (o.op == IR_INLINE_ASM) my_asm = 1u;
             if (ir_refs_sym(o.op, o.r2)) {
                 uint32_t tsid = (uint32_t)o.imm;
-                if (need_remap && tsid >= pch_ns) {
+                if (need_remap) {
                     int32_t dsid = icf_remap_sym(d_envs[can_tu], env, d_src, tsid);
                     if (dsid < 0) continue;
                     tsid = (uint32_t)dsid;
@@ -4296,14 +3951,14 @@ struct BackendPool {
     DevBuf csecs, cdata, asm_text;
     DevBuf raw_jobs, fcnt, foff, decl_scratches, deferred_decls, deferred_structs, deferred_inits;
     DevBuf def_claimed, live_def_idx, slow_structs, pend_a, pend_b;
-    DevBuf top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
+    DevBuf file_counts, top_asm_room, pre_items, pre_cnts, pre_next, pre_seg_n, pre_seg_parts, pre_parts, pre_place, pre_part_n, pre_part_first, pre_raw, pre_packed, pre_use_n, pre_use_first, pre_win_n, pre_file_windows, pre_file_of, ao_base, ao_info, ao_names, ao_heads, ao_bloom, ao_counts, ao_packs, ao_progress, ao_rest, place_keys, place_vals, long_strings;
     DevBuf jobs, raw_flat_jobs, job_alive, front_a, front_b, live_cnt, live_off;
     DevBuf keys_in, keys_out, vals_in, vals_out;
     DevBuf ir_arena, meta, bumps, scratches, outgrown, flow_scratch, flow_trace, ir_info, ir_edges, ir_level, data_owners;
     DevBuf ir_to_byte, code_arena, reloc_arena;
     DevBuf elf_out, elf_szs, elf_offs, sym_map, elf_buf, prim_tmp;
     DevBuf mini_cnts, mini_offs, mini_funcs, mini_aliases, mini_ops, mini_strs, mini_asms;
-    DevBuf parse_trace, opt_trace, pch_memo;
+    DevBuf parse_trace, opt_trace;
     DevBuf fork_tasks, fork_roots, fork_mem, fork_again, job_skip, parse_ctl, static_inits;
     DevBuf icf_ht, icf_keys, icf_canon, icf_has_dup, icf_ok, icf_fb, icf_stats;
     hipEvent_t ev0 = nullptr, ev1 = nullptr;
@@ -4323,7 +3978,7 @@ struct BackendPool {
         raw_jobs.release(); fcnt.release(); foff.release(); decl_scratches.release();
         deferred_decls.release(); deferred_structs.release(); deferred_inits.release();
         def_claimed.release(); live_def_idx.release(); slow_structs.release(); pend_a.release(); pend_b.release();
-        top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
+        file_counts.release(); top_asm_room.release(); for (DevBuf* b : {&ao_base, &ao_info, &ao_names, &ao_heads, &ao_bloom, &ao_counts, &ao_packs, &ao_progress, &ao_rest, &place_keys, &place_vals, &long_strings, &pre_next, &pre_seg_n, &pre_seg_parts, &pre_parts, &pre_place, &pre_part_n, &pre_part_first, &pre_raw, &pre_packed, &pre_use_n, &pre_use_first, &pre_win_n, &pre_file_windows, &pre_file_of}) b->release(); pre_items.release(); pre_cnts.release();
         jobs.release(); raw_flat_jobs.release(); job_alive.release();
         front_a.release(); front_b.release(); live_cnt.release(); live_off.release();
         keys_in.release(); keys_out.release(); vals_in.release(); vals_out.release();
@@ -4333,7 +3988,7 @@ struct BackendPool {
         sym_map.release(); elf_buf.release(); prim_tmp.release();
         mini_cnts.release(); mini_offs.release(); mini_funcs.release();
         mini_aliases.release(); mini_ops.release(); mini_strs.release(); mini_asms.release();
-        parse_trace.release(); opt_trace.release(); pch_memo.release();
+        parse_trace.release(); opt_trace.release();
         for (DevBuf* b : {&fork_tasks, &fork_roots, &fork_mem, &fork_again, &job_skip, &parse_ctl, &static_inits}) b->release();
         icf_ht.release(); icf_keys.release(); icf_canon.release();
         icf_has_dup.release(); icf_ok.release(); icf_fb.release(); icf_stats.release();
@@ -4343,8 +3998,8 @@ struct BackendPool {
 };
 
 // Two batches can be in the back end: the functions of one are compiled while another thread does the declarations of the
-// next. What holds declarations exists twice, what only the functions need once.
-static BackendPool g_backend_pools[2], g_functions_pool;
+// next. What holds declarations exists twice, what only one of the halves needs once.
+static BackendPool g_backend_pools[2], g_declarations_pool, g_functions_pool;
 
 // How much stack the GPU code that is launched next has. The setting counts for all threads, and with more stack than usual there
 // is only enough memory for one of them at a time.
@@ -4379,7 +4034,7 @@ static std::string tokens_text(const TokenStreamSoA& ts, uint32_t k, uint32_t n)
 }
 
 void gpu_release_backend_pool() {
-    for (BackendPool* p : {&g_backend_pools[0], &g_backend_pools[1], &g_functions_pool}) p->release_all();
+    for (BackendPool* p : {&g_backend_pools[0], &g_backend_pools[1], &g_declarations_pool, &g_functions_pool}) p->release_all();
     ir_optimize_flat_release();
 }
 
@@ -4587,6 +4242,16 @@ static FileItems find_declarations(BackendPool& P, const TokenStreamSoA& ts, uin
     return f;
 }
 
+static std::vector<FileCounts> count_declared(BackendPool& P, const FileItems& f, uint32_t num_tus) {
+    std::vector<FileCounts> h(num_tus);
+    if (!f.n_items) return h;
+    FileCounts* d = P.file_counts.ensure<FileCounts>(num_tus);
+    HIP_CHECK(hipMemsetAsync(d, 0, sizeof(FileCounts) * num_tus));
+    k_count_declared<<<f.n_windows, 128>>>(f, (const uint32_t*)P.top_asm_room.ptr, d);
+    HIP_CHECK(hipMemcpy(h.data(), d, sizeof(FileCounts) * num_tus, hipMemcpyDeviceToHost));
+    return h;
+}
+
 // Places the variables that are only noted so far, see INIT_PLACE. n: all records in d_inits
 static void place_noted_vars(BackendPool& P, const TokenStreamSoA& ts, DeferredGlobalInit* d_inits, uint32_t n, TuEnv* d_envs, uint32_t num_tus) {
     if (!n) return;
@@ -4598,267 +4263,6 @@ static void place_noted_vars(BackendPool& P, const TokenStreamSoA& ts, DeferredG
     void* d_tmp = P.prim_tmp.ensure<uint8_t>(bytes + 16);
     HIP_CHECK(hipcub::DeviceRadixSort::SortPairs(d_tmp, bytes, d_keys, d_keys + n, d_vals, d_vals + n, n, 0, 48)); // 16 bits are enough for the files
     k_place_vars<<<num_tus, 1>>>(ts, d_inits, d_envs, num_tus, d_keys + n, d_vals + n, n);
-}
-
-// Builds the shared headers once; returns the full tables as a TuTable bit mask.
-static uint32_t build_multi_pch_once(
-    const GpuVfs& vfs,
-    const std::vector<int32_t>& synth_pch_fids,
-    uint32_t compile_flags,
-    GpuPchContext& out_pch,
-    double& out_ms,
-    TableScale& scale, bool first)
-{
-    out_ms = 0.0;
-    uint32_t K = (uint32_t)synth_pch_fids.size();
-    if (K == 0) return 0u;
-    auto t0 = std::chrono::high_resolution_clock::now();
-
-    std::vector<TuDesc> h_ptus(K);
-    for (uint32_t k = 0; k < K; k++) {
-        memset(&h_ptus[k], 0, sizeof(TuDesc));
-        h_ptus[k].tu_id = k;
-        h_ptus[k].vfs_file_id = synth_pch_fids[k];
-    }
-    TuDesc* d_ptus = nullptr;
-    HIP_CHECK(gpu_malloc(&d_ptus, sizeof(TuDesc) * K));
-    HIP_CHECK(hipMemcpy(d_ptus, h_ptus.data(), sizeof(TuDesc) * K, hipMemcpyHostToDevice));
-
-    double fe_ms = 0.0;
-    gpu_run_frontend_pchs(vfs, d_ptus, K, out_pch.pch_ts, fe_ms);
-
-    // Single-slab VRAM allocation for ALL K PCH TuEnvs (per-PCH token average + compact K>=8 sizing!)
-    auto ta0 = std::chrono::high_resolution_clock::now();
-    uint32_t avg_pch_toks = out_pch.pch_ts.file_tokens / (K ? K : 1u);
-    bool small_pch = (avg_pch_toks < 60000u);
-    bool wide_pch  = (!small_pch && K >= 8u);
-    static ScaleMemory sizes;
-    const uint32_t kind = compile_flags * 4u + (small_pch ? 1u : 0u) + (wide_pch ? 2u : 0u);
-    if (first) scale = sizes.start(kind, K);
-    const uint32_t P_TYPES  = scale.mul[TBL_TYPES] * (small_pch ? 8192  : (wide_pch ? 32768 : 49152));
-    const uint32_t P_FIELDS = scale.mul[TBL_FIELDS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
-    const uint32_t P_PARAMS = scale.mul[TBL_PARAMS] * (small_pch ? 16384 : (wide_pch ? 65536 : 98304));
-    const uint32_t P_SYMS   = scale.mul[TBL_SYMS] * (small_pch ? 8192  : (wide_pch ? 36864 : 49152));
-    const uint32_t P_RODATA = scale.mul[TBL_RODATA] * (small_pch ? (64 * 1024) : (256 * 1024));
-    const uint32_t P_DATA   = scale.mul[TBL_DATA] * (small_pch ? (64 * 1024) : (256 * 1024));
-    const uint32_t P_DRELOC = scale.mul[TBL_DRELOCS] * (small_pch ? 2048  : 8192);
-    const uint32_t P_SYNTH  = scale.mul[TBL_SYNTH] * (small_pch ? (16 * 1024) : (64 * 1024));
-    const uint32_t P_ASMTXT = scale.mul[TBL_ASM] * (small_pch ? (16 * 1024) : (64 * 1024));
-    const uint32_t P_JOBS   = scale.mul[TBL_JOBS] * (small_pch ? 4096  : (wide_pch ? 20480 : 24576));
-
-    auto align256 = [](size_t v) -> size_t { return (v + 255u) & ~size_t(255u); };
-    size_t off_types   = 0;
-    size_t off_fields  = align256(off_types   + sizeof(TypeRec) * K * P_TYPES);
-    size_t off_params  = align256(off_fields  + sizeof(FieldRec) * K * P_FIELDS);
-    size_t off_rodata  = align256(off_params  + sizeof(FuncParamRec) * K * P_PARAMS);
-    size_t off_drelocs = align256(off_rodata  + (size_t)K * P_RODATA);
-    size_t off_synth   = align256(off_drelocs + sizeof(RelocRec) * K * P_DRELOC);
-    size_t off_csecs   = align256(off_synth   + (size_t)K * P_SYNTH);
-    size_t off_cdata   = align256(off_csecs   + sizeof(CustomSecRec) * K * MAX_CUSTOM_SECS_TU);
-    size_t off_asmtxt  = align256(off_cdata   + sizeof(CustomDataItem) * K * MAX_CDATA_ITEMS_TU);
-    size_t off_envs    = align256(off_asmtxt  + (size_t)K * P_ASMTXT);
-    size_t off_jobs    = align256(off_envs    + sizeof(TuEnv) * K);
-    // Group 0xFF-initialized hash tables contiguously -> ONE hipMemsetAsync!
-    size_t off_shash   = align256(off_jobs    + sizeof(FuncJob) * K * P_JOBS);
-    size_t off_thash   = align256(off_shash   + sizeof(int32_t) * K * TU_SYM_HASH_CAP);
-    size_t end_ff      = align256(off_thash   + sizeof(int32_t) * K * TU_SYM_HASH_CAP);
-    // Group 0x00-initialized slabs contiguously -> ONE hipMemsetAsync!
-    size_t off_data    = end_ff;
-    size_t off_syms    = align256(off_data    + (size_t)K * P_DATA);
-    size_t off_fcnt    = align256(off_syms    + sizeof(SymRec) * K * P_SYMS);
-    size_t total_slab  = align256(off_fcnt    + sizeof(uint32_t) * K);
-
-    uint8_t* d_slab = nullptr;
-    HIP_CHECK(gpu_malloc(&d_slab, total_slab));
-    out_pch.d_slab_types   = d_slab + off_types;
-    out_pch.d_slab_fields  = d_slab + off_fields;
-    out_pch.d_slab_params  = d_slab + off_params;
-    out_pch.d_slab_rodata  = d_slab + off_rodata;
-    out_pch.d_slab_drelocs = d_slab + off_drelocs;
-    out_pch.d_slab_synth   = d_slab + off_synth;
-    out_pch.d_slab_csecs   = d_slab + off_csecs;
-    out_pch.d_slab_cdata   = d_slab + off_cdata;
-    out_pch.d_slab_asmtxt  = d_slab + off_asmtxt;
-    out_pch.d_pch_envs     = d_slab + off_envs;
-    out_pch.d_pch_raw_jobs = d_slab + off_jobs;
-    out_pch.d_slab_shash   = d_slab + off_shash;
-    out_pch.d_slab_thash   = d_slab + off_thash;
-    out_pch.d_slab_data    = d_slab + off_data;
-    out_pch.d_slab_syms    = d_slab + off_syms;
-    out_pch.d_pch_fcnt     = (uint32_t*)(d_slab + off_fcnt);
-
-    HIP_CHECK(hipMemsetAsync(d_slab + off_shash, 0xFF, end_ff - off_shash));
-    HIP_CHECK(hipMemsetAsync(d_slab + off_data,  0x00, total_slab - off_data));
-
-    std::vector<TuEnv> hp(K);
-    for (uint32_t k = 0; k < K; k++) {
-        TuEnv& e = hp[k];
-        memset(&e, 0, sizeof(e));
-        e.types           = (TypeRec*)out_pch.d_slab_types     + (size_t)k * P_TYPES;   e.max_types       = P_TYPES;
-        e.fields          = (FieldRec*)out_pch.d_slab_fields   + (size_t)k * P_FIELDS;  e.max_fields      = P_FIELDS;
-        e.params          = (FuncParamRec*)out_pch.d_slab_params + (size_t)k * P_PARAMS; e.max_params     = P_PARAMS;
-        e.syms            = (SymRec*)out_pch.d_slab_syms       + (size_t)k * P_SYMS;    e.max_syms        = P_SYMS;
-        e.sym_hash        = (int32_t*)out_pch.d_slab_shash     + (size_t)k * TU_SYM_HASH_CAP;
-        e.tag_hash        = (int32_t*)out_pch.d_slab_thash     + (size_t)k * TU_SYM_HASH_CAP;
-        e.rodata          = (uint8_t*)out_pch.d_slab_rodata    + (size_t)k * P_RODATA;  e.rodata_cap      = P_RODATA;
-        e.data            = (uint8_t*)out_pch.d_slab_data      + (size_t)k * P_DATA;    e.data_cap        = P_DATA;
-        e.data_relocs     = (RelocRec*)out_pch.d_slab_drelocs  + (size_t)k * P_DRELOC;  e.max_data_relocs = P_DRELOC;
-        e.synth_names     = (char*)out_pch.d_slab_synth        + (size_t)k * P_SYNTH;   e.synth_cap       = P_SYNTH;
-        e.stack_bytes     = GPU_STACK_BYTES * scale.mul[TBL_STACK];
-        e.single_threaded = 1u;
-        e.compile_flags   = compile_flags;
-        e.custom_secs     = (CustomSecRec*)out_pch.d_slab_csecs  + (size_t)k * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = (CustomDataItem*)out_pch.d_slab_cdata + (size_t)k * MAX_CDATA_ITEMS_TU; e.max_cdata_items = MAX_CDATA_ITEMS_TU;
-        e.asm_text        = (char*)out_pch.d_slab_asmtxt       + (size_t)k * P_ASMTXT;  e.asm_text_cap    = P_ASMTXT;
-        e.wave_src        = out_pch.pch_ts.d_src;
-        e.text            = out_pch.pch_ts.shared;
-        e.text_base       = e.text.d_base + (size_t)k * e.text.n_segs;
-        e.pch_src         = nullptr; // names are marked at the end, by k_tag_pch_env_offsets
-    }
-    HIP_CHECK(hipMemcpy(out_pch.d_pch_envs, hp.data(), sizeof(TuEnv) * K, hipMemcpyHostToDevice));
-
-    BackendPool& P = g_backend_pools[0];
-    const uint32_t sm_cnt_p = (uint32_t)gpu_dev_info().sm_count;
-    uint32_t p_struct_w = small_pch ? ((sm_cnt_p < 64u) ? sm_cnt_p : 64u) : (sm_cnt_p * 4u);
-    uint32_t p_scr_cnt  = (K > p_struct_w) ? K : p_struct_w;
-    DeclScratch* d_dscr = P.decl_scratches.ensure<DeclScratch>(p_scr_cnt);
-    uint32_t* d_next = P.bumps.ensure<uint32_t>(24); // [8]=tu_next, [9]=def_func_cnt, [10]=def_struct_cnt, [16]=def_struct_next, [17]=def_init_cnt, [18]=def_init_next
-    uint32_t max_pch_def = (out_pch.pch_ts.file_tokens / 8u) + 8192u;
-    if (max_pch_def > 512u * 1024u) max_pch_def = 512u * 1024u;
-    max_pch_def *= scale.mul[TBL_DECLS];
-    DeferredFuncDecl* d_pch_def = P.deferred_decls.ensure<DeferredFuncDecl>(max_pch_def);
-    uint32_t max_pch_dstr = (out_pch.pch_ts.file_tokens / 16u) + 4096u;
-    if (max_pch_dstr > 131072u) max_pch_dstr = 131072u;
-    DeferredStructDef* d_pch_dstr = P.deferred_structs.ensure<DeferredStructDef>(max_pch_dstr);
-    uint32_t max_pch_dinit = 32768u;
-    DeferredGlobalInit* d_pch_dinit = P.deferred_inits.ensure<DeferredGlobalInit>(max_pch_dinit);
-    HIP_CHECK(hipMemsetAsync(d_next + 8, 0, sizeof(uint32_t) * 12));
-    auto ta1 = std::chrono::high_resolution_clock::now();
-    bool tr_p = (getenv("HIP_CC_TRACE") != nullptr);
-    hipEvent_t pe0 = nullptr, pe1 = nullptr, pe2 = nullptr, pe3 = nullptr;
-    if (tr_p) {
-        HIP_CHECK(hipEventCreate(&pe0)); HIP_CHECK(hipEventCreate(&pe1));
-        HIP_CHECK(hipEventCreate(&pe2)); HIP_CHECK(hipEventCreate(&pe3));
-        HIP_CHECK(hipEventRecord(pe0));
-    }
-    const FileItems pre = find_declarations(P, out_pch.pch_ts, K);
-    AoRun any{};
-    any.ts = out_pch.pch_ts; any.n_files = K; any.envs = (TuEnv*)out_pch.d_pch_envs;
-    any.jobs = (FuncJob*)out_pch.d_pch_raw_jobs; any.max_jobs = P_JOBS; any.num_jobs = out_pch.d_pch_fcnt;
-    any.funcs = d_pch_def; any.num_funcs = d_next + 9; any.max_funcs = max_pch_def;
-    any.structs = d_pch_dstr; any.num_structs = d_next + 10; any.max_structs = max_pch_dstr;
-    any.inits = d_pch_dinit; any.num_inits = d_next + 17; any.max_inits = max_pch_dinit;
-    uint32_t any_items = 0u, any_rounds = 0u;
-    declare_in_any_order(P, any, pre, sm_cnt_p * 6u, any_items, any_rounds);
-    k_decl_pass<<<K, 32>>>(
-        out_pch.pch_ts, d_ptus, nullptr, K, d_next + 8,
-        (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, P_JOBS,
-        out_pch.d_pch_fcnt, d_dscr, d_pch_def, d_next + 9, max_pch_def,
-        d_pch_dstr, d_next + 10, max_pch_dstr, nullptr,
-        d_pch_dinit, d_next + 17, max_pch_dinit, pre);
-    if (pre.asm_room) k_top_asm_copy<<<pre.n_windows, 256>>>(out_pch.pch_ts, pre, (TuEnv*)out_pch.d_pch_envs);
-    if (tr_p) HIP_CHECK(hipEventRecord(pe1));
-    // Phase 3B-Struct: Zero-divergence 1-thread-per-block field parse + iterative SysV AMD64 layout on all cores
-    k_decl_deferred_structs<<<p_struct_w, 1>>>(
-        out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, d_next + 16,
-        (TuEnv*)out_pch.d_pch_envs, d_dscr);
-    uint32_t p_passes = 0u, p_rem = 0u; // only the per-file trace reports these
-    layout_all_deferred_structs(P, out_pch.pch_ts, d_pch_dstr, d_next + 10, max_pch_dstr, (TuEnv*)out_pch.d_pch_envs, d_dscr, p_scr_cnt,
-                                d_next + 20, sm_cnt_p * 2u, sm_cnt_p, p_passes, p_rem);
-    k_ao_size_arrays<<<K * 8u, 64>>>(K, (TuEnv*)out_pch.d_pch_envs);
-    uint32_t noted = 0u;
-    HIP_CHECK(hipMemcpy(&noted, d_next + 17, sizeof(noted), hipMemcpyDeviceToHost));
-    place_noted_vars(P, out_pch.pch_ts, d_pch_dinit, std::min(noted, max_pch_dinit), (TuEnv*)out_pch.d_pch_envs, K);
-    if (tr_p) HIP_CHECK(hipEventRecord(pe2));
-    k_decl_deferred_funcs<<<sm_cnt_p * 16u, 32>>>(
-        out_pch.pch_ts, d_pch_def, d_next + 9, max_pch_def,
-        (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, P_JOBS);
-    k_decl_deferred_inits<<<sm_cnt_p * 6u, 32>>>(
-        out_pch.pch_ts, d_pch_dinit, nullptr, d_next + 17, max_pch_dinit, d_next + 18,
-        (TuEnv*)out_pch.d_pch_envs);
-    k_clear_sym_hash_ro<<<(K + 63u) / 64u, 64>>>((TuEnv*)out_pch.d_pch_envs, K);
-    if (tr_p) {
-        HIP_CHECK(hipEventRecord(pe3));
-        HIP_CHECK(hipEventSynchronize(pe3));
-        float m3a = 0, m3s = 0, m3f = 0;
-        HIP_CHECK(hipEventElapsedTime(&m3a, pe0, pe1));
-        HIP_CHECK(hipEventElapsedTime(&m3s, pe1, pe2));
-        HIP_CHECK(hipEventElapsedTime(&m3f, pe2, pe3));
-        double alloc_ms = std::chrono::duration<double, std::milli>(ta1 - ta0).count();
-        uint32_t h_cnts[2] = {};
-        HIP_CHECK(hipMemcpy(h_cnts, d_next + 9, sizeof(uint32_t) * 2, hipMemcpyDeviceToHost));
-        fprintf(stderr, "[TRACE-PCH-SPLIT] alloc=%.2fms | 3A=%.2fms | 3B-Struct=%.2fms(n=%u) | 3B-Func=%.2fms(n=%u)\n",
-                alloc_ms, m3a, m3s, h_cnts[1], m3f, h_cnts[0]);
-        fflush(stderr);
-        hipEventDestroy(pe0); hipEventDestroy(pe1); hipEventDestroy(pe2); hipEventDestroy(pe3);
-    }
-    k_tag_pch_env_offsets<<<K, 256>>>(
-        (TuEnv*)out_pch.d_pch_envs, (FuncJob*)out_pch.d_pch_raw_jobs, out_pch.d_pch_fcnt, K, P_JOBS);
-
-    std::vector<TuEnv> hp_post(K);
-    HIP_CHECK(hipMemcpy(hp_post.data(), out_pch.d_pch_envs, sizeof(TuEnv) * K, hipMemcpyDeviceToHost));
-    uint32_t max_syms = 0, full = 0, n_defs = 0;
-    HIP_CHECK(hipMemcpy(&n_defs, d_next + 9, sizeof(uint32_t), hipMemcpyDeviceToHost));
-    if (n_defs > max_pch_def) full |= 1u << TBL_DECLS;
-    for (uint32_t k = 0; k < K; k++) {
-        full |= tu_full_tables(hp_post[k]);
-        tu_table_needs(hp_post[k], scale.need);
-        if (hp_post[k].num_syms > max_syms) max_syms = hp_post[k].num_syms;
-    }
-    // Defer copying 40-50MB pch_ts.d_src to host until rare Full-GAS fallback actually needs it (0ms on 100% of builds!)
-    out_pch.h_pch_src.clear();
-    gpu_free(d_ptus);
-
-    out_pch.num_pchs     = K;
-    out_pch.pch_max_jobs = P_JOBS;
-    out_pch.max_pch_syms = max_syms;
-    auto t1 = std::chrono::high_resolution_clock::now();
-    out_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
-    if (getenv("HIP_CC_TRACE")) {
-        fprintf(stderr, "[TRACE-PCH] Built %u PCHs in %.2fms (fe=%.2fms, decl=%.2fms, pch_toks=%u, pch_src=%.2fMB, max_syms=%u)\n",
-                K, out_ms, fe_ms, out_ms - fe_ms, out_pch.pch_ts.file_tokens, out_pch.pch_ts.src_size / 1048576.0, max_syms);
-        fflush(stderr);
-    }
-    if (!full) sizes.keep(kind, K, scale);
-    return full;
-}
-
-void gpu_release_multi_pch(GpuPchContext& p) {
-    if (p.pch_ts.d_src) gpu_free(p.pch_ts.d_src);
-    if (p.pch_ts.d_kind) {
-        gpu_free(p.pch_ts.d_kind); gpu_free(p.pch_ts.d_off); gpu_free(p.pch_ts.d_len); gpu_free(p.pch_ts.d_val);
-        gpu_free(p.pch_ts.d_flags); gpu_free(p.pch_ts.d_match); gpu_free(p.pch_ts.d_depth); gpu_free(p.pch_ts.d_line);
-    }
-    if (p.d_slab_types) gpu_free(p.d_slab_types);
-    p.d_pch_envs = nullptr; p.d_pch_raw_jobs = nullptr; p.d_pch_fcnt = nullptr;
-    p.d_slab_types = nullptr; p.d_slab_fields = nullptr; p.d_slab_params = nullptr; p.d_slab_syms = nullptr;
-    p.d_slab_shash = nullptr; p.d_slab_thash = nullptr; p.d_slab_rodata = nullptr; p.d_slab_data = nullptr;
-    p.d_slab_drelocs = nullptr; p.d_slab_synth = nullptr; p.d_slab_csecs = nullptr; p.d_slab_cdata = nullptr;
-    p.d_slab_asmtxt = nullptr;
-    p.h_pch_src.clear();
-    p.pch_ts = {};
-    p.num_pchs = 0;
-}
-
-void gpu_build_multi_pch(
-    const GpuVfs& vfs,
-    const std::vector<int32_t>& synth_pch_fids,
-    uint32_t compile_flags,
-    GpuPchContext& out_pch,
-    double& out_ms)
-{
-    TableScale scale;
-    bool first = true;
-    while (uint32_t full = build_multi_pch_once(vfs, synth_pch_fids, compile_flags, out_pch, out_ms, scale, first)) {
-        first = false;
-        if (const char* t = scale.grow(full)) {
-            fprintf(stderr, "hip-cc: error: shared headers: too many %s\n", t);
-            exit(1);
-        }
-        scale.trace("shared headers", full);
-        if (full & (1u << TBL_STACK)) HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES * scale.mul[TBL_STACK]));
-        gpu_release_multi_pch(out_pch);
-    }
 }
 
 // Finds a live function that has no complete machine code.
@@ -4917,18 +4321,17 @@ static const char* error_text(int32_t code) {
     }
 }
 // A file-scope declaration that can't be compiled, or an initializer that is not constant or does not fit.
-static bool report_bad_init(const std::vector<TuEnv>& envs, const char* d_src, const char* d_pch_src, CompiledObjResult& out) {
+static bool report_bad_init(const std::vector<TuEnv>& envs, const char* d_src, CompiledObjResult& out) {
     for (uint32_t tu = 0; tu < envs.size(); tu++) {
         const TuEnv& e = envs[tu];
         if (e.init_error_len == 0u) continue;
-        const char* src = (e.init_error_off & 0x40000000u) ? d_pch_src : d_src;
         char text[64] = {};
         const uint32_t n = e.init_error_len < sizeof(text) - 1 ? e.init_error_len : (uint32_t)sizeof(text) - 1;
-        HIP_CHECK(hipMemcpy(text, src + (e.init_error_off & 0x3FFFFFFFu), n, hipMemcpyDeviceToHost));
+        HIP_CHECK(hipMemcpy(text, d_src + e.init_error_off, n, hipMemcpyDeviceToHost));
         out.error = e.init_error_code != 0 ? std::string("the declaration at '") + text + "': " + error_text(e.init_error_code)
                                            : std::string("the initializer at '") + text + "' is not constant or does not fit the type of its object";
         out.error_tu = tu;
-        if (!(e.init_error_off & 0x40000000u)) out.error_off = e.init_error_off;
+        out.error_off = e.init_error_off;
         return true;
     }
     return false;
@@ -5001,8 +4404,6 @@ static uint32_t run_backend_once(
     CompileProfile& prof,
     CompiledObjResult& out,
     const std::vector<uint32_t>& flags_of, // each file
-    const GpuPchContext* pch,
-    const int8_t* d_tu_pch_id,
     TableScale& scale, bool first)
 {
     uint32_t compile_flags = 0u; // that any file has
@@ -5010,90 +4411,96 @@ static uint32_t run_backend_once(
     const StackLimit stack(scale.mul[TBL_STACK]);
     P.init_events();
 
-    bool use_pch = (pch && pch->num_pchs > 0 && d_tu_pch_id != nullptr);
-    TokenStreamSoA pch_ts{};
-    if (use_pch) pch_ts = pch->pch_ts;
-
-    const uint32_t avg_tok = (uint32_t)(ts.file_tokens / (num_tus ? num_tus : 1)); // as if each file had its own
-    bool heavy_tu = (avg_tok > 120000) || (use_pch && pch->max_pch_syms > 6000) || (num_tus <= 8 && ts.file_tokens > 200000);
-    bool single_giant = (num_tus <= 8 && ts.file_tokens > 200000);
+    BackendPool& D = g_declarations_pool; // for what is not needed after this half
     static ScaleMemory sizes;
     static std::mutex sizes_lock;
-    const uint32_t kind = compile_flags * 8u + (heavy_tu ? 1u : 0u) + (single_giant ? 2u : 0u) + (heavy_tu && num_tus >= 32u ? 4u : 0u);
+    const uint32_t kind = compile_flags * 2u + (num_tus <= 8u ? 1u : 0u);
     if (first) {
         std::lock_guard<std::mutex> lk(sizes_lock);
         scale = sizes.start(kind, num_tus);
     }
-    // In a large batch, the tables of all files together decide how many files fit into memory. In Linux, the largest file has
-    // 26,000 types, 23,000 fields, 30,000 parameters, 36,000 symbols and about 15,000 functions. One that needs more is set aside.
-    const bool many_heavy = heavy_tu && num_tus >= 32u;
-    const uint32_t MAX_TYPES_TU   = scale.mul[TBL_TYPES] * (single_giant ? 65536 : (many_heavy ? 32768 : (heavy_tu ? 49152 : 8192)));
-    const uint32_t MAX_FIELDS_TU  = scale.mul[TBL_FIELDS] * (single_giant ? 131072 : (many_heavy ? 32768 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_PARAMS_TU  = scale.mul[TBL_PARAMS] * (single_giant ? 131072 : (many_heavy ? 40960 : (heavy_tu ? 98304 : 16384)));
-    const uint32_t MAX_SYMS_TU    = scale.mul[TBL_SYMS] * (single_giant ? 65536 : (many_heavy ? 40960 : (heavy_tu ? 49152 : 8192)));
-    const uint32_t MAX_RODATA_TU  = scale.mul[TBL_RODATA] * (single_giant ? (8 * 1024 * 1024) : (many_heavy ? (192 * 1024) : (256 * 1024)));
-    const uint32_t MAX_DATA_TU    = scale.mul[TBL_DATA] * (single_giant ? (8 * 1024 * 1024) : (many_heavy ? (384 * 1024) : (640 * 1024)));
-    const uint32_t MAX_DRELOC_TU  = scale.mul[TBL_DRELOCS] * (single_giant ? 65536 : (heavy_tu ? 16384 : 4096));
-    const uint32_t MAX_SYNTH_TU   = scale.mul[TBL_SYNTH] * (single_giant ? (1024 * 1024) : (64 * 1024));
-    const uint32_t MAX_ASM_TXT_TU = scale.mul[TBL_ASM] * ((compile_flags & CF_KERNEL_MODEL) ? (512 * 1024) : (16 * 1024));
-    const uint32_t MAX_JOBS_TU    = scale.mul[TBL_JOBS] * (many_heavy ? 20480 : (heavy_tu ? 28672 : 4096));
+    const FileItems files = find_declarations(D, ts, num_tus);
 
-    TypeRec*      d_all_types   = P.types.ensure<TypeRec>((size_t)num_tus * MAX_TYPES_TU);
-    FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>((size_t)num_tus * MAX_FIELDS_TU);
-    FuncParamRec* d_all_params  = P.params.ensure<FuncParamRec>((size_t)num_tus * MAX_PARAMS_TU);
-    SymRec*       d_all_syms    = P.syms.ensure<SymRec>((size_t)num_tus * MAX_SYMS_TU);
+    // The tables of all files together decide how many files fit into memory, so each file gets what its declarations are likely to need:
+    // about a third more than the most of any file of Linux, GCC, curl, waytator, SQLite and others. One that needs more is set aside,
+    // or the batch is done again.
+    std::vector<TuEnv> h_envs(num_tus);
+    uint64_t n_types = 0, n_fields = 0, n_params = 0, n_syms = 0, n_rodata = 0, n_data = 0, n_drelocs = 0, n_synth = 0, n_cdata = 0, n_asm = 0, n_jobs = 0;
+    {
+        const std::vector<FileCounts> counts = count_declared(D, files, num_tus);
+        const bool few = num_tus <= 8u; // memory doesn't matter, doing it again would
+        for (uint32_t t = 0; t < num_tus; t++) {
+            const FileCounts& c = counts[t];
+            const uint32_t* k = c.of_kind;
+            const uint32_t vars = k[PRE_EXTERN_VAR] + k[PRE_EXTERN_TYPEOF] + k[PRE_VAR] + k[PRE_SERIAL] + k[PRE_TYPEDEF], more = few ? 4u : 1u;
+            TuEnv& e = h_envs[t];
+            memset(&e, 0, sizeof(e));
+            // `n` and how much the table has to grow, in multiples of `step`
+            auto size = [&](uint32_t table, uint32_t n, uint32_t step = 64u) { return scale.mul[table] * ((more * n + step - 1u) / step * step); };
+            e.max_types       = size(TBL_TYPES, 4096u + (k[PRE_STRUCT] + vars + k[PRE_FUNC] / 4u + c.struct_tokens / 16u) * 3u / 2u);
+            e.max_fields      = size(TBL_FIELDS, 4096u + c.struct_tokens / 4u);
+            e.max_params      = size(TBL_PARAMS, 8192u + k[PRE_FUNC] * 3u / 4u);
+            e.max_syms        = size(TBL_SYMS, 4096u + (k[PRE_FUNC] + vars + k[PRE_ADDRESSABLE] * 2u + c.enum_tokens / 4u) * 5u / 4u);
+            e.max_jobs        = size(TBL_JOBS, 5120u + (k[PRE_FUNC] + k[PRE_ADDRESSABLE] + k[PRE_SERIAL]) * 5u / 8u);
+            e.max_data_relocs = size(TBL_DRELOCS, 8192u + (k[PRE_VAR] + k[PRE_ADDRESSABLE]) * 2u);
+            e.rodata_cap      = size(TBL_RODATA, few ? 1u << 20 : 192u << 10, 4096u);
+            e.data_cap        = size(TBL_DATA, few ? 1u << 20 : 384u << 10, 4096u);
+            e.synth_cap       = size(TBL_SYNTH, 64u << 10);
+            e.asm_text_cap    = size(TBL_ASM, ((flags_of[t] & CF_KERNEL_MODEL) ? 128u << 10 : 16u << 10) + c.asm_room + c.asm_room / 8u);
+            e.max_cdata_items = scale.mul[TBL_SYMS] * MAX_CDATA_ITEMS_TU;
+            e.sym_base = (uint32_t)n_syms; e.job_base = (uint32_t)n_jobs;
+            n_types += e.max_types; n_fields += e.max_fields; n_params += e.max_params; n_syms += e.max_syms; n_rodata += e.rodata_cap; n_data += e.data_cap;
+            n_drelocs += e.max_data_relocs; n_synth += e.synth_cap; n_cdata += e.max_cdata_items; n_asm += e.asm_text_cap; n_jobs += e.max_jobs;
+        }
+    }
+    TypeRec*      d_all_types   = P.types.ensure<TypeRec>(n_types);
+    FieldRec*     d_all_fields  = P.fields.ensure<FieldRec>(n_fields);
+    FuncParamRec* d_all_params  = P.params.ensure<FuncParamRec>(n_params);
+    SymRec*       d_all_syms    = P.syms.ensure<SymRec>(n_syms);
     int32_t*      d_all_shash   = P.shash.ensure<int32_t>((size_t)num_tus * TU_SYM_HASH_CAP);
     int32_t*      d_all_thash   = P.thash.ensure<int32_t>((size_t)num_tus * TU_SYM_HASH_CAP);
-    uint8_t*      d_all_rodata  = P.rodata.ensure<uint8_t>((size_t)num_tus * MAX_RODATA_TU);
-    uint8_t*      d_all_data    = P.data.ensure<uint8_t>((size_t)num_tus * MAX_DATA_TU);
-    RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>((size_t)num_tus * MAX_DRELOC_TU);
-    char*         d_all_synth   = P.synth.ensure<char>((size_t)num_tus * MAX_SYNTH_TU);
+    uint8_t*      d_all_rodata  = P.rodata.ensure<uint8_t>(n_rodata);
+    uint8_t*      d_all_data    = P.data.ensure<uint8_t>(n_data);
+    RelocRec*     d_all_drelocs = P.drelocs.ensure<RelocRec>(n_drelocs);
+    char*         d_all_synth   = P.synth.ensure<char>(n_synth);
     CustomSecRec* d_all_csecs   = P.csecs.ensure<CustomSecRec>((size_t)num_tus * MAX_CUSTOM_SECS_TU);
-    const uint32_t cdata_cap = MAX_CDATA_ITEMS_TU * scale.mul[TBL_SYMS];
-    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>((size_t)num_tus * cdata_cap);
-    char*         d_all_asm_txt = P.asm_text.ensure<char>((size_t)num_tus * MAX_ASM_TXT_TU);
+    CustomDataItem* d_all_cdata = P.cdata.ensure<CustomDataItem>(n_cdata);
+    char*         d_all_asm_txt = P.asm_text.ensure<char>(n_asm);
     TuEnv*        d_envs        = P.envs.ensure<TuEnv>(num_tus);
 
     auto be_t0 = std::chrono::high_resolution_clock::now();
-    // When use_pch is true, k_clone_pch_envs fills shash/thash AND zeroes ONLY unused tails [ns..max_syms) & [dsz..data_cap)!
-    // Eliminates 1.91 GB of redundant synchronous hipMemset per wave on Linux!
-    if (!use_pch) {
-        HIP_CHECK(hipMemsetAsync(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
-        HIP_CHECK(hipMemsetAsync(d_all_thash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
-        HIP_CHECK(hipMemsetAsync(d_all_data,  0x00, (size_t)num_tus * MAX_DATA_TU));
-        HIP_CHECK(hipMemsetAsync(d_all_syms,  0x00, (size_t)num_tus * MAX_SYMS_TU * sizeof(SymRec)));
-    }
+    HIP_CHECK(hipMemsetAsync(d_all_shash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+    HIP_CHECK(hipMemsetAsync(d_all_thash, 0xFF, (size_t)num_tus * TU_SYM_HASH_CAP * sizeof(int32_t)));
+    HIP_CHECK(hipMemsetAsync(d_all_data,  0x00, n_data));
+    HIP_CHECK(hipMemsetAsync(d_all_syms,  0x00, n_syms * sizeof(SymRec)));
 
-    std::vector<TuEnv> h_envs(num_tus);
     for (uint32_t t = 0; t < num_tus; t++) {
         TuEnv& e = h_envs[t];
-        memset(&e, 0, sizeof(e));
-        e.types           = d_all_types   + (size_t)t * MAX_TYPES_TU;   e.max_types       = MAX_TYPES_TU;
-        e.fields          = d_all_fields  + (size_t)t * MAX_FIELDS_TU;  e.max_fields      = MAX_FIELDS_TU;
-        e.params          = d_all_params  + (size_t)t * MAX_PARAMS_TU;  e.max_params      = MAX_PARAMS_TU;
-        e.syms            = d_all_syms    + (size_t)t * MAX_SYMS_TU;    e.max_syms        = MAX_SYMS_TU;
-        e.sym_hash        = d_all_shash   + (size_t)t * TU_SYM_HASH_CAP;
-        e.tag_hash        = d_all_thash   + (size_t)t * TU_SYM_HASH_CAP;
-        e.rodata          = d_all_rodata  + (size_t)t * MAX_RODATA_TU;  e.rodata_cap      = MAX_RODATA_TU;
-        e.data            = d_all_data    + (size_t)t * MAX_DATA_TU;    e.data_cap        = MAX_DATA_TU;
-        e.data_relocs     = d_all_drelocs + (size_t)t * MAX_DRELOC_TU;  e.max_data_relocs = MAX_DRELOC_TU;
-        e.synth_names     = d_all_synth   + (size_t)t * MAX_SYNTH_TU;   e.synth_cap       = MAX_SYNTH_TU;
+        e.types           = d_all_types;   d_all_types   += e.max_types;
+        e.fields          = d_all_fields;  d_all_fields  += e.max_fields;
+        e.params          = d_all_params;  d_all_params  += e.max_params;
+        e.syms            = d_all_syms + e.sym_base;
+        e.sym_hash        = d_all_shash + (size_t)t * TU_SYM_HASH_CAP;
+        e.tag_hash        = d_all_thash + (size_t)t * TU_SYM_HASH_CAP;
+        e.rodata          = d_all_rodata;  d_all_rodata  += e.rodata_cap;
+        e.data            = t ? h_envs[t - 1u].data + h_envs[t - 1u].data_cap : d_all_data;
+        e.data_relocs     = d_all_drelocs; d_all_drelocs += e.max_data_relocs;
+        e.synth_names     = d_all_synth;   d_all_synth   += e.synth_cap;
         e.single_threaded = 1u;
         e.compile_flags   = flags_of[t];
-        e.custom_secs     = d_all_csecs   + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
-        e.cdata_items     = d_all_cdata   + (size_t)t * cdata_cap; e.max_cdata_items = cdata_cap;
-        e.asm_text        = d_all_asm_txt + (size_t)t * MAX_ASM_TXT_TU;     e.asm_text_cap    = MAX_ASM_TXT_TU;
+        e.custom_secs     = d_all_csecs + (size_t)t * MAX_CUSTOM_SECS_TU; e.max_custom_secs = MAX_CUSTOM_SECS_TU;
+        e.cdata_items     = d_all_cdata;   d_all_cdata   += e.max_cdata_items;
+        e.asm_text        = d_all_asm_txt; d_all_asm_txt += e.asm_text_cap;
         e.wave_src        = ts.d_src;
         e.text            = ts.shared;
         e.text_base       = ts.shared.d_base + (size_t)t * ts.shared.n_segs;
-        e.pch_src         = pch_ts.d_src;
         e.stack_bytes     = GPU_STACK_BYTES * scale.mul[TBL_STACK];
     }
     HIP_CHECK(hipMemcpy(d_envs, h_envs.data(), sizeof(TuEnv) * num_tus, hipMemcpyHostToDevice));
 
     float fms = 0;
-    FuncJob*     d_raw_jobs       = P.raw_jobs.ensure<FuncJob>((size_t)num_tus * MAX_JOBS_TU);
-    uint32_t*    d_fcnt           = P.fcnt.ensure<uint32_t>(num_tus + 1);
+    FuncJob*     d_raw_jobs       = D.raw_jobs.ensure<FuncJob>(n_jobs);
+    uint32_t*    d_fcnt           = D.fcnt.ensure<uint32_t>(num_tus + 1);
     uint32_t*    d_foff           = P.foff.ensure<uint32_t>(num_tus + 1);
     const uint32_t sm_cnt         = (uint32_t)gpu_dev_info().sm_count;
     uint32_t     max_decl_w       = sm_cnt * 7u;
@@ -5101,17 +4508,16 @@ static uint32_t run_backend_once(
     if (decl_workers < 1) decl_workers = 1;
     uint32_t     struct_workers   = sm_cnt * 32u; // as many as have room for their registers
     uint32_t     scr_cnt          = (decl_workers > struct_workers) ? decl_workers : struct_workers;
-    DeclScratch* d_decl_scratches = P.decl_scratches.ensure<DeclScratch>(scr_cnt);
-    const FileItems files = find_declarations(P, ts, num_tus);
+    DeclScratch* d_decl_scratches = D.decl_scratches.ensure<DeclScratch>(scr_cnt);
     uint32_t     max_deferred     = files.kinds[0] + num_tus * 512u + 8192u; // and what isn't as plain
     max_deferred *= scale.mul[TBL_DECLS];
-    DeferredFuncDecl* d_deferred  = P.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
+    DeferredFuncDecl* d_deferred  = D.deferred_decls.ensure<DeferredFuncDecl>(max_deferred);
     uint32_t     max_def_structs  = files.kinds[1] + num_tus * 256u + 4096u;
-    DeferredStructDef* d_def_structs = P.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
+    DeferredStructDef* d_def_structs = D.deferred_structs.ensure<DeferredStructDef>(max_def_structs);
     uint32_t     max_def_inits    = files.kinds[2] + num_tus * 1024u + 16384u;
-    DeferredGlobalInit* d_def_inits = P.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
+    DeferredGlobalInit* d_def_inits = D.deferred_inits.ensure<DeferredGlobalInit>(max_def_inits);
     uint32_t*    d_bumps          = P.bumps.ensure<uint32_t>(48); // [8..23]=counters, [24..31]=3A trace, [32..39]=3Bi trace
-    uint32_t*    d_slow_structs   = P.slow_structs.ensure<uint32_t>(max_def_structs);
+    uint32_t*    d_slow_structs   = D.slow_structs.ensure<uint32_t>(max_def_structs);
     HIP_CHECK(hipMemsetAsync(d_fcnt, 0, (num_tus + 1) * sizeof(uint32_t)));
     HIP_CHECK(hipMemsetAsync(d_bumps + 8, 0, sizeof(uint32_t) * 32));
 
@@ -5119,21 +4525,21 @@ static uint32_t run_backend_once(
     uint32_t* d_tu_order = nullptr;
     if (num_tus > 1) {
         uint32_t* d_tk_in  = P.keys_in.ensure<uint32_t>(num_tus);
-        uint32_t* d_tk_out = P.keys_out.ensure<uint32_t>(num_tus);
-        uint32_t* d_tv_in  = P.vals_in.ensure<uint32_t>(num_tus);
+        uint32_t* d_tk_out = D.keys_out.ensure<uint32_t>(num_tus);
+        uint32_t* d_tv_in  = D.vals_in.ensure<uint32_t>(num_tus);
         uint32_t* d_tv_out = P.vals_out.ensure<uint32_t>(num_tus);
         k_extract_tu_toks<<<(num_tus + 63) / 64, 64>>>(d_tus, num_tus, d_tk_in, d_tv_in);
         size_t tb_ds = 0;
         HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(nullptr, tb_ds, d_tk_in, d_tk_out, d_tv_in, d_tv_out, num_tus));
-        void* dt = P.prim_tmp.ensure<uint8_t>(tb_ds + 16);
+        void* dt = D.prim_tmp.ensure<uint8_t>(tb_ds + 16);
         HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(dt, tb_ds, d_tk_in, d_tk_out, d_tv_in, d_tv_out, num_tus));
         d_tu_order = d_tv_out;
     }
 
     bool tr = (getenv("HIP_CC_TRACE") != nullptr);
-    // Start background pinned-host alloc NOW (all PCH + Frontend + BackendPool hipMallocs are DONE -> zero lock contention!)
+    // Start background pinned-host alloc NOW (all Frontend + BackendPool hipMallocs are DONE -> zero lock contention!)
     if (out.start_bg_pin) { out.start_bg_pin(); out.start_bg_pin = nullptr; }
-    // Phase 3: Optional Multi-PCH Clone (~2ms) + LPT Work-Stealing Decl Pass (non-atomic/non-volatile!)
+    // Phase 3: LPT Work-Stealing Decl Pass (non-atomic/non-volatile!)
     if (tr) {
         double setup_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - be_t0).count();
         fprintf(stderr, "[TRACE] Decl start (setup=%.2fms)\n", setup_ms); fflush(stderr);
@@ -5147,32 +4553,21 @@ static uint32_t run_backend_once(
         HIP_CHECK(hipEventCreate(&de_3s)); HIP_CHECK(hipEventCreate(&de_3f));
         HIP_CHECK(hipEventCreate(&de_3i));
     }
-    if (use_pch) {
-        k_clone_pch_envs<<<num_tus, 256>>>(
-            (const TuEnv*)pch->d_pch_envs, (const FuncJob*)pch->d_pch_raw_jobs,
-            pch->d_pch_fcnt, pch->pch_max_jobs, d_tu_pch_id,
-            d_envs, d_raw_jobs, MAX_JOBS_TU, d_fcnt, num_tus);
-    }
     if (tr) HIP_CHECK(hipEventRecord(de_cl));
-    // Known this early, a table that is too small costs next to nothing. In a large batch, the file is set aside later.
-    if (num_tus <= 8u && files.asm_room > MAX_ASM_TXT_TU) {
-        scale.need[TBL_ASM] = (float)(files.asm_room + files.asm_room / 8u) / (float)MAX_ASM_TXT_TU;
-        return 1u << TBL_ASM;
-    }
     if (tr) HIP_CHECK(hipEventRecord(de_pre));
     TokenStreamSoA decl_ts = ts;
-    decl_ts.strings = P.long_strings.ensure<LongStrings>(1u);
+    decl_ts.strings = D.long_strings.ensure<LongStrings>(1u);
     HIP_CHECK(hipMemsetAsync(&decl_ts.strings->n, 0, sizeof(uint32_t)));
     if (!getenv("HIP_CC_IN_ORDER")) { // to compare the two ways
         AoRun r{};
         r.ts = ts; r.n_files = num_tus; r.envs = d_envs;
-        r.jobs = d_raw_jobs; r.max_jobs = MAX_JOBS_TU; r.num_jobs = d_fcnt;
+        r.jobs = d_raw_jobs; r.num_jobs = d_fcnt;
         r.funcs = d_deferred; r.num_funcs = d_bumps + 9; r.max_funcs = max_deferred;
         r.structs = d_def_structs; r.num_structs = d_bumps + 10; r.max_structs = max_def_structs;
         uint32_t items = 0u, left = 0u, rounds = 0u;
         const auto t0 = std::chrono::high_resolution_clock::now();
         r.inits = d_def_inits; r.num_inits = d_bumps + 17; r.max_inits = max_def_inits;
-        declare_in_any_order(P, r, files, sm_cnt * 6u, items, rounds);
+        declare_in_any_order(D, r, files, sm_cnt * 6u, items, rounds);
         if (tr && items) {
             std::vector<uint32_t> n(files.n_windows), base(files.n_windows), file_of(files.n_windows), per_file(num_tus);
             HIP_CHECK(hipMemcpy(n.data(), files.cnts, sizeof(uint32_t) * n.size(), hipMemcpyDeviceToHost));
@@ -5202,7 +4597,7 @@ static uint32_t run_backend_once(
         }
     }
     k_decl_pass<<<decl_workers, 32>>>(
-        decl_ts, d_tus, d_tu_order, num_tus, d_bumps + 8, d_envs, d_raw_jobs, MAX_JOBS_TU,
+        decl_ts, d_tus, d_tu_order, num_tus, d_bumps + 8, d_envs, d_raw_jobs,
         d_fcnt, d_decl_scratches, d_deferred, d_bumps + 9, max_deferred,
         d_def_structs, d_bumps + 10, max_def_structs,
         tr ? (d_bumps + 24) : nullptr,
@@ -5234,7 +4629,7 @@ static uint32_t run_backend_once(
     if (h_n_str_pre > 0u) {
         uint32_t lg0 = (h_n_str_pre + 127u) / 128u;
         if (lg0 > sm_cnt * 4u) lg0 = sm_cnt * 4u;
-        layout_all_deferred_structs(P, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_decl_scratches, scr_cnt,
+        layout_all_deferred_structs(D, ts, d_def_structs, d_bumps + 10, max_def_structs, d_envs, d_decl_scratches, scr_cnt,
                                     d_bumps + 20, lg0, sm_cnt, layout_passes, layout_p0_rem);
     }
     k_ao_size_arrays<<<num_tus * 8u, 64>>>(num_tus, d_envs);
@@ -5242,7 +4637,7 @@ static uint32_t run_backend_once(
     // Phase 3B-Func is now LAZY (runs AFTER BFS on ONLY ~4% live/called functions!)
     if (tr) HIP_CHECK(hipEventRecord(de_3f));
     if (h_ni_pre > 0u) {
-        place_noted_vars(P, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
+        place_noted_vars(D, ts, d_def_inits, h_ni_pre, d_envs, num_tus);
         // Multi-warp expansion for giant 2D int-expr arrays (`crc32table_be`) & 1D braced arrays (`avcodec_options`)!
         k_expand_big_inits<<<(h_ni_pre + 63u) / 64u, 64>>>(
             ts, d_def_inits, h_ni_pre, d_bumps + 17, max_def_inits, d_envs);
@@ -5251,13 +4646,13 @@ static uint32_t run_backend_once(
         uint32_t* d_init_order = nullptr;
         if (h_ni_pre > 32u) {
             uint32_t* d_ik_in  = P.keys_in.ensure<uint32_t>(h_ni_pre);
-            uint32_t* d_ik_out = P.keys_out.ensure<uint32_t>(h_ni_pre);
-            uint32_t* d_iv_in  = P.vals_in.ensure<uint32_t>(h_ni_pre);
+            uint32_t* d_ik_out = D.keys_out.ensure<uint32_t>(h_ni_pre);
+            uint32_t* d_iv_in  = D.vals_in.ensure<uint32_t>(h_ni_pre);
             uint32_t* d_iv_out = P.vals_out.ensure<uint32_t>(h_ni_pre);
             k_extract_init_lens<<<(h_ni_pre + 63u) / 64u, 64>>>(d_def_inits, h_ni_pre, d_ik_in, d_iv_in);
             size_t tb_is = 0;
             HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(nullptr, tb_is, d_ik_in, d_ik_out, d_iv_in, d_iv_out, h_ni_pre));
-            void* dt_i = P.prim_tmp.ensure<uint8_t>(tb_is + 16);
+            void* dt_i = D.prim_tmp.ensure<uint8_t>(tb_is + 16);
             HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(dt_i, tb_is, d_ik_in, d_ik_out, d_iv_in, d_iv_out, h_ni_pre));
             d_init_order = d_iv_out;
         }
@@ -5291,7 +4686,7 @@ static uint32_t run_backend_once(
     }
     size_t tb = 0;
     HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb, d_fcnt, d_foff, num_tus + 1));
-    void* d_tmp = P.prim_tmp.ensure<uint8_t>(tb + 16);
+    void* d_tmp = D.prim_tmp.ensure<uint8_t>(tb + 16);
     HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb, d_fcnt, d_foff, num_tus + 1));
     uint32_t total_funcs = 0;
     HIP_CHECK(hipMemcpy(&total_funcs, d_foff + num_tus, sizeof(uint32_t), hipMemcpyDeviceToHost));
@@ -5319,15 +4714,13 @@ static uint32_t run_backend_once(
                 fms, mcl, mpre, m3a, m3s, h_n_str_pre, m3sf, m3ss, h_n_slow_str, m3sl, layout_passes, layout_p0_rem, h_n_def_pre, m3i, h_ni_pre, total_funcs, dt[0], dt[1], dt[2], dt[3], dt[4], dt[5]);
         if (h_ni_pre > 0u && it[0] > 0u) {
             char iname[96] = "-";
-            if (it[1] < num_tus && it[2] < MAX_SYMS_TU) {
+            if (it[1] < num_tus && it[2] < h_envs[it[1]].max_syms) {
                 SymRec sr{};
                 HIP_CHECK(hipMemcpy(&sr, h_envs[it[1]].syms + it[2], sizeof(SymRec), hipMemcpyDeviceToHost));
                 uint32_t nl = sr.name_len < 95 ? sr.name_len : 95;
-                if (nl > 0 && !(sr.name_off & 0xC0000000u)) {
+                if (nl > 0 && !(sr.name_off & 0x80000000u)) {
                     HIP_CHECK(hipMemcpy(iname, ts.d_src + sr.name_off, nl, hipMemcpyDeviceToHost)); iname[nl] = 0;
-                } else if (nl > 0 && (sr.name_off & 0x40000000u) && pch_ts.d_src) {
-                    HIP_CHECK(hipMemcpy(iname, pch_ts.d_src + (sr.name_off & 0x3FFFFFFFu), nl, hipMemcpyDeviceToHost)); iname[nl] = 0;
-                }
+}
             }
             fprintf(stderr, "[TRACE-3BI] slow=%uKclk@tu=%u sym=%s ntoks=%u vt=%u et=%u mode=%u fb=%u tot_fb=%u\n",
                     it[0], it[1], iname, it[3], it[4] >> 8, it[4] & 0xFFu, it[5] >> 8, it[5] & 0xFFu, it[6]);
@@ -5341,10 +4734,10 @@ static uint32_t run_backend_once(
     uint32_t raw_alloc = raw_total ? raw_total : 1;
     FuncJob*  d_flat_raw = P.raw_flat_jobs.ensure<FuncJob>(raw_alloc);
     uint32_t* d_keys_in  = P.keys_in.ensure<uint32_t>(raw_alloc);
-    uint32_t* d_keys_out = P.keys_out.ensure<uint32_t>(raw_alloc);
-    uint32_t* d_vals_in  = P.vals_in.ensure<uint32_t>(raw_alloc);
+    uint32_t* d_keys_out = D.keys_out.ensure<uint32_t>(raw_alloc);
+    uint32_t* d_vals_in  = D.vals_in.ensure<uint32_t>(raw_alloc);
     uint32_t* d_vals_out = P.vals_out.ensure<uint32_t>(raw_alloc);
-    uint32_t* d_sym_map  = P.sym_map.ensure<uint32_t>((size_t)num_tus * MAX_SYMS_TU);
+    uint32_t* d_sym_map  = P.sym_map.ensure<uint32_t>(n_syms);
 
     hipEvent_t se_0, se_1, se_2, se_2f, se_3, se_4, se_5, se_6, se_c1, se_c2;
     if (tr) {
@@ -5365,17 +4758,17 @@ static uint32_t run_backend_once(
     FuncJob* d_jobs = d_flat_raw;
     uint32_t* d_bfs_queue = nullptr;
     if (raw_total > 0) {
-        uint32_t* d_job_alive   = P.job_alive.ensure<uint32_t>(raw_alloc);
+        uint32_t* d_job_alive   = D.job_alive.ensure<uint32_t>(raw_alloc);
         d_bfs_queue             = P.front_a.ensure<uint32_t>(raw_alloc);
-        uint32_t* d_const_cands = P.front_b.ensure<uint32_t>(raw_alloc);
-        uint32_t* d_live_cnt    = P.live_cnt.ensure<uint32_t>(num_tus + 1);
-        uint32_t* d_live_off    = P.live_off.ensure<uint32_t>(num_tus + 1);
+        uint32_t* d_const_cands = D.front_b.ensure<uint32_t>(raw_alloc);
+        uint32_t* d_live_cnt    = D.live_cnt.ensure<uint32_t>(num_tus + 1);
+        uint32_t* d_live_off    = D.live_off.ensure<uint32_t>(num_tus + 1);
         uint32_t* d_def_claimed = nullptr;
         uint32_t* d_live_def_idx = nullptr;
         if (h_n_def_pre > 0u) {
             uint32_t claim_words = (h_n_def_pre + 31u) >> 5;
-            d_def_claimed  = P.def_claimed.ensure<uint32_t>(claim_words);
-            d_live_def_idx = P.live_def_idx.ensure<uint32_t>(h_n_def_pre);
+            d_def_claimed  = D.def_claimed.ensure<uint32_t>(claim_words);
+            d_live_def_idx = D.live_def_idx.ensure<uint32_t>(h_n_def_pre);
             HIP_CHECK(hipMemsetAsync(d_def_claimed, 0, sizeof(uint32_t) * claim_words));
             HIP_CHECK(hipMemsetAsync(d_bumps + 22, 0, sizeof(uint32_t)));
         }
@@ -5386,7 +4779,7 @@ static uint32_t run_backend_once(
 
         // Fused raw-job compaction + exact-range d_sym_map clear + BFS root seed!
         k_compact_and_seed_d<<<num_tus, 256>>>(
-            d_raw_jobs, d_fcnt, d_foff, num_tus, MAX_JOBS_TU, MAX_SYMS_TU,
+            d_raw_jobs, d_fcnt, d_foff, num_tus,
             d_tus, d_envs, d_flat_raw, d_sym_map, d_job_alive, d_bfs_queue, d_bumps + 6);
 
         uint32_t q_head = 0, q_tail = 0;
@@ -5399,7 +4792,7 @@ static uint32_t run_backend_once(
             uint32_t front_cnt = q_tail - q_head;
             bfs_iters++;
             k_reach_expand_block<<<front_cnt, 128>>>(
-                ts, pch_ts, d_flat_raw, d_envs, d_sym_map, MAX_SYMS_TU,
+                ts, d_flat_raw, d_envs, d_sym_map,
                 d_bfs_queue + q_head, front_cnt, d_job_alive, d_bfs_queue, d_bumps + 6,
                 d_def_claimed, d_live_def_idx, d_bumps + 22, h_n_def_pre);
             q_head = q_tail;
@@ -5422,76 +4815,50 @@ static uint32_t run_backend_once(
         if (tr) HIP_CHECK(hipEventRecord(se_2f));
 
         // 3-Stage Zero-Stack-Overhead Classifier on ONLY `bfs_alive` functions (~55K vs 3.04M!)
-        // Deduplicates PCH functions across all TUs -> evaluates each unique PCH helper ONCE instead of 400x!
         uint32_t n_cands_p1 = 0u;
-        uint32_t n_dups0 = 0u;
-        PchClsMemo* d_pch_memo = pch_ts.d_src ? P.pch_memo.ensure<PchClsMemo>(PCH_CLS_MEMO_CAP) : nullptr;
-        if (d_pch_memo) HIP_CHECK(hipMemsetAsync(d_pch_memo, 0, sizeof(PchClsMemo) * PCH_CLS_MEMO_CAP));
         if (tr) HIP_CHECK(hipMemsetAsync(d_bumps + 11, 0, sizeof(uint32_t) * 4));
         if (bfs_alive > 0u) {
-            // Reuse d_keys_in / d_keys_out / d_vals_in as zero-alloc scratch (untouched until k_reach_compact_live!)
-            uint32_t* d_cand_slots    = d_keys_in;
-            uint32_t* d_pch_dups      = d_keys_out;
-            uint32_t* d_pch_dup_slots = d_vals_in;
-
             uint32_t bg = (bfs_alive + 127u) / 128u;
-            k_classify_trivial<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
+            k_classify_trivial<<<bg, 128>>>(ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
             k_classify_filter<<<bg, 128>>>(
-                ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs,
-                d_const_cands, d_cand_slots, d_bumps + 7,
-                d_pch_memo, d_pch_dups, d_pch_dup_slots, d_bumps + 10, 0u);
-            uint32_t h_cd[4] = {};
-            HIP_CHECK(hipMemcpy(h_cd, d_bumps + 7, sizeof(uint32_t) * 4, hipMemcpyDeviceToHost));
-            n_const_cands = h_cd[0];
-            n_dups0       = h_cd[3];
+                ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs,
+                d_const_cands, d_bumps + 7, 0u);
+            HIP_CHECK(hipMemcpy(&n_const_cands, d_bumps + 7, sizeof(uint32_t), hipMemcpyDeviceToHost));
             if (tr) HIP_CHECK(hipEventRecord(se_c1));
             if (n_const_cands > 0u) {
                 k_match_cand_parens<<<(n_const_cands + 63u) / 64u, 64>>>(
-                    ts, pch_ts, d_flat_raw, d_const_cands, n_const_cands);
+                    ts, d_flat_raw, d_const_cands, n_const_cands);
                 uint32_t cw = (n_const_cands < sm_cnt * 8u) ? n_const_cands : (sm_cnt * 8u);
                 k_classify_const_eval<<<cw, 1>>>(
-                    ts, pch_ts, d_flat_raw, d_const_cands, d_cand_slots, n_const_cands,
-                    d_bumps + 9, d_envs, d_pch_memo, d_bumps + 8, tr ? (d_bumps + 11) : nullptr);
+                    ts, d_flat_raw, d_const_cands, n_const_cands,
+                    d_bumps + 9, d_envs, d_bumps + 8, tr ? (d_bumps + 11) : nullptr);
                 HIP_CHECK(hipMemcpy(&n_const_found, d_bumps + 8, sizeof(uint32_t), hipMemcpyDeviceToHost));
                 if (n_const_found > 0u) {
-                    if (n_dups0 > 0u && d_pch_memo) {
-                        k_classify_scatter_pch<<<(n_dups0 + 127u) / 128u, 128>>>(
-                            d_flat_raw, d_pch_dups, d_pch_dup_slots, n_dups0, d_pch_memo, d_envs);
-                    }
                     // Pass 1: re-filter ONLY functions calling at least one is_inline_asm==2 helper!
                     HIP_CHECK(hipMemsetAsync(d_bumps + 7, 0, sizeof(uint32_t) * 4));
-                    if (d_pch_memo) HIP_CHECK(hipMemsetAsync(d_pch_memo, 0, sizeof(PchClsMemo) * PCH_CLS_MEMO_CAP));
                     k_classify_filter<<<bg, 128>>>(
-                        ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs,
-                        d_const_cands, d_cand_slots, d_bumps + 7,
-                        d_pch_memo, d_pch_dups, d_pch_dup_slots, d_bumps + 10, 1u);
-                    uint32_t h_cd1[4] = {};
-                    HIP_CHECK(hipMemcpy(h_cd1, d_bumps + 7, sizeof(uint32_t) * 4, hipMemcpyDeviceToHost));
-                    n_cands_p1 = h_cd1[0];
-                    uint32_t n_dups1 = h_cd1[3];
+                        ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs,
+                        d_const_cands, d_bumps + 7, 1u);
+                    HIP_CHECK(hipMemcpy(&n_cands_p1, d_bumps + 7, sizeof(uint32_t), hipMemcpyDeviceToHost));
                     if (n_cands_p1 > 0u) {
                         k_match_cand_parens<<<(n_cands_p1 + 63u) / 64u, 64>>>(
-                            ts, pch_ts, d_flat_raw, d_const_cands, n_cands_p1);
+                            ts, d_flat_raw, d_const_cands, n_cands_p1);
                         uint32_t cw1 = (n_cands_p1 < sm_cnt * 8u) ? n_cands_p1 : (sm_cnt * 8u);
                         k_classify_const_eval<<<cw1, 1>>>(
-                            ts, pch_ts, d_flat_raw, d_const_cands, d_cand_slots, n_cands_p1,
-                            d_bumps + 9, d_envs, d_pch_memo, d_bumps + 8, tr ? (d_bumps + 11) : nullptr);
-                        if (n_dups1 > 0u && d_pch_memo) {
-                            k_classify_scatter_pch<<<(n_dups1 + 127u) / 128u, 128>>>(
-                                d_flat_raw, d_pch_dups, d_pch_dup_slots, n_dups1, d_pch_memo, d_envs);
-                        }
+                            ts, d_flat_raw, d_const_cands, n_cands_p1,
+                            d_bumps + 9, d_envs, d_bumps + 8, tr ? (d_bumps + 11) : nullptr);
                     }
                 }
             }
             if (tr) HIP_CHECK(hipEventRecord(se_c2));
             if (compile_flags & CF_KERNEL_MODEL) {
                 k_classify_inline4<<<bg, 128>>>(
-                    ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
+                    ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs);
             }
             uint32_t levels = 0u, passed_on = 0u;
             for (uint32_t found = 1u; found && levels < 7u; levels++) { // gen_call() inlines up to 8 levels
                 HIP_CHECK(hipMemsetAsync(d_bumps + 7, 0, sizeof(uint32_t)));
-                k_classify_const_params<<<bg, 128>>>(ts, pch_ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, levels == 0u, d_bumps + 7);
+                k_classify_const_params<<<bg, 128>>>(ts, d_flat_raw, d_bfs_queue, d_job_alive, bfs_alive, d_envs, levels == 0u, d_bumps + 7);
                 HIP_CHECK(hipMemcpy(&found, d_bumps + 7, sizeof(uint32_t), hipMemcpyDeviceToHost));
                 if (levels) passed_on += found;
             }
@@ -5506,7 +4873,7 @@ static uint32_t run_backend_once(
             d_flat_raw, d_foff, d_fcnt, num_tus, d_envs, d_job_alive, d_live_cnt);
         size_t tb_l = 0;
         HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(nullptr, tb_l, d_live_cnt, d_live_off, num_tus + 1));
-        d_tmp = P.prim_tmp.ensure<uint8_t>(tb_l + 16);
+        d_tmp = D.prim_tmp.ensure<uint8_t>(tb_l + 16);
         HIP_CHECK(hipcub::DeviceScan::ExclusiveSum(d_tmp, tb_l, d_live_cnt, d_live_off, num_tus + 1));
         HIP_CHECK(hipMemcpy(&total_funcs, d_live_off + num_tus, sizeof(uint32_t), hipMemcpyDeviceToHost));
         if (tr) HIP_CHECK(hipEventRecord(se_4));
@@ -5528,11 +4895,13 @@ static uint32_t run_backend_once(
     if (total_funcs > 1) {
         size_t tb_s = 0;
         HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(nullptr, tb_s, d_keys_in, d_keys_out, d_vals_in, d_vals_out, total_funcs));
-        d_tmp = P.prim_tmp.ensure<uint8_t>(tb_s + 16);
+        d_tmp = D.prim_tmp.ensure<uint8_t>(tb_s + 16);
         HIP_CHECK(hipcub::DeviceRadixSort::SortPairsDescending(d_tmp, tb_s, d_keys_in, d_keys_out, d_vals_in, d_vals_out, total_funcs));
     } else if (total_funcs == 1) {
         HIP_CHECK(hipMemcpy(d_vals_out, d_vals_in, sizeof(uint32_t), hipMemcpyDeviceToDevice));
     }
+    uint32_t largest = 0u; // the tokens of the largest function
+    if (total_funcs) HIP_CHECK(hipMemcpy(&largest, total_funcs > 1 ? d_keys_out : d_keys_in, sizeof(uint32_t), hipMemcpyDeviceToHost));
     if (tr) HIP_CHECK(hipEventRecord(se_6));
     HIP_CHECK(hipEventRecord(P.ev1));
     HIP_CHECK(hipEventSynchronize(P.ev1));
@@ -5549,15 +4918,13 @@ static uint32_t run_backend_once(
         uint32_t st[4] = {};
         HIP_CHECK(hipMemcpy(st, d_bumps + 11, sizeof(uint32_t) * 4, hipMemcpyDeviceToHost));
         char sfn[96] = "-";
-        if (st[0] > 0 && st[1] < num_tus && st[2] < MAX_SYMS_TU) {
+        if (st[0] > 0 && st[1] < num_tus && st[2] < h_envs[st[1]].max_syms) {
             SymRec sr{};
             HIP_CHECK(hipMemcpy(&sr, h_envs[st[1]].syms + st[2], sizeof(SymRec), hipMemcpyDeviceToHost));
             uint32_t nl = sr.name_len < 95 ? sr.name_len : 95;
-            if (nl > 0 && !(sr.name_off & 0xC0000000u)) {
+            if (nl > 0 && !(sr.name_off & 0x80000000u)) {
                 HIP_CHECK(hipMemcpy(sfn, ts.d_src + sr.name_off, nl, hipMemcpyDeviceToHost)); sfn[nl] = 0;
-            } else if (nl > 0 && (sr.name_off & 0x40000000u) && pch_ts.d_src) {
-                HIP_CHECK(hipMemcpy(sfn, pch_ts.d_src + (sr.name_off & 0x3FFFFFFFu), nl, hipMemcpyDeviceToHost)); sfn[nl] = 0;
-            }
+}
         }
         fprintf(stderr, "[TRACE] Sort done (%.2fms [comp+seed=%.2f bfs=%.2f(it=%d,vis=%u) lazy3Bf=%.2f(n=%u/%u) cls=%.2f(f=%.2f ev=%.2f i4=%.2f c0=%u fnd=%u slow=%uKclk@tu=%u:%s(t=%u)) prune=%.2f compLive=%.2f rsort=%.2f] raw=%u live=%u)\n",
                 fms, m1, m2, bfs_iters, bfs_alive, m2f, n_live_def, h_n_def_pre, m3, mc1, mc2, mc3, n_const_cands, n_const_found, st[0], st[1], sfn, st[3], m4, m5, m6, raw_total, total_funcs);
@@ -5587,7 +4954,7 @@ static uint32_t run_backend_once(
         const uint32_t per_file = std::max(1u, std::min(most_asm / 16384u, 1024u / num_tus));
         if (most_asm) k_post_ir_asm_names<<<num_tus * per_file, 128>>>(ts.d_src, d_envs, num_tus, per_file);
     };
-    if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
+    if (report_bad_init(h_envs, ts.d_src, out)) return 0u;
 
     // Clear sym_hash_ro right before ParseIR (Sort/ConstEval benefited from L1-cached read-only sym_hash!)
     k_clear_sym_hash_ro<<<(num_tus + 63u) / 64u, 64>>>(d_envs, num_tus);
@@ -5608,7 +4975,8 @@ static uint32_t run_backend_once(
         d_tmp = P.prim_tmp.ensure<uint8_t>(tb_r + 16);
         HIP_CHECK(hipcub::DeviceReduce::Sum(d_tmp, tb_r, d_keys_in, d_sum_toks, total_funcs));
         HIP_CHECK(hipMemcpy(&sum_toks, d_sum_toks, sizeof(uint32_t), hipMemcpyDeviceToHost));
-        exact_ir_need  = (uint64_t)sum_toks * 7ULL + (uint64_t)total_funcs * 1536ULL + 8ULL * 1024 * 1024;
+        // What the files of Linux and other programs need, and a piece for each worker of k_parse_to_ir
+        exact_ir_need  = (uint64_t)sum_toks * 4ULL + (uint64_t)largest * 8ULL + (uint64_t)total_funcs * 256ULL + sm_cnt * 20ULL * 8192ULL + 2ULL * 1024 * 1024;
         exact_rel_need = (uint64_t)sum_toks / 2ULL + (uint64_t)total_funcs * 64ULL  + 4096ULL;
     }
     exact_ir_need *= scale.mul[TBL_IR];
@@ -5631,6 +4999,13 @@ static uint32_t run_backend_once(
         k_ir_finish<<<blocks, 64>>>(d_jobs, d_envs, total_funcs, opt_limit, d_ir_arena, d_meta, d_bumps + 6, P.flow_scratch.ensure<uint8_t>((size_t)blocks * 2u * FLOW_SCRATCH_BYTES));
     };
     HIP_CHECK(hipMemsetAsync(d_bumps, 0, sizeof(uint32_t) * 6));
+    auto ir_full = [&]() {
+        uint32_t used = 0;
+        HIP_CHECK(hipMemcpy(&used, d_bumps + 1, sizeof(uint32_t), hipMemcpyDeviceToHost));
+        scale.need[TBL_IR] = (float)used / (float)IR_ARENA_CAP;
+        if (tr) fprintf(stderr, "[TRACE] room: IR was full, %u of %u, %u tokens, %u in the largest of %u functions\n", used, IR_ARENA_CAP, sum_toks, largest, total_funcs);
+        return 1u << TBL_IR;
+    };
     HIP_CHECK(hipMemsetAsync(d_bumps + 9, 0, sizeof(uint32_t)));
 
     // Multi-warp-per-block (2 warps/block x 8-10 blocks/SM = 16-20 warps/SM on all cores)
@@ -5685,7 +5060,7 @@ static uint32_t run_backend_once(
     uint8_t*    d_icf_has_dup = nullptr;
     uint8_t*    d_icf_ok      = nullptr;
     uint32_t*   d_icf_fb      = nullptr;
-    uint32_t*   d_icf_stats   = nullptr; // [0]=pch_dups [1]=nonpch_dups [2]=fb_cnt
+    uint32_t*   d_icf_stats   = nullptr; // see k_icf_assign()
     if (enable_icf) {
         d_icf_ht      = P.icf_ht.ensure<IcfHtEntry>(ICF_HT_CAP);
         d_icf_keys    = P.icf_keys.ensure<uint64_t>(job_alloc * 2u);
@@ -5693,11 +5068,11 @@ static uint32_t run_backend_once(
         d_icf_has_dup = P.icf_has_dup.ensure<uint8_t>(job_alloc);
         d_icf_ok      = P.icf_ok.ensure<uint8_t>(job_alloc);
         d_icf_fb      = P.icf_fb.ensure<uint32_t>(job_alloc);
-        d_icf_stats   = P.icf_stats.ensure<uint32_t>(4u);
+        d_icf_stats   = P.icf_stats.ensure<uint32_t>(2u);
         HIP_CHECK(hipMemsetAsync(d_icf_ht,      0, sizeof(IcfHtEntry) * ICF_HT_CAP));
         HIP_CHECK(hipMemsetAsync(d_icf_has_dup, 0, sizeof(uint8_t) * job_alloc));
         HIP_CHECK(hipMemsetAsync(d_icf_ok,      0, sizeof(uint8_t) * job_alloc));
-        HIP_CHECK(hipMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 4u));
+        HIP_CHECK(hipMemsetAsync(d_icf_stats,   0, sizeof(uint32_t) * 2u));
     }
 
     ParseTraceRec* d_ptr = tr ? P.parse_trace.ensure<ParseTraceRec>(1) : nullptr;
@@ -5709,17 +5084,16 @@ static uint32_t run_backend_once(
     }
     uint32_t h_fork[FQ_SIZE] = {};
     uint32_t has_asm = 0;
-    uint32_t h_icf_stats[4] = {};
+    uint32_t h_icf_stats[2] = {};
     HIP_CHECK(hipEventRecord(P.ev0));
-    uint32_t* d_owners = P.data_owners.ensure<uint32_t>((size_t)num_tus * MAX_DATA_TU / 4u);
+    uint32_t* d_owners = P.data_owners.ensure<uint32_t>(n_data / 4u);
     if (total_funcs > 0) {
-        const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
         uint32_t icf_blocks = (total_funcs + 255u) / 256u;
 
-        // 0. Cross-TU GPU ICF (PCH O(1) + Non-PCH static inline 128-bit dedup) before matching parentheses
+        // 0. Cross-TU GPU ICF before matching parentheses
         if (enable_icf) {
             k_icf_claim<<<icf_blocks, 256>>>(
-                ts, pch_ts, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, total_funcs, d_icf_ht, d_icf_keys);
+                ts, d_envs, d_jobs, total_funcs, d_icf_ht, d_icf_keys);
             k_icf_assign<<<icf_blocks, 256>>>(
                 d_jobs, total_funcs, d_icf_ht, d_icf_keys, d_skip, d_icf_canon, d_icf_has_dup, d_icf_stats);
         }
@@ -5728,10 +5102,10 @@ static uint32_t run_backend_once(
 
         // 1. Match parentheses in all functions but duplicates + detect wave-wide TK_ASM!
         k_match_func_parens<<<warp_blocks, 128>>>(
-            ts, pch_ts, d_envs, d_jobs, d_vals_out, d_skip, total_funcs, d_bumps + 9, d_pctl + PC_HAS_ASM);
+            ts, d_envs, d_jobs, d_vals_out, d_skip, total_funcs, d_bumps + 9, d_pctl + PC_HAS_ASM);
         if (bfs_alive > 0u && d_bfs_queue) {
             k_match_inline_helper_parens<<<(bfs_alive + 255u) / 256u, 256>>>(
-                ts, pch_ts, d_flat_raw, d_bfs_queue, bfs_alive, d_pctl + PC_HAS_ASM);
+                ts, d_flat_raw, d_bfs_queue, bfs_alive, d_pctl + PC_HAS_ASM);
         }
         HIP_CHECK(hipMemcpy(&has_asm, d_pctl + PC_HAS_ASM, sizeof(uint32_t), hipMemcpyDeviceToHost));
         const bool use_kern_parse = (compile_flags & CF_KERNEL_MODEL) != 0 || has_asm;
@@ -5745,7 +5119,7 @@ static uint32_t run_backend_once(
                 k_forget_entries<<<n_again, 64>>>(d_jobs, again, n_again, d_envs);
             }
             auto* const kernel = use_kern_parse ? k_parse_to_ir<true, true> : k_parse_to_ir<false, false>;
-            kernel<<<blocks, 64u>>>(ts, pch_ts, d_envs, d_jobs, d_vals_out, total_funcs, d_next, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
+            kernel<<<blocks, 64u>>>(ts, d_envs, d_jobs, d_vals_out, total_funcs, d_next, d_scratches, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta,
                                     forks, d_skip, again, n_again, d_def_static, d_pctl + PC_STATIC_INITS, table_mul, d_ptr);
         };
         launch_parse(main_blocks, nullptr, 0u);
@@ -5825,12 +5199,12 @@ static uint32_t run_backend_once(
         // 5b. Cross-TU GPU ICF Verification & Rare Fallback (ONLY for canonicals with rodata/asm/mismatched linkage!)
         if (enable_icf) {
             k_icf_verify_canons<<<warp_blocks, 128>>>(
-                d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta, d_icf_has_dup, d_icf_ok, total_funcs);
+                d_envs, d_jobs, d_ir_arena, d_meta, d_icf_has_dup, d_icf_ok, total_funcs);
             k_icf_resolve_dups<<<icf_blocks, 256>>>(
-                ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
-                d_icf_canon, d_icf_ok, d_icf_fb, d_icf_stats + 2u, total_funcs);
-            HIP_CHECK(hipMemcpy(h_icf_stats, d_icf_stats, sizeof(uint32_t) * 3u, hipMemcpyDeviceToHost));
-            uint32_t n_icf_fb = h_icf_stats[2];
+                ts.d_src, d_envs, d_jobs, d_ir_arena, d_meta,
+                d_icf_canon, d_icf_ok, d_icf_fb, d_icf_stats + 1u, total_funcs);
+            HIP_CHECK(hipMemcpy(h_icf_stats, d_icf_stats, sizeof(h_icf_stats), hipMemcpyDeviceToHost));
+            uint32_t n_icf_fb = h_icf_stats[1];
             if (n_icf_fb > 0u) {
                 launch_parse(std::min((n_icf_fb + 1u) / 2u, main_blocks), d_icf_fb, n_icf_fb);
             }
@@ -5841,7 +5215,7 @@ static uint32_t run_backend_once(
             HIP_CHECK(hipMemcpy(&h_def_static, d_pctl + PC_STATIC_INITS, sizeof(uint32_t), hipMemcpyDeviceToHost));
             uint32_t n_def_s = (h_def_static < DEF_STATIC_CAP) ? h_def_static : DEF_STATIC_CAP;
             if (n_def_s > 0u) {
-                k_par_local_static_init<<<n_def_s, 256>>>(ts, pch_ts, d_envs, d_def_static, n_def_s);
+                k_par_local_static_init<<<n_def_s, 256>>>(ts, d_envs, d_def_static, n_def_s);
             }
         }
         if (tr) HIP_CHECK(hipEventRecord(pe_st));
@@ -5856,15 +5230,15 @@ static uint32_t run_backend_once(
             uint32_t* d_next = d_bumps + 6;
             uint32_t* d_changed = d_pctl + PC_CHANGED;
             auto read_counter = [&](uint32_t* p) { uint32_t v = 0; HIP_CHECK(hipMemcpy(&v, p, sizeof(v), hipMemcpyDeviceToHost)); return v; };
-            if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
-            k_ir_link<<<icf_blocks, 256>>>(ts, pch_ts, d_jobs, d_envs, d_info, total_funcs);
+            if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return ir_full();
+            k_ir_link<<<icf_blocks, 256>>>(ts, d_jobs, d_envs, d_info, total_funcs);
             for (bool again = enable_icf; again;) { // a function with its own code can be a new difference for its callers
                 HIP_CHECK(hipMemsetAsync(d_changed, 0, sizeof(uint32_t)));
-                k_ir_unshare<<<icf_blocks, 256>>>(ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon, d_info, total_funcs, d_changed);
+                k_ir_unshare<<<icf_blocks, 256>>>(ts.d_src, d_jobs, d_envs, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon, d_info, total_funcs, d_changed);
                 again = read_counter(d_changed) != 0u;
-                if (again && read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+                if (again && read_counter(d_bumps + 1) > IR_ARENA_CAP) return ir_full();
             }
-            k_ir_count<<<warp_blocks, 128>>>(ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_ir_arena, d_meta, d_canon, d_info, total_funcs);
+            k_ir_count<<<warp_blocks, 128>>>(ts.d_src, d_jobs, d_envs, d_ir_arena, d_meta, d_canon, d_info, total_funcs);
             k_ir_count_data<<<num_tus, 128>>>(d_envs, num_tus, d_info, total_funcs);
             k_ir_len<<<icf_blocks, 256>>>(d_meta, d_info, total_funcs);
             // The order: a function after the ones that it copies
@@ -5891,16 +5265,16 @@ static uint32_t run_backend_once(
 
             static const bool old_way = getenv("HIP_CC_OLD_OPT") != nullptr; // -O1 with the optimizer of -O2, to compare
             if (!(compile_flags & CF_REWRITE) && !old_way) {
-                const FlatOptimize flat{ts.d_src, d_jobs, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_order, d_key_out, d_edges, num_edges, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
+                const FlatOptimize flat{ts.d_src, d_jobs, d_envs, total_funcs, d_order, d_key_out, d_edges, num_edges, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
                                         enable_icf ? d_icf_ok : nullptr, d_info, [&](size_t bytes) { return P.flow_scratch.ensure<uint8_t>(bytes); }, sm_cnt * 8u, getenv("HIP_CC_NO_INLINE") == nullptr, tr};
-                if (!ir_optimize_flat(flat)) return 1u << TBL_IR;
+                if (!ir_optimize_flat(flat)) return ir_full();
             } else {
                 FlowTrace* d_flow_trace = tr ? P.flow_trace.ensure<FlowTrace>(1) : nullptr;
                 if (tr) HIP_CHECK(hipMemset(d_flow_trace, 0, sizeof(FlowTrace)));
                 HIP_CHECK(hipMemsetAsync(d_next, 0, sizeof(uint32_t)));
-                k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, d_pch_envs_ptr, d_tu_pch_id, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
+                k_ir_optimize<<<blocks, 64>>>(ts.d_src, d_jobs, d_order, d_envs, total_funcs, d_next, d_ir_arena, d_bumps + 1, IR_ARENA_CAP, d_meta, d_canon,
                                               enable_icf ? d_icf_ok : nullptr, d_info, d_flow, getenv("HIP_CC_NO_INLINE") == nullptr, opt_limit, d_flow_trace);
-                if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return 1u << TBL_IR;
+                if (read_counter(d_bumps + 1) > IR_ARENA_CAP) return ir_full();
                 if (tr) {
                     FlowTrace t{};
                     HIP_CHECK(hipMemcpy(&t, d_flow_trace, sizeof(t), hipMemcpyDeviceToHost));
@@ -5919,7 +5293,7 @@ static uint32_t run_backend_once(
         uint32_t mark_blocks = (total_funcs + 255u) / 256u;
         for (;;) {
             k_post_ir_scan<<<warp_blocks, 128>>>(
-                d_owners, d_all_data, ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_ir_arena, d_meta,
+                d_owners, d_all_data, ts.d_src, d_envs, d_jobs, d_ir_arena, d_meta,
                 enable_icf ? d_icf_canon : nullptr, enable_icf ? d_icf_ok : nullptr, total_funcs);
             HIP_CHECK(hipMemsetAsync(d_pctl + PC_CHANGED, 0, sizeof(uint32_t)));
             k_post_ir_data<<<num_tus, 128>>>(d_envs, d_owners, d_all_data, num_tus, d_pctl + PC_CHANGED);
@@ -5957,17 +5331,14 @@ static uint32_t run_backend_once(
         ParseTraceRec pt{};
         HIP_CHECK(hipMemcpy(&pt, d_ptr, sizeof(ParseTraceRec), hipMemcpyDeviceToHost));
         char fnm[96] = "?";
-        if (pt.tu_id < num_tus && pt.sym_id < MAX_SYMS_TU) {
+        if (pt.tu_id < num_tus && pt.sym_id < h_envs[pt.tu_id].max_syms) {
             SymRec sr{};
             HIP_CHECK(hipMemcpy(&sr, h_envs[pt.tu_id].syms + pt.sym_id, sizeof(SymRec), hipMemcpyDeviceToHost));
             uint32_t nl = sr.name_len < 95 ? sr.name_len : 95;
-            if (nl > 0 && !(sr.name_off & 0xC0000000u)) {
+            if (nl > 0 && !(sr.name_off & 0x80000000u)) {
                 HIP_CHECK(hipMemcpy(fnm, ts.d_src + sr.name_off, nl, hipMemcpyDeviceToHost));
                 fnm[nl] = 0;
-            } else if (nl > 0 && (sr.name_off & 0x40000000u) && pch_ts.d_src) {
-                HIP_CHECK(hipMemcpy(fnm, pch_ts.d_src + (sr.name_off & 0x3FFFFFFFu), nl, hipMemcpyDeviceToHost));
-                fnm[nl] = 0;
-            }
+}
         }
         int occ_blks = 0;
         const bool c99 = (compile_flags & CF_KERNEL_MODEL) == 0 && !has_asm;
@@ -5988,11 +5359,7 @@ static uint32_t run_backend_once(
                 (unsigned long long)(pt.prof.clk_sym >> 10), pt.prof.cnt_sym,
                 (unsigned long long)(pt.prof.clk_type_probe >> 10), pt.prof.cnt_type_probe);
         if (enable_icf && total_funcs > 0u) {
-            uint32_t tot_dup = h_icf_stats[0] + h_icf_stats[1];
-            uint32_t net_dup = (tot_dup > h_icf_stats[2]) ? (tot_dup - h_icf_stats[2]) : 0u;
-            fprintf(stderr, "  [TRACE-ICF] pch_dup=%u nonpch_dup=%u fb=%u net_saved=%u/%u (%.1f%%)\n",
-                    h_icf_stats[0], h_icf_stats[1], h_icf_stats[2], net_dup, total_funcs,
-                    100.0 * (double)net_dup / (double)total_funcs);
+            fprintf(stderr, "  [TRACE-ICF] dup=%u fb=%u of %u functions\n", h_icf_stats[0], h_icf_stats[1], total_funcs);
         }
         fflush(stderr);
     }
@@ -6031,27 +5398,30 @@ static uint32_t run_backend_once(
     if (tr) {
         std::vector<uint32_t> first(num_tus + 1u);
         HIP_CHECK(hipMemcpy(first.data(), d_foff, sizeof(uint32_t) * (num_tus + 1u), hipMemcpyDeviceToHost));
-        fprintf(stderr, "[TRACE] tables, average and most used of what each file has:");
-        auto line = [&](const char* name, auto&& used, uint32_t cap) {
-            uint64_t sum = 0; uint32_t most = 0;
-            for (uint32_t t = 0; t < num_tus; t++) { sum += used(t); most = std::max(most, (uint32_t)used(t)); }
-            fprintf(stderr, " %s %u %u/%u", name, (uint32_t)(sum / num_tus), most, cap);
+        fprintf(stderr, "[TRACE] tables, average and most used, and how much there is on average:");
+        auto line = [&](const char* name, auto&& used, auto&& cap) {
+            uint64_t sum = 0, room = 0; uint32_t most = 0;
+            for (uint32_t t = 0; t < num_tus; t++) { sum += used(t); room += cap(t); most = std::max(most, (uint32_t)used(t)); }
+            fprintf(stderr, " %s %u %u/%u", name, (uint32_t)(sum / num_tus), most, (uint32_t)(room / num_tus));
         };
-        line("types", [&](uint32_t t) { return h_envs[t].num_types; }, MAX_TYPES_TU);
-        line("fields", [&](uint32_t t) { return h_envs[t].num_fields; }, MAX_FIELDS_TU);
-        line("params", [&](uint32_t t) { return h_envs[t].num_params; }, MAX_PARAMS_TU);
-        line("syms", [&](uint32_t t) { return h_envs[t].num_syms; }, MAX_SYMS_TU);
-        line("rodata", [&](uint32_t t) { return h_envs[t].rodata_size; }, MAX_RODATA_TU);
-        line("data", [&](uint32_t t) { return h_envs[t].data_size; }, MAX_DATA_TU);
-        line("relocs", [&](uint32_t t) { return h_envs[t].num_data_relocs; }, MAX_DRELOC_TU);
-        line("asm", [&](uint32_t t) { return h_envs[t].asm_text_used; }, MAX_ASM_TXT_TU);
-        line("functions", [&](uint32_t t) { return first[t + 1u] - first[t]; }, MAX_JOBS_TU);
+#define LINE(name, used, cap) line(name, [&](uint32_t t) { return h_envs[t].used; }, [&](uint32_t t) { return h_envs[t].cap; })
+        LINE("types", num_types, max_types);
+        LINE("fields", num_fields, max_fields);
+        LINE("params", num_params, max_params);
+        LINE("syms", num_syms, max_syms);
+        LINE("rodata", rodata_size, rodata_cap);
+        LINE("data", data_size, data_cap);
+        LINE("relocs", num_data_relocs, max_data_relocs);
+        LINE("asm", asm_text_used, asm_text_cap);
+#undef LINE
+        line("functions", [&](uint32_t t) { return first[t + 1u] - first[t]; }, [&](uint32_t t) { return h_envs[t].max_jobs; });
         fprintf(stderr, "\n");
     }
-    if (report_bad_init(h_envs, ts.d_src, pch_ts.d_src, out)) return 0u;
+    if (report_bad_init(h_envs, ts.d_src, out)) return 0u;
     uint32_t ir_used = 0;
     HIP_CHECK(hipMemcpy(&ir_used, d_bumps + 1, sizeof(uint32_t), hipMemcpyDeviceToHost));
-    if (ir_used > IR_ARENA_CAP) return 1u << TBL_IR;
+    if (ir_used > IR_ARENA_CAP) return ir_full();
+    if (tr) fprintf(stderr, "[TRACE] room: IR %u of %u, %u tokens, %u functions\n", ir_used, IR_ARENA_CAP, sum_toks, total_funcs);
     uint32_t* d_ir_to_byte  = P.ir_to_byte.ensure<uint32_t>(ir_used + 16);
     uint8_t*  d_code_arena  = P.code_arena.ensure<uint8_t>(CODE_ARENA_CAP);
     RelocRec* d_reloc_arena = P.reloc_arena.ensure<RelocRec>(RELOC_ARENA_CAP);
@@ -6063,10 +5433,9 @@ static uint32_t run_backend_once(
             d_code_arena, d_bumps + 2, CODE_ARENA_CAP,
             d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP);
         if (enable_icf) {
-            const TuEnv* d_pch_envs_ptr = use_pch ? (const TuEnv*)pch->d_pch_envs : nullptr;
             uint32_t icf_blocks = (total_funcs + 255u) / 256u;
             k_icf_scatter_code<<<icf_blocks, 256>>>(
-                ts.d_src, d_envs, d_pch_envs_ptr, d_tu_pch_id, d_jobs, d_meta,
+                ts.d_src, d_envs, d_jobs, d_meta,
                 d_icf_canon, d_icf_ok, d_reloc_arena, d_bumps + 3, RELOC_ARENA_CAP, total_funcs);
             k_icf_clear_dead_canons<<<icf_blocks, 256>>>(d_jobs, d_meta, total_funcs);
         }
@@ -6078,6 +5447,7 @@ static uint32_t run_backend_once(
     {
         uint32_t h_cr[2] = {0, 0};
         HIP_CHECK(hipMemcpy(h_cr, d_bumps + 2, sizeof(uint32_t) * 2, hipMemcpyDeviceToHost));
+        if (tr) fprintf(stderr, "[TRACE] room: code %u of %u, relocations %u of %u\n", h_cr[0], CODE_ARENA_CAP, h_cr[1], RELOC_ARENA_CAP);
         if (h_cr[0] > CODE_ARENA_CAP)  return 1u << TBL_CODE;
         if (h_cr[1] > RELOC_ARENA_CAP) return 1u << TBL_RELOCS;
     }
@@ -6207,13 +5577,13 @@ static uint32_t run_backend_once(
     if (total_elf_bytes > 0u) HIP_CHECK(hipMemsetAsync(d_elf_buf, 0, total_elf_bytes));
     if (tr) HIP_CHECK(hipEventRecord(ee_2));
     k_elf_emit_tus<<<num_tus, 256>>>(d_tus, num_tus, d_envs, d_jobs, d_code_arena, d_reloc_arena,
-                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, MAX_SYMS_TU, 0u, true);
+                                     ts.d_src, d_elf_out, d_elf_offs, d_elf_buf, d_sym_map, 0u, true);
     if (tr) HIP_CHECK(hipEventRecord(ee_3));
     if (total_funcs > 0u) {
         uint32_t fg = (total_funcs + 3u) / 4u;
         if (fg > 65535u) fg = 65535u;
         k_elf_emit_funcs<<<fg, 128>>>(d_envs, d_jobs, total_funcs, d_code_arena, d_reloc_arena,
-                                      d_elf_out, d_elf_buf, d_sym_map, MAX_SYMS_TU);
+                                      d_elf_out, d_elf_buf, d_sym_map);
     }
     if (tr) HIP_CHECK(hipEventRecord(ee_4));
     HIP_CHECK(hipEventRecord(P.ev1));
@@ -6463,8 +5833,6 @@ struct BackendRun {
     CompileProfile& prof;
     CompiledObjResult& out;
     std::vector<uint32_t> compile_flags;
-    const GpuPchContext* pch;
-    const int8_t* d_tu_pch_id;
     int slot;
     TableScale scale;
     std::function<uint32_t()> functions; // none after an error
@@ -6483,7 +5851,7 @@ struct BackendRun {
         uint32_t full;
         do {
             functions = nullptr;
-            full = run_backend_once(functions, g_backend_pools[slot], ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, scale, first);
+            full = run_backend_once(functions, g_backend_pools[slot], ts, d_tus, num_tus, prof, out, compile_flags, scale, first);
             if (!full) return;
             first = false;
         } while (grow(full));
@@ -6492,8 +5860,8 @@ struct BackendRun {
 };
 
 std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
-                                              const std::vector<uint32_t>& compile_flags, const GpuPchContext* pch, const int8_t* d_tu_pch_id, int slot) {
-    std::shared_ptr<BackendRun> run(new BackendRun{ts, d_tus, num_tus, prof, out, compile_flags, pch, d_tu_pch_id, slot, {}, nullptr});
+                                              const std::vector<uint32_t>& compile_flags, int slot) {
+    std::shared_ptr<BackendRun> run(new BackendRun{ts, d_tus, num_tus, prof, out, compile_flags, slot, {}, nullptr});
     run->declarations(true);
     return run;
 }

@@ -39,7 +39,10 @@ class GpuMemory {
 
 public:
     hipError_t alloc(void** p, size_t n) {
-        n = (std::max<size_t>(n, 1u) + STEP - 1u) / STEP * STEP;
+        // Few different sizes, so that what one buffer gives back when it grows fits others
+        size_t step = STEP;
+        while (step * 16u < n) step *= 2u;
+        n = (std::max<size_t>(n, 1u) + step - 1u) / step * step;
         std::lock_guard<std::mutex> lk(m);
         if ((*p = take(n))) return hipSuccess;
         give_back_blocks();

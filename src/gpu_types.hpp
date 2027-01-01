@@ -321,11 +321,12 @@ struct TuEnv {
     SharedText      text;           // of the batch
     const uint32_t* text_base;      // SharedText::d_base of this file
     const char*     wave_src;       // always points to current wave's ts.d_src!
-    const char*     pch_src;        // points to shared Multi-PCH pch_ts.d_src (for 0x40000000u offsets!)
     uint8_t         pack_align;     // active #pragma pack(N) alignment cap (0 = natural)
     uint8_t         pack_sp;        // #pragma pack(push/pop) stack depth
     uint8_t         pack_stk[8];
     uint32_t        stack_bytes;    // GPU stack per thread for this run
+    uint32_t        sym_base;       // where the symbols of this file start in tables with an entry for each symbol of all files
+    uint32_t        job_base, max_jobs; // its part of the table of all functions
     uint32_t        overflow;       // bit per TuTable, set when an allocation did not fit
     uint32_t        deep[4];        // the workers that had too little stack, see tu_too_deep()
 };
@@ -645,8 +646,7 @@ __device__ inline SysvClass classify_sysv_agg(const TuEnv& env, uint32_t tid, bo
 // Struct / Union Field Lookup (including recursive anonymous structs/unions!)
 // ============================================================
 __device__ __forceinline__ const char* tu_str_ptr(const TuEnv& env, const char* d_src, uint32_t off) {
-    if (off & 0x80000000u) return env.synth_names + (off & 0x3FFFFFFFu);
-    if (off & 0x40000000u) return env.pch_src + (off & 0x3FFFFFFFu);
+    if (off & 0x80000000u) return env.synth_names + (off & 0x7FFFFFFFu);
     return (env.wave_src ? env.wave_src : d_src) + off;
 }
 
@@ -687,11 +687,10 @@ __device__ __forceinline__ uint32_t tu_place_in_file(const TuEnv& env, uint32_t 
     const uint32_t s = st_segment(env.text, off);
     return __ldg(env.text_base + s) + off - __ldg(env.text.d_text + s);
 }
-// Is this typedef or constant declared further on in the file than at `name`? Then it isn't known there yet. Names from
-// shared headers and made-up names have other offsets.
+// Is this typedef or constant declared further on in the file than at `name`? Then it isn't known there yet. Made-up
+// names have other offsets.
 __device__ __forceinline__ bool tu_declared_later(const TuEnv& env, const char* src, const SymRec& s, const char* name) {
-    if (!env.any_order || (s.kind != SYM_TYPEDEF && s.kind != SYM_ENUMVAL) || s.name_off >= 0x40000000u || name < src || name >= src + 0x40000000) return false;
-    if (src != env.wave_src) return true; // a function of a shared header looks for a name of the file
+    if (!env.any_order || (s.kind != SYM_TYPEDEF && s.kind != SYM_ENUMVAL) || s.name_off >= 0x80000000u || name < src || name >= src + 0x40000000) return false;
     const uint32_t off = (uint32_t)(name - src);
     if (off / ST_PART == s.name_off / ST_PART && st_segment(env.text, off) == st_segment(env.text, s.name_off)) return s.name_off > off;
     return tu_place_in_file(env, s.name_off) > tu_place_in_file(env, off);
@@ -729,7 +728,8 @@ __device__ __forceinline__ void tu_hot_update_sym(
     }
 }
 
-__device__ inline int32_t tu_find_sym(
+// Out of line: in each of its 24 callers, it would take registers from everything else. Linux takes 0.8 s longer then.
+__device__ __noinline__ static int32_t tu_find_sym(
     const TuEnv& env, const char* src, const int32_t* htab,
     uint64_t h, const char* name, uint32_t len)
 {

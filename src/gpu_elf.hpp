@@ -646,7 +646,6 @@ static __global__ void k_elf_emit_tus(
     const uint32_t* __restrict__ d_tu_elf_offs,
     uint8_t* __restrict__ d_elf_buf,
     uint32_t* __restrict__ d_sym_to_elf_all,
-    uint32_t max_syms_per_tu,
     uint32_t emit_text_inline = 1u,
     bool only_used = false)
 {
@@ -664,7 +663,7 @@ static __global__ void k_elf_emit_tus(
     if (total_sz == 0u) return;
 
     uint8_t* out = d_elf_buf + base_off;
-    uint32_t* sym_map = d_sym_to_elf_all + (size_t)tu * max_syms_per_tu;
+    uint32_t* sym_map = d_sym_to_elf_all + d_envs[tu].sym_base;
 
     uint32_t nc = (env.custom_secs && env.num_custom_secs <= env.max_custom_secs)
                   ? env.num_custom_secs : (env.custom_secs ? env.max_custom_secs : 0u);
@@ -1017,8 +1016,7 @@ static __global__ void k_elf_emit_funcs(
     const RelocRec* __restrict__ d_reloc_arena,
     const ElfOutputDesc* __restrict__ d_out,
     uint8_t* __restrict__ d_elf_buf,
-    const uint32_t* __restrict__ d_sym_to_elf_all,
-    uint32_t max_syms_per_tu)
+    const uint32_t* __restrict__ d_sym_to_elf_all)
 {
     uint32_t lane = threadIdx.x & 31u;
     uint32_t w_stride = gridDim.x * 4u;
@@ -1044,7 +1042,7 @@ static __global__ void k_elf_emit_funcs(
         if (rcnt > 0u) {
             uint32_t rsec_off = (uint32_t)fj.error_code;
             Elf64_Rela_Dev* rdst = (Elf64_Rela_Dev*)(out + eo.relat_off) + rsec_off;
-            const uint32_t* sym_map = d_sym_to_elf_all + (size_t)tu * max_syms_per_tu;
+            const uint32_t* sym_map = d_sym_to_elf_all + d_envs[tu].sym_base;
             for (uint32_t k = lane; k < rcnt; k += 32u) {
                 const RelocRec rr = d_reloc_arena[fj.reloc_off + k];
                 uint32_t esym = 0u; int64_t add = 0;

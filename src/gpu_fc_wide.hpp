@@ -1035,7 +1035,7 @@
             if (r.patch != UINT32_MAX) a.patch_branch(r.patch, a.pos);
             if (r.hi - r.lo == 1u) {
                 const uint32_t p = labs[r.lo].tok, j = a.jmp_rel32();
-                add_goto({cur.vals[p], tag_cur_off(cur.offs[p]), cur.lens[p], j, cur_inline_id});
+                add_goto({cur.vals[p], cur.offs[p], cur.lens[p], j, cur_inline_id});
                 continue;
             }
             const uint32_t mid = (r.lo + r.hi) / 2u;

@@ -131,31 +131,6 @@ struct CompiledObjResult {
     std::function<bool(const OutputSink&, bool /*append_archive*/)> async_finalize_and_write;
 };
 
-struct GpuPchContext {
-    uint32_t num_pchs      = 0;
-    uint32_t pch_max_jobs  = 0;
-    uint32_t max_pch_syms  = 0;
-    TokenStreamSoA pch_ts{};
-    void*    d_pch_envs    = nullptr; // TuEnv[num_pchs]
-    void*    d_pch_raw_jobs = nullptr; // FuncJob[num_pchs * pch_max_jobs]
-    uint32_t* d_pch_fcnt   = nullptr; // uint32_t[num_pchs]
-    // Owned backing slabs freed by gpu_release_multi_pch
-    void*    d_slab_types  = nullptr;
-    void*    d_slab_fields = nullptr;
-    void*    d_slab_params = nullptr;
-    void*    d_slab_syms   = nullptr;
-    void*    d_slab_shash  = nullptr;
-    void*    d_slab_thash  = nullptr;
-    void*    d_slab_rodata = nullptr;
-    void*    d_slab_data   = nullptr;
-    void*    d_slab_drelocs = nullptr;
-    void*    d_slab_synth  = nullptr;
-    void*    d_slab_csecs  = nullptr;
-    void*    d_slab_cdata  = nullptr;
-    void*    d_slab_asmtxt = nullptr;
-    std::vector<char> h_pch_src;      // Host copy of pch_ts.d_src for rare FullGAS fallback
-};
-
 void gpu_release_backend_pool();
 void gpu_frontend_release_cache();
 void gpu_frontend_invalidate_pp_cache();
@@ -165,34 +140,14 @@ void gpu_run_frontend(
     const GpuVfs& vfs,
     TuDesc* d_tus, uint32_t num_tus,
     TokenStreamSoA& ts,
-    CompileProfile& prof,
-    const int8_t* d_tu_pch_id = nullptr);
-
-void gpu_run_frontend_pchs(
-    const GpuVfs& vfs,
-    TuDesc* d_pch_tus, uint32_t num_pchs,
-    TokenStreamSoA& pch_ts,
-    double& out_ms);
-
-void gpu_pp_refresh_pch_states(
-    const GpuVfs& vfs,
-    const std::vector<int32_t>& synth_pch_fids,
-    double& out_ms);
+    CompileProfile& prof);
 
 // backend.hip (Decoupled Multi-Kernel GPU IR Pipeline: Parse->3AC IR, GPU Opt+RegAlloc, Parallel x86 Lowering, Parallel ELF)
-void gpu_build_multi_pch(
-    const GpuVfs& vfs,
-    const std::vector<int32_t>& synth_pch_fids,
-    uint32_t compile_flags,
-    GpuPchContext& out_pch,
-    double& out_ms);
-
-void gpu_release_multi_pch(GpuPchContext& pch);
 
 // The back end has two halves. This one is done when it returns; `prof`, `out` and everything else have to stay until the second has run.
 // Halves can run at the same time if they are of two batches with a different `slot`, 0 or 1.
 // `compile_flags`: of each file. Those in CF_SHARED have to be the same for all.
 struct BackendRun;
 std::shared_ptr<BackendRun> gpu_start_backend(const TokenStreamSoA& ts, TuDesc* d_tus, uint32_t num_tus, CompileProfile& prof, CompiledObjResult& out,
-                                              const std::vector<uint32_t>& compile_flags, const GpuPchContext* pch, const int8_t* d_tu_pch_id, int slot);
+                                              const std::vector<uint32_t>& compile_flags, int slot);
 void gpu_finish_backend(BackendRun& run); // the functions and the object files. For one batch at a time

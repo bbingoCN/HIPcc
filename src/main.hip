@@ -377,15 +377,9 @@ struct DaemonState {
     DaemonVfsCache    vfs_cache;
     PersistentVfsSlab vfs_slab;
     DaemonVfsSnapshot vfs_snap;
-    GpuPchContext     cached_pch;
-    uint64_t          cached_pch_sig_lo = 0;
-    uint64_t          cached_pch_sig_hi = 0;
-    bool              cached_pch_valid = false;
     TokenStreamSoA    ts[3] = {}; // of the batches in the front end and in the two halves of the back end
     TuDesc*           d_tus = nullptr;
     size_t            d_tus_cap = 0;
-    int8_t*           d_tu_pch_id = nullptr;
-    size_t            d_pch_id_cap = 0;
     uint8_t*          h_pinned[2] = {nullptr, nullptr};
     size_t            h_pinned_cap = 0;
     size_t            last_big_tus = 0;
@@ -394,23 +388,15 @@ struct DaemonState {
 
     size_t units() const { const char* e = getenv("HIP_CC_UNITS"); return e ? (size_t)std::max(1, atoi(e)) : units_per_batch; }
 
-    void invalidate_vram_caches() {
-        vfs_snap.invalidate();
-        if (cached_pch_valid) {
-            gpu_release_multi_pch(cached_pch);
-            cached_pch_valid = false;
-            cached_pch_sig_lo = 0;
-            cached_pch_sig_hi = 0;
-        }
-    }
-
     void init_once() {
         hipFree(0);
-        // How many merged commands run as one batch. Every batch waits for its slowest file and function, so larger is faster.
-        // With the headers of Linux, each file needs about 60 MB. The rest is for what doesn't depend on the number, the stack of
-        // the GPU, and the processes that assemble .S files meanwhile.
+        // How many merged commands run as one batch. Every batch waits for its slowest files and functions, so larger is faster, up to
+        // as many files as k_pp_skeleton_fast reads at a time. With the headers of Linux, three batches need about 24 MB for each file
+        // of one, and 7.6 GB for what doesn't depend on the number: the headers, the stacks of the GPU, and some to spare. Above what
+        // is there, the driver moves memory around, and everything takes ten times as long.
+        const size_t most = (size_t)gpu_dev_info().sm_count * 6u, fixed = 7800ULL << 20;
         size_t free_b = 0, total_b = 0;
-        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) units_per_batch = free_b > (7ULL << 30) ? std::min<size_t>(128, (free_b - (6ULL << 30)) >> 26) : 16;
+        if (hipMemGetInfo(&free_b, &total_b) == hipSuccess) units_per_batch = free_b > fixed ? std::clamp<size_t>((free_b - fixed) / (24u << 20), 16u, most) : 16u;
         HIP_CHECK(hipDeviceSetLimit(hipLimitStackSize, GPU_STACK_BYTES));
         (void)gpu_dev_info();
         bool high_vram = (gpu_dev_info().vram_bytes >= (20ULL << 30));
@@ -445,7 +431,7 @@ struct DaemonState {
 
     void release_gpu_pools() {
         for (TokenStreamSoA& t : ts) free_tokens(t);
-        invalidate_vram_caches();
+        vfs_snap.invalidate();
         gpu_release_backend_pool();
         gpu_frontend_release_cache();
         gpu_memory().trim();
@@ -465,15 +451,6 @@ struct DaemonState {
             d_tus_cap = n;
         }
         return d_tus;
-    }
-
-    int8_t* ensure_d_pch_id(size_t n) {
-        if (n > d_pch_id_cap) {
-            if (d_tu_pch_id) HIP_CHECK(gpu_free(d_tu_pch_id));
-            HIP_CHECK(gpu_malloc(&d_tu_pch_id, n));
-            d_pch_id_cap = n;
-        }
-        return d_tu_pch_id;
     }
 };
 
@@ -703,7 +680,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
 
     // Phase 0A/0B: Host VFS Discovery + Single-Slab H2D Upload
     // In --daemon mode: 100%-sound Tier-1 VRAM Snapshot (mtime+size+ino+dir validated!) reuses
-    // GpuVfs + Pass0 + Template + HeaderCache + Multi-PCH in VRAM in ~2ms (ZERO H2D, ZERO Pass0, ZERO PCH!)
+    // GpuVfs + Pass0 + Template + HeaderCache in VRAM in ~2ms (ZERO H2D, ZERO Pass0!)
     auto t0 = std::chrono::high_resolution_clock::now();
     HostVfsBuilder vfs_b;
     vfs_b.lang        = opt.lang;
@@ -714,25 +691,10 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     vfs_b.prefix_maps = opt.prefix_maps;
     for (const UnitOpts& u : opt.units) vfs_b.units.push_back(u.vfs);
     const bool units = !opt.units.empty();
-    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar, units});
+    gpu_frontend_set_options({opt.lang.unsigned_char, opt.lang.assembler, opt.lang.short_wchar});
     GpuVfs vfs{};
-    MultiPchPlan pch_plan;
-    bool enable_pch = (opt.inputs.size() >= 16 && !opt.preprocess && !opt.deps_only && getenv("HIP_CC_PCH") != nullptr);
-    uint32_t max_pchs = 0u;
-    if (enable_pch) {
-        bool high_vram = daemon ? (gpu_dev_info().vram_bytes >= (20ULL << 30)) : true;
-        size_t n_in = opt.inputs.size();
-        if (n_in >= 400)      max_pchs = high_vram ? 20u : 12u;
-        else if (n_in >= 128) max_pchs = 8u;
-        else                  max_pchs = 4u;
-        if (const char* env_pchs = getenv("HIP_CC_MAX_PCHS")) {
-            int v = atoi(env_pchs);
-            if (v >= 0 && v <= 32) max_pchs = (uint32_t)v;
-        }
-    }
 
     // The daemon keeps the headers of a command for the next one like it. Merged commands never come twice.
-    if (daemon && units && daemon->cached_pch_valid) { gpu_release_multi_pch(daemon->cached_pch); daemon->cached_pch_valid = false; }
     std::string env_key, req_key;
     if (daemon && !units) {
         daemon->release_big_gpu_pools_if_low_vram(opt.inputs.size());
@@ -756,15 +718,12 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
 
         req_key.reserve(env_key.size() + opt.inputs.size() * 64 + 64);
         req_key.append(env_key);
-        req_key.push_back(enable_pch ? 'P' : 'N');
-        req_key.append(std::to_string(max_pchs)); req_key.push_back('\0');
         for (const auto& s : opt.inputs) { req_key.append(s); req_key.push_back('\0'); }
     }
 
     std::vector<int32_t> all_tu_fids;
     std::vector<uint64_t> tu_tail_weights;
     bool vfs_tier1_hit = false;
-    uint64_t cur_pch_sig_lo = 0, cur_pch_sig_hi = 0;
     bool have_tracking = false;
     std::vector<VfsTrackedFile> tracked_files;
     std::vector<VfsTrackedDir>  tracked_dirs;
@@ -776,9 +735,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         vfs             = daemon->vfs_snap.cached_vfs;
         all_tu_fids     = daemon->vfs_snap.cached_tu_fids;
         tu_tail_weights = daemon->vfs_snap.cached_tu_weights;
-        pch_plan        = daemon->vfs_snap.cached_pch_plan;
-        cur_pch_sig_lo  = daemon->vfs_snap.pch_sig_lo;
-        cur_pch_sig_hi  = daemon->vfs_snap.pch_sig_hi;
         if (getenv("HIP_CC_TRACE")) {
             fprintf(stderr, "[TRACE-VFS] Daemon Tier-1 VRAM VFS+Pass0 cache HIT (%zu files, %zu dirs validated)\n",
                     daemon->vfs_snap.tracked_files.size(), daemon->vfs_snap.tracked_dirs.size());
@@ -789,7 +745,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         all_tu_fids = vfs_b.build_host(
             opt.inputs, opt.inc_dirs, opt.builtin_inc, opt.defines,
             opt.force_includes, opt.nostdinc, opt.compile_flags,
-            enable_pch ? &pch_plan : nullptr, max_pchs,
             daemon ? &daemon->vfs_cache : nullptr);
         if (!vfs_b.macros_in_forced.empty()) {
             if (getenv("HIP_CC_TRACE")) fprintf(stderr, "[TRACE] an -include header mentions %s, which not all files define alike\n", vfs_b.macros_in_forced.begin()->c_str());
@@ -820,8 +775,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         // Phase 0B: Single-Slab Bulk H2D Upload
         if (daemon) {
             gpu_frontend_invalidate_pp_cache();
-            if (!units) have_tracking = vfs_b.collect_tracking_and_pch_sig(
-                env_key, pch_plan, tracked_files, tracked_dirs, cur_pch_sig_lo, cur_pch_sig_hi);
+            if (!units) have_tracking = vfs_b.collect_tracking(tracked_files, tracked_dirs);
         }
         vfs_b.upload_to_gpu(vfs, daemon ? &daemon->vfs_slab : nullptr);
         if (daemon && have_tracking) {
@@ -831,9 +785,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             daemon->vfs_snap.cached_vfs        = vfs;
             daemon->vfs_snap.cached_tu_fids    = all_tu_fids;
             daemon->vfs_snap.cached_tu_weights = tu_tail_weights;
-            daemon->vfs_snap.cached_pch_plan   = pch_plan;
-            daemon->vfs_snap.pch_sig_lo        = cur_pch_sig_lo;
-            daemon->vfs_snap.pch_sig_hi        = cur_pch_sig_hi;
             daemon->vfs_snap.valid             = true;
         }
     }
@@ -954,7 +905,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     // Fast D2H host buffers:
     // - In daemon mode: persistent hipHostMalloc buffers stay hot and need no allocation
     // - On cold start: allocate mmap + MADV_HUGEPAGE + parallel pre-fault on a pure-CPU background thread!
-    //   ZERO HIP driver calls -> ZERO HIP mutex contention with PCH/Decl -> 13 GB/s D2H (8-9ms vs 80ms)!
+    //   ZERO HIP driver calls -> ZERO HIP mutex contention with Decl -> 13 GB/s D2H (8-9ms vs 80ms)!
     uint8_t* h_pinned[2] = {nullptr, nullptr};
     size_t   h_pinned_cap = 0;
     bool     h_pinned_is_mmap = false;
@@ -1013,69 +964,13 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         h_pinned[1] = daemon->h_pinned[1];
         h_pinned_cap = daemon->h_pinned_cap;
     } else if (total_tus >= 16) {
-        // Start pure-CPU THP pre-fault immediately (overlaps with PCH + PP -> 0ms critical path!)
+        // Start pure-CPU THP pre-fault immediately (overlaps with PP -> 0ms critical path!)
         launch_bg_pin();
     }
     auto join_bg_pin = [&]() {
         if (bg_reg_thr.joinable()) bg_reg_thr.join();
         if (bg_pin_thr.joinable()) bg_pin_thr.join();
     };
-
-    GpuPchContext local_pch_ctx;
-    const GpuPchContext* active_pch = nullptr;
-    double pch_build_ms = 0.0;
-    if (enable_pch && !pch_plan.synth_fids.empty()) {
-        if (daemon && (vfs_tier1_hit || have_tracking)) {
-            bool pch_sig_match = daemon->cached_pch_valid &&
-                                 daemon->cached_pch.num_pchs == pch_plan.synth_fids.size() &&
-                                 daemon->cached_pch_sig_lo == cur_pch_sig_lo &&
-                                 daemon->cached_pch_sig_hi == cur_pch_sig_hi;
-            if (vfs_tier1_hit && pch_sig_match) {
-                // Tier-1 HIT: VFS + Pass0 + C.pch_states + GpuPchContext ALL hot in VRAM -> 0.00ms!
-                active_pch = &daemon->cached_pch;
-                pch_build_ms = 0.0;
-                if (getenv("HIP_CC_TRACE")) {
-                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-1 VRAM PCH cache HIT (%u PCHs, 0.00ms!)\n", active_pch->num_pchs);
-                    fflush(stderr);
-                }
-            } else if (pch_sig_match) {
-                // Tier-2 HIT (.c files edited, PCH headers unchanged!):
-                // Reuse GpuPchContext (skip PCH Pass2/Lex/Idx/Decl!) and refresh Pass0 + PCH Pass1 states only!
-                gpu_pp_refresh_pch_states(vfs, pch_plan.synth_fids, pch_build_ms);
-                active_pch = &daemon->cached_pch;
-                if (getenv("HIP_CC_TRACE")) {
-                    fprintf(stderr, "[TRACE-PCH] Daemon Tier-2 VRAM PCH cache HIT (%u PCHs, refresh=%.2fms!)\n",
-                            active_pch->num_pchs, pch_build_ms);
-                    fflush(stderr);
-                }
-            } else {
-                if (daemon->cached_pch_valid) {
-                    gpu_release_multi_pch(daemon->cached_pch);
-                    daemon->cached_pch_valid = false;
-                }
-                gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, daemon->cached_pch, pch_build_ms);
-                daemon->cached_pch_sig_lo = cur_pch_sig_lo;
-                daemon->cached_pch_sig_hi = cur_pch_sig_hi;
-                daemon->cached_pch_valid  = (daemon->cached_pch.num_pchs > 0);
-                if (daemon->cached_pch_valid) active_pch = &daemon->cached_pch;
-            }
-        } else {
-            gpu_build_multi_pch(vfs, pch_plan.synth_fids, opt.compile_flags, local_pch_ctx, pch_build_ms);
-            if (local_pch_ctx.num_pchs > 0) active_pch = &local_pch_ctx;
-        }
-    }
-
-    // A shared header with an error in it is left to each file, which then reports the error itself.
-    if (active_pch && gpu_frontend_bad_pchs()) {
-        for (int8_t& id : pch_plan.tu_pch_id) if (id >= 0 && ((gpu_frontend_bad_pchs() >> id) & 1u)) id = -1;
-        if (daemon) daemon->cached_pch_valid = false;
-    }
-
-    int8_t* d_tu_pch_id = nullptr;
-    if (active_pch && active_pch->num_pchs > 0) {
-        if (daemon) d_tu_pch_id = daemon->ensure_d_pch_id((size_t)opt.batch_size * 3u);
-        else HIP_CHECK(gpu_malloc(&d_tu_pch_id, (size_t)opt.batch_size * 3u));
-    }
 
     std::thread writer_thr;
     bool writer_err = false;
@@ -1094,8 +989,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     // Frees what the end of the process frees otherwise.
     auto release_all = [&]() {
         for (TokenStreamSoA& t : local_ts) DaemonState::free_tokens(t);
-        if (d_tu_pch_id) gpu_free(d_tu_pch_id);
-        gpu_release_multi_pch(local_pch_ctx);
         gpu_free(d_tus);
         for (uint8_t* p : h_pinned) {
             if (!p) continue;
@@ -1146,7 +1039,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     Batch batches[BATCHES];
     const bool overlap = num_waves > 1 && !opt.preprocess && !opt.deps_only;
     auto tus_of  = [&](int slot) { return d_tus + (size_t)slot * opt.batch_size; };
-    auto pchs_of = [&](int slot) { return d_tu_pch_id ? d_tu_pch_id + (size_t)slot * opt.batch_size : nullptr; };
     auto front = [&](Batch& b, int slot) {
         while (!b.members.empty()) {
         const uint32_t w_count = (uint32_t)b.members.size();
@@ -1159,18 +1051,13 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
             h_tus[i].vfs_file_id = all_tu_fids[orig_idx];
         }
         HIP_CHECK(hipMemcpy(tus_of(slot), h_tus.data(), sizeof(TuDesc) * w_count, hipMemcpyHostToDevice));
-        if (d_tu_pch_id) {
-            std::vector<int8_t> h_pch_ids(w_count);
-            for (uint32_t i = 0; i < w_count; i++) h_pch_ids[i] = pch_plan.tu_pch_id[wave_order[b.members[i]]];
-            HIP_CHECK(hipMemcpy(pchs_of(slot), h_pch_ids.data(), w_count, hipMemcpyHostToDevice));
-        }
         const auto t1 = std::chrono::high_resolution_clock::now();
 
         b.prof = {};
         std::vector<std::string> pp_text;
         gpu_frontend_use_slot(slot);
         if (opt.preprocess || opt.deps_only) gpu_run_preprocess_only(vfs, tus_of(slot), w_count, ts[slot], opt.no_markers, opt.dump_macros, pp_text);
-        else gpu_run_frontend(vfs, tus_of(slot), w_count, ts[slot], b.prof, pchs_of(slot));
+        else gpu_run_frontend(vfs, tus_of(slot), w_count, ts[slot], b.prof);
         const auto t2 = std::chrono::high_resolution_clock::now();
         b.upload_ms = std::chrono::duration<double, std::milli>(t1 - t0).count();
         b.front_ms  = std::chrono::duration<double, std::milli>(t2 - t1).count();
@@ -1188,10 +1075,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
         std::vector<bool> bad(w_count, false);
         for (const auto& d : report.diags) bad[d.tu] = bad[d.tu] || d.error || units; // a unit with a message is compiled on its own, which shows it
-        if (units) {
-            const std::vector<uint32_t> marked = gpu_find_unit_marks(ts[slot], tus_of(slot), w_count);
-            for (uint32_t i = 0; i < w_count; i++) if (marked[i / 32u] >> (i % 32u) & 1u) bad[i] = true;
-        }
         const bool any_bad = std::find(bad.begin(), bad.end(), true) != bad.end();
         for (const auto& d : report.diags) {
             if (any_bad && !bad[d.tu]) continue; // shown when the file is compiled again
@@ -1259,8 +1142,7 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
         }
         std::vector<uint32_t> flags;
         for (uint32_t m : b.members) flags.push_back(units ? opt.units[wave_order[m]].compile_flags : opt.compile_flags);
-        b.run = gpu_start_backend(ts[slot], tus_of(slot), (uint32_t)b.members.size(), b.prof, b.obj, flags,
-                                  (active_pch && active_pch->num_pchs) ? active_pch : nullptr, pchs_of(slot), half);
+        b.run = gpu_start_backend(ts[slot], tus_of(slot), (uint32_t)b.members.size(), b.prof, b.obj, flags, half);
         b.decl_ms = std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
     };
     auto first_members = [&](uint32_t w) {
@@ -1520,29 +1402,19 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     tot.total_wall_ms = std::chrono::duration<double, std::milli>(wall_t1 - wall_t0).count();
 
     if (opt.profile) {
-        double gpu_total = pch_build_ms + tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
+        double gpu_total = tot.gpu_preprocess_ms + tot.gpu_lex_dfa_ms + tot.gpu_lex_tok_ms +
                            tot.gpu_struct_idx_ms + tot.gpu_decl_pass_ms + tot.gpu_func_sort_ms +
                            tot.gpu_func_parse_ir_ms + tot.gpu_ir_opt_regalloc_ms +
                            tot.gpu_x86_lower_ms + tot.gpu_elf_build_ms;
-        uint32_t npchs = active_pch ? active_pch->num_pchs : 0u;
-        printf("[hip-cc profile] TUs=%u Waves=%u Funcs=%u Tokens=%u PP=%.2fMB Code=%.1fKB%s%s\n",
+        printf("[hip-cc profile] TUs=%u Waves=%u Funcs=%u Tokens=%u PP=%.2fMB Code=%.1fKB%s\n",
                tot.total_tus, num_waves, tot.total_funcs, tot.total_tokens,
                tot.total_pp_bytes / 1048576.0, tot.total_code_bytes / 1024.0,
-               npchs ? " [Multi-PCH]" : "",
                daemon ? " [Daemon]" : "");
-        if (npchs > 0) {
-            printf("  HostVFS+H2D=%.2fms | PCH(%u)=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
-                   tot.host_vfs_ms, npchs, pch_build_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
-                   tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
-                   tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
-                   tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
-        } else {
-            printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
-                   tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
-                   tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
-                   tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
-                   tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
-        }
+        printf("  HostVFS+H2D=%.2fms | PP=%.2fms | DFA=%.2fms | Tok=%.2fms | Idx=%.2fms | Decl=%.2fms | Sort=%.2fms | ParseIR=%.2fms | OptRA=%.2fms | Lower=%.2fms | ELF=%.2fms | D2H=%.2fms | Disk=%.2fms\n",
+               tot.host_vfs_ms, tot.gpu_preprocess_ms, tot.gpu_lex_dfa_ms, tot.gpu_lex_tok_ms,
+               tot.gpu_struct_idx_ms, tot.gpu_decl_pass_ms, tot.gpu_func_sort_ms,
+               tot.gpu_func_parse_ir_ms, tot.gpu_ir_opt_regalloc_ms, tot.gpu_x86_lower_ms,
+               tot.gpu_elf_build_ms, tot.d2h_ms, tot.host_write_ms);
         printf("  GPU_Total=%.2fms | Wall_Total=%.2fms\n", gpu_total, tot.total_wall_ms);
     }
 
@@ -1550,8 +1422,6 @@ static int run_compile_once(const CliOpts& opt, DaemonState* daemon, std::vector
     fflush(stderr);
 
     if (daemon) {
-        // Release any non-cached local PCH; keep daemon->cached_pch, vfs_snap, VRAM pools, TokenStreamSoA, pinned buffers hot!
-        if (local_pch_ctx.num_pchs > 0) gpu_release_multi_pch(local_pch_ctx);
         return failed ? 1 : 0;
     }
 
@@ -1580,8 +1450,7 @@ static constexpr uint32_t DAEMON_MAGIC = 0x47505543u; // "GPUC"
 static constexpr uint32_t DCMD_COMPILE = 1u;
 static constexpr uint32_t DCMD_STOP    = 2u;
 static const char* const DAEMON_ENV_KEYS[] = {
-    "HIP_CC_TRACE", "HIP_CC_NO_PCH", "HIP_CC_MAX_PCHS",
-    "HIP_CC_OPT_LIMIT", "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
+    "HIP_CC_TRACE", "HIP_CC_OPT_LIMIT", "HIP_CC_KEEP_ASM", "HIP_CC_NO_INPROC_ASM", "HIP_CC_NO_TAIL_SCHED", "HIP_CC_DISK_THREADS"
 };
 
 
@@ -1897,7 +1766,6 @@ static int run_units(const std::vector<DaemonRequest*>& reqs, DaemonState& daemo
             u.compile_flags = c.compile_flags;
             u.vfs.force_includes.assign(c.force_includes.begin() + (long)all.force_includes.size(), c.force_includes.end());
             if (const Predefines &ours = predefined(all), &its = predefined(c); &ours != &its || u.compile_flags != all.compile_flags || !u.vfs.force_includes.empty()) {
-                u.vfs.precompiled = false;
                 std::vector<std::string> macros = Predefines::options_between(ours, its);
                 macros.erase(std::remove_if(macros.begin(), macros.end(), [&](const std::string& m) { // what the command says about them counts
                     return std::any_of(c.defines.begin(), c.defines.end(), [&](const std::string& d) { return Predefines::option_name(d) == Predefines::option_name(m); });

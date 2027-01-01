@@ -1804,10 +1804,6 @@ static constexpr uint32_t INLINE_MAX_CALLER = 65536u;
 static constexpr uint32_t INLINE_LEVELS = 32u;
 static constexpr uint32_t IR_SHRINKS = 4u;       // unused code can be this much larger than what is left of it
 
-__device__ __forceinline__ uint32_t ir_shared_syms(const TuEnv* d_pch_envs, const int8_t* d_tu_pch_id, uint32_t tu) {
-    const int32_t pid = d_pch_envs && d_tu_pch_id ? (int32_t)d_tu_pch_id[tu] : -1;
-    return pid >= 0 ? d_pch_envs[pid].num_syms : 0u;
-}
 __device__ __forceinline__ uint32_t ir_job_of(const TuEnv& env, uint64_t sid) {
     return sid < env.num_syms && (env.syms[sid].marks & SM_HAS_JOB) ? env.syms[sid].body_start : UINT32_MAX;
 }
@@ -1838,7 +1834,7 @@ struct IrCallees {
         const IrInfo& info = d_info[to];
         return !(info.rules & IN_NEVER) && ((info.rules & IN_ALWAYS) || once(to) || len <= INLINE_HINTED * IR_SHRINKS);
     }
-    __device__ __forceinline__ bool once(uint32_t to) const { return d_info[to].refs == 1u && !(d_jobs[to].func_flags & 257u); }
+    __device__ __forceinline__ bool once(uint32_t to) const { return d_info[to].refs == 1u && !(d_jobs[to].func_flags & 1u); }
 
     // The job with the code to copy for op i, once that is done; or UINT32_MAX. `idle`: the call can go instead
     __device__ __forceinline__ uint32_t at(const IrOp* ops, uint32_t n, uint32_t i, bool& idle, IrCallSite& site) const {
@@ -1863,13 +1859,13 @@ struct IrCallees {
 
 #ifndef IR_FLOW_HELPERS_ONLY // backend_optimize.hip has kernels of its own
 // Connects symbols to their jobs, and reads the attributes in front of each function.
-__global__ void k_ir_link(TokenStreamSoA ts, TokenStreamSoA pch_ts, const FuncJob* __restrict__ d_jobs, TuEnv* __restrict__ d_envs, IrInfo* __restrict__ d_info, uint32_t total_funcs) {
+__global__ void k_ir_link(TokenStreamSoA ts, const FuncJob* __restrict__ d_jobs, TuEnv* __restrict__ d_envs, IrInfo* __restrict__ d_info, uint32_t total_funcs) {
     const uint32_t jid = blockIdx.x * blockDim.x + threadIdx.x;
     if (jid >= total_funcs) return;
     const FuncJob& fj = d_jobs[jid];
     IrInfo info{};
     if (fj.func_flags & 1u) info.rules = IN_HINT;
-    const TokenStreamSoA& t = (fj.func_flags & 256u) && pch_ts.d_src ? pch_ts : ts;
+    const TokenStreamSoA& t = ts;
     // Backwards from the body to the end of the declaration before it
     for (uint32_t p = fj.body_start, steps = 0; p-- > 0u && steps < 512u; steps++) {
         const uint8_t k = t.d_kind[p];
@@ -1889,7 +1885,7 @@ __global__ void k_ir_link(TokenStreamSoA ts, TokenStreamSoA pch_ts, const FuncJo
 
 // Counts how often functions are referred to.
 __global__ void k_ir_count(
-    const char* __restrict__ d_src, const FuncJob* __restrict__ d_jobs, const TuEnv* __restrict__ d_envs, const TuEnv* __restrict__ d_pch_envs, const int8_t* __restrict__ d_tu_pch_id,
+    const char* __restrict__ d_src, const FuncJob* __restrict__ d_jobs, const TuEnv* __restrict__ d_envs,
     const IrOp* __restrict__ d_ir_arena, const IrFuncMeta* __restrict__ d_meta, const uint32_t* __restrict__ d_icf_canon, IrInfo* __restrict__ d_info, uint32_t total_funcs)
 {
     const uint32_t lane = threadIdx.x & 31u;
@@ -1899,13 +1895,12 @@ __global__ void k_ir_count(
         const uint32_t from = copy ? d_icf_canon[jid] : jid;
         if (from >= total_funcs || d_jobs[from].error_code != 0) continue;
         const TuEnv &env = d_envs[fj.tu_id], &owner = d_envs[d_jobs[from].tu_id];
-        const uint32_t shared = ir_shared_syms(d_pch_envs, d_tu_pch_id, fj.tu_id);
         const IrFuncMeta fm = d_meta[from];
         for (uint32_t i = lane; i < fm.ir_len; i += 32u) {
             const IrOp& o = d_ir_arena[fm.ir_off + i];
             if (!ir_refs_sym(o.op, o.r2)) continue;
             uint32_t sid = (uint32_t)o.imm;
-            if (copy && sid >= shared) sid = (uint32_t)icf_remap_sym(owner, env, d_src, sid);
+            if (copy) sid = (uint32_t)icf_remap_sym(owner, env, d_src, sid);
             const uint32_t to = ir_job_of(env, sid);
             if (to < total_funcs) atomicAdd(&d_info[to].refs, o.op == IR_CALL_SYM ? 1u : 2u);
         }
@@ -1927,8 +1922,6 @@ __global__ void k_ir_unshare(
     const char* __restrict__ d_src,
     FuncJob* __restrict__ d_jobs,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     IrOp* __restrict__ d_ir_arena,
     uint32_t* __restrict__ d_ir_bump,
     uint32_t ir_arena_cap,
@@ -1943,11 +1936,9 @@ __global__ void k_ir_unshare(
     FuncJob& fj = d_jobs[jid];
     const uint32_t canon = d_icf_canon[jid];
     const TuEnv &env = d_envs[fj.tu_id], &from = d_envs[d_jobs[canon].tu_id];
-    const uint32_t shared = ir_shared_syms(d_pch_envs, d_tu_pch_id, fj.tu_id);
     const IrFuncMeta fm = d_meta[canon];
     const IrOp* ops = d_ir_arena + fm.ir_off;
     auto own = [&](uint64_t sid) {
-        if (sid < shared) return (uint32_t)sid;
         const int32_t s = icf_remap_sym(from, env, d_src, (uint32_t)sid);
         return s >= 0 ? (uint32_t)s : (uint32_t)sid;
     };
@@ -1955,7 +1946,7 @@ __global__ void k_ir_unshare(
         if (a >= total_funcs || b >= total_funcs) return a == b;
         const uint32_t ca = (d_jobs[a].func_flags & 512u) ? d_icf_canon[a] : a, cb = (d_jobs[b].func_flags & 512u) ? d_icf_canon[b] : b;
         // Only what the function itself is counts below, not how often it is called.
-        return ca == cb && (d_jobs[a].func_flags & 257u) && (d_jobs[b].func_flags & 257u);
+        return ca == cb && (d_jobs[a].func_flags & 1u) && (d_jobs[b].func_flags & 1u);
     };
     bool differs = false;
     for (uint32_t i = 0; i < fm.ir_len && !differs; i++) {
@@ -2026,8 +2017,6 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
     FuncJob* __restrict__ d_jobs,
     const uint32_t* __restrict__ d_order,
     const TuEnv* __restrict__ d_envs,
-    const TuEnv* __restrict__ d_pch_envs,
-    const int8_t* __restrict__ d_tu_pch_id,
     uint32_t total_funcs,
     uint32_t* __restrict__ d_next_job,
     IrOp* __restrict__ d_ir_arena,
@@ -2064,7 +2053,6 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
         if (copy_calls && uniform((uint32_t)info.level) != 0u && n >= 5u && (n + 1u) * 4u <= FLOW_SCRATCH_BYTES && uniform((uint32_t)d_ir_arena[ir_off + 2u].op) == IR_PROLOGUE_SUB_RSP) {
             const IrOp* ops = d_ir_arena + ir_off;
             const IrCallees callees{d_jobs, env, d_info, d_meta, d_ir_arena, d_icf_canon, total_funcs, jid};
-            const uint32_t shared = ir_shared_syms(d_pch_envs, d_tu_pch_id, fj.tu_id);
             // The functions of lower levels are done or in work: they come earlier in the order.
             for (uint32_t i = lane; i < n; i += 32u) {
                 uint32_t code;
@@ -2153,7 +2141,7 @@ __global__ __launch_bounds__(64) void k_ir_optimize(
                                     o.imm = (uint64_t)(d >= 16 ? args_at + d - 16 : d - below); // 16: behind the saved RBP and the return address
                                 }
                                 if (o.op == IR_CLABEL || o.op == IR_INLINE_ASM) ir_set_copy(o, copy + ir_copy(o));
-                                if (foreign && ir_refs_sym(o.op, o.r2) && o.imm >= shared) { const int32_t s = icf_remap_sym(other, env, d_src, (uint32_t)o.imm); if (s >= 0) o.imm = (uint32_t)s; }
+                                if (foreign && ir_refs_sym(o.op, o.r2)) { const int32_t s = icf_remap_sym(other, env, d_src, (uint32_t)o.imm); if (s >= 0) o.imm = (uint32_t)s; }
                                 out[to + k] = o;
                             }
                             copy += uniform(d_info[code].copies);

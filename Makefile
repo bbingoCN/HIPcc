@@ -7,7 +7,7 @@ GPU_ARCH ?= $(shell $(ROCM_PATH)/bin/rocm_agent_enumerator 2>/dev/null | grep -v
 MISCOMPILE_FIX ?= -Xoffload-linker -mllvm=-disable-lsr
 FLAGS := -O2 -x hip -std=c++17 -mavx2 --offload-arch=$(GPU_ARCH) -Wno-unused-value $(MISCOMPILE_FIX)
 
-# Each thread of the compiler has its own stream, so that two batches can run at once: see two_at_once in main.hip.
+# Each thread of the compiler has its own stream, so that two batches can run at once: see `overlap` in main.hip.
 COMPILER_OBJS := build/frontend.o build/backend.o build/backend_parse_c99.o build/backend_parse_kernel.o build/backend_optimize.o build/main.o
 $(COMPILER_OBJS): STREAMS := -fgpu-default-stream=per-thread
 

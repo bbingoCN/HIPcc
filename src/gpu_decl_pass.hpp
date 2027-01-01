@@ -91,12 +91,6 @@ struct PreDeclItem {
     uint32_t order; // its number in the file, see k_file_items()
 };
 
-// Offset of a name in src as it is stored in the tables. Names in the text of a shared header are marked,
-// also when a function body of that header is compiled as part of a file.
-__device__ __forceinline__ uint32_t name_off_in(const TuEnv& env, const char* src, uint32_t off) {
-    return (src == env.pch_src) ? (off | 0x40000000u) : off;
-}
-
 struct LocalNames;
 
 struct DeclScratchHdr {
@@ -382,7 +376,7 @@ struct LocalNames {
     // A variable that only has a type, see ExprTyper::statement_expr().
     __device__ __noinline__ void add_var(const TokCursor& cur, uint32_t name_tok, uint32_t tid) {
         const uint32_t i = *num_locals;
-        add_enum_const(cur.vals[name_tok], name_off_in(*env, cur.src, cur.offs[name_tok]), cur.lens[name_tok], tid, 0);
+        add_enum_const(cur.vals[name_tok], cur.offs[name_tok], cur.lens[name_tok], tid, 0);
         if (*num_locals > i) locals[i].kind = 0;
     }
     __device__ void drop_vars(uint32_t count) {
@@ -437,12 +431,12 @@ static __device__ __noinline__ uint32_t tag_type(const TokCursor& cur, TuEnv& en
     tr.size  = is_enum ? 4 : 0;
     tid = tu_alloc_type(env, tr);
     if (ln) {
-        if (ln->num_tags < ln->max_tags) ln->tags[ln->num_tags++] = {h, name_off_in(env, cur.src, off), len, tid};
+        if (ln->num_tags < ln->max_tags) ln->tags[ln->num_tags++] = {h, off, len, tid};
         else ln->full = true;
         return tid;
     }
     SymRec sr{};
-    sr.name_hash = h; sr.name_off = name_off_in(env, cur.src, off); sr.name_len = len;
+    sr.name_hash = h; sr.name_off = off; sr.name_len = len;
     sr.type_id = tid; sr.kind = SYM_TAG; sr.is_defined = is_enum ? 1 : 0;
     tu_add_sym(env, env.tag_hash, sr);
     return tid;
@@ -499,7 +493,7 @@ __device__ __noinline__ static void tu_decl_error(TuEnv& env, const TokenStreamS
         env.init_error_len = len;
     } else if (atomicCAS(&env.init_error_len, 0u, len) != 0u) return;
     env.init_error_code = code;
-    env.init_error_off = ts->d_off[pos] | (ts->d_src == env.pch_src ? 0x40000000u : 0u);
+    env.init_error_off = ts->d_off[pos];
 }
 
 // Job for the body of function sid. A real definition after an `extern inline` one with the attribute
@@ -2296,10 +2290,10 @@ static __device__ __noinline__ uint32_t parse_enum_spec(TokCursor& cur, TuEnv& e
                 else if ((uint64_t)next_val > max_pos) max_pos = (uint64_t)next_val;
                 const uint32_t vtid = ConstEval::enum_const_tid(next_val, is_u64);
                 if (LocalNames* ln = LocalNames::of(cur)) {
-                    ln->add_enum_const(h, name_off_in(env, cur.src, off), len, vtid, next_val);
+                    ln->add_enum_const(h, off, len, vtid, next_val);
                 } else {
                     SymRec es{};
-                    es.name_hash = h; es.name_off = name_off_in(env, cur.src, off); es.name_len = len;
+                    es.name_hash = h; es.name_off = off; es.name_len = len;
                     es.type_id = vtid; es.kind = SYM_ENUMVAL; es.val = next_val; es.is_defined = 1;
                     tu_add_sym(env, env.sym_hash, es);
                 }
@@ -2794,7 +2788,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
                     uint32_t tl = __ldg(ts.d_len + p + 1u);
                     uint32_t ttid = 0;
                     if (ro_tags) { if (!tu_lookup_tag_tid(env, src, th, src + to, tl, ttid)) return false; }
-                    else ttid = tu_tag_type(env, src, pk, th, name_off_in(env, ts.d_src, to), src + to, tl);
+                    else ttid = tu_tag_type(env, src, pk, th, to, src + to, tl);
                     ctid = ttid;
                     p += 2u;
                     continue;
@@ -2873,7 +2867,7 @@ static __device__ __noinline__ bool try_parse_fast_fnptr_field_dev(
             pr.type_id = ptid;
             if (pnt != UINT32_MAX) {
                 pr.name_hash = __ldg(tvals + pnt);
-                pr.name_off  = name_off_in(env, ts.d_src, __ldg(ts.d_off + pnt));
+                pr.name_off  = __ldg(ts.d_off + pnt);
                 pr.name_len  = __ldg(ts.d_len + pnt);
             }
             fp[np++] = pr;
@@ -3022,7 +3016,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = name_off_in(env, ts.d_src, __ldg(cur.offs + nt));
+                            f.name_off  = __ldg(cur.offs + nt);
                             f.name_len  = __ldg(cur.lens + nt);
                             lfields[nf++] = f;
                         }
@@ -3038,7 +3032,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = name_off_in(env, ts.d_src, __ldg(cur.offs + nt));
+                            f.name_off  = __ldg(cur.offs + nt);
                             f.name_len  = __ldg(cur.lens + nt);
                             lfields[nf++] = f;
                         }
@@ -3054,7 +3048,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = __ldg(cur.vals + fnnt);
-                            f.name_off  = name_off_in(env, ts.d_src, __ldg(cur.offs + fnnt));
+                            f.name_off  = __ldg(cur.offs + fnnt);
                             f.name_len  = __ldg(cur.lens + fnnt);
                             lfields[nf++] = f;
                         }
@@ -3102,7 +3096,7 @@ static __device__ __noinline__ void parse_struct_body_fields_dev(
                 f.offset = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
                 if (name_tok != UINT32_MAX) {
                     f.name_hash = __ldg(cur.vals + name_tok);
-                    f.name_off  = name_off_in(env, ts.d_src, __ldg(cur.offs + name_tok));
+                    f.name_off  = __ldg(cur.offs + name_tok);
                     f.name_len  = __ldg(cur.lens + name_tok);
                 } else if (!is_bf && (env.types[ftid].kind == TY_STRUCT || env.types[ftid].kind == TY_UNION)) {
                     f.is_anon = 1;
@@ -3404,7 +3398,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                             FieldRec f{};
                             f.type_id   = qtid;
                             f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = name_off_in(env, cur.src, __ldg(cur.offs + nt));
+                            f.name_off  = __ldg(cur.offs + nt);
                             f.name_len  = __ldg(cur.lens + nt);
                             lfields[nf++] = f;
                         }
@@ -3420,7 +3414,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                             FieldRec f{};
                             f.type_id   = atid;
                             f.name_hash = __ldg(cur.vals + nt);
-                            f.name_off  = name_off_in(env, cur.src, __ldg(cur.offs + nt));
+                            f.name_off  = __ldg(cur.offs + nt);
                             f.name_len  = __ldg(cur.lens + nt);
                             lfields[nf++] = f;
                         }
@@ -3436,7 +3430,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                             FieldRec f{};
                             f.type_id   = fntid;
                             f.name_hash = __ldg(cur.vals + fnnt);
-                            f.name_off  = name_off_in(env, cur.src, __ldg(cur.offs + fnnt));
+                            f.name_off  = __ldg(cur.offs + fnnt);
                             f.name_len  = __ldg(cur.lens + fnnt);
                             lfields[nf++] = f;
                         }
@@ -3490,7 +3484,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                             f.type_id   = ftid;
                             f.offset    = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0;
                             f.name_hash = __ldg(cur.vals + name_tok);
-                            f.name_off  = name_off_in(env, cur.src, __ldg(cur.offs + name_tok));
+                            f.name_off  = __ldg(cur.offs + name_tok);
                             f.name_len  = __ldg(cur.lens + name_tok);
                             lfields[nf++] = f;
                         }
@@ -3520,7 +3514,7 @@ static __device__ __noinline__ uint32_t parse_struct_or_union(TokCursor& cur, Tu
                 f.offset = dfa; f.pad = (dff & SF_PACKED) ? 1 : 0; // stash per-field align/packed until layout!
                 if (name_tok != UINT32_MAX) {
                     f.name_hash = cur.ts->d_val[name_tok];
-                    f.name_off  = name_off_in(env, cur.src, cur.ts->d_off[name_tok]);
+                    f.name_off  = cur.ts->d_off[name_tok];
                     f.name_len  = cur.ts->d_len[name_tok];
                 } else if (!is_bf && (env.types[ftid].kind == TY_STRUCT || env.types[ftid].kind == TY_UNION)) {
                     f.is_anon = 1;
@@ -4059,7 +4053,7 @@ static __device__ __noinline__ uint32_t parse_declarator(
                         pr.type_id = ptid;
                         if (pntok != UINT32_MAX) {
                             pr.name_hash = __ldg(cur.vals + pntok);
-                            pr.name_off  = name_off_in(env, cur.src, __ldg(cur.offs + pntok));
+                            pr.name_off  = __ldg(cur.offs + pntok);
                             pr.name_len  = __ldg(cur.lens + pntok);
                         }
                         lp[np++] = pr;
@@ -4144,7 +4138,7 @@ __device__ __noinline__ static void tu_init_error(TuEnv& env, const TokCursor& c
         if (env.init_error_len != 0u) return;
         env.init_error_len = len;
     } else if (atomicCAS(&env.init_error_len, 0u, len) != 0u) return;
-    env.init_error_off = cur.tok_off() | (cur.ts->d_src == env.pch_src ? 0x40000000u : 0u);
+    env.init_error_off = cur.tok_off();
 }
 
 struct GlobalInitVal {

@@ -29,7 +29,7 @@ The daemon merges commands for one file each that wait at the same moment, see `
 
 ## Things to know before changing it
 
-- **Tables grow.** Every table on the GPU has a fixed size at first. A full one never drops anything: the batch, or only the function, is compiled again with a larger one. `TuTable` in `gpu_types.hpp` lists them.
+- **Tables grow.** Every table on the GPU has a fixed size at first, for each file estimated from what it declares (`k_count_declared`). A full one never drops anything: the batch, or only the function, is compiled again with a larger one. `TuTable` in `gpu_types.hpp` lists them.
 - **Nothing fails silently.** What HIPcc can't compile has to become an error, never wrong code. That includes options: build systems try them out to learn what a compiler can do.
 - **Cores don't share caches.** While a kernel runs, a core that reads what another one has just written needs a fence on both sides. See `tu_sync_new()`.
 - **Scratch memory isn't zero.** Set every field before using it. `HIP_CC_POISON=1` fills new memory with garbage, so a missing one shows up. One of the runs of `scripts/regress.sh` does that.

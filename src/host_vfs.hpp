@@ -29,13 +29,6 @@
 
 namespace fs = std::filesystem;
 
-struct MultiPchPlan {
-    std::vector<int32_t> anchor_fids;
-    std::vector<std::vector<int32_t>> anchor_groups;
-    std::vector<int32_t> synth_fids;
-    std::vector<int8_t>  tu_pch_id;
-};
-
 // ============================================================
 // Lightweight Reusable Host Thread Pool (zero per-level spawn overhead!)
 // ============================================================
@@ -149,7 +142,6 @@ struct RawByteVec {
 struct VfsIncReq {
     bool is_quoted;
     bool is_next;
-    bool leading;
     std::string rel;
     bool maybe = false; // the name is only mentioned, by __has_include or a macro: load it if it exists
 };
@@ -283,7 +275,7 @@ struct PersistentVfsSlab {
 // Files that only exist in the VFS: shared headers, and what comes in front of a file.
 #define VIRTUAL_FILE_PREFIX "/__hip_cc_"
 
-// 100%-sound mtime+size+ino+dir-validated VRAM VFS + Pass0 + Multi-PCH Snapshot for --daemon!
+// 100%-sound mtime+size+ino+dir-validated VRAM VFS + Pass0 Snapshot for --daemon!
 struct VfsTrackedFile {
     std::string path;
     dev_t  st_dev = 0;
@@ -308,9 +300,6 @@ struct DaemonVfsSnapshot {
     GpuVfs cached_vfs{};
     std::vector<int32_t> cached_tu_fids;
     std::vector<uint64_t> cached_tu_weights;
-    MultiPchPlan cached_pch_plan;
-    uint64_t pch_sig_lo = 0;
-    uint64_t pch_sig_hi = 0;
 
     void invalidate() {
         valid = false;
@@ -319,10 +308,7 @@ struct DaemonVfsSnapshot {
         tracked_dirs.clear();
         cached_tu_fids.clear();
         cached_tu_weights.clear();
-        cached_pch_plan = {};
         memset(&cached_vfs, 0, sizeof(cached_vfs));
-        pch_sig_lo = 0;
-        pch_sig_hi = 0;
     }
 
     bool validate_disk_unchanged() const {
@@ -363,12 +349,6 @@ struct VfsUnit {
     std::vector<std::string> inc_dirs; // after the -I directories that all share
     std::vector<std::string> defines;  // -D and -U options, sorted: those that not all files have
     std::vector<std::string> force_includes; // after the -include files that all share
-    bool precompiled = true;           // may use the headers that are compiled once for many files
-    std::string names() const {        // of these macros
-        std::string r;
-        for (const auto& d : defines) r += Predefines::option_name(d) + '\n';
-        return r;
-    }
     static std::string source(const std::string& option) {
         Predefines one;
         one.apply(option);
@@ -395,7 +375,6 @@ struct HostVfsBuilder {
     struct Unnamed { int32_t target, from; VfsIncReq rq; };
     std::vector<Unnamed> unnamed; // headers whose includer has no name yet
     std::vector<std::string> option_errors; // of -D, -U and -include
-    std::string              predefs_sig;   // the predefines without the time
     std::string predefs;
     std::string cached_cwd;
 
@@ -415,7 +394,6 @@ struct HostVfsBuilder {
     uint32_t cur_data_off = 0;
 
     std::vector<std::vector<int32_t>> file_direct_incs;
-    std::vector<std::vector<int32_t>> file_leading_incs;
     std::unordered_map<std::string, int32_t> path_to_id;
     std::unordered_set<std::string> missing_paths;
     std::unordered_map<std::string, int32_t> angle_inc_cache;
@@ -536,49 +514,10 @@ struct HostVfsBuilder {
         return r;
     }
 
-    // Collects the `#` of every include at the start of a file, up to the first other
-    // directive or code. `#define pr_fmt` is let through: Linux files put it before their
-    // includes, and it only changes the text of log messages.
-    static void find_leading_includes(const char* p, const char* end, std::vector<const char*>& out) {
-        while (true) {
-            while (p < end && (*p == ' ' || *p == '\t' || *p == '\r' || *p == '\n')) p++;
-            if (p >= end) return;
-            if (*p == '/' && p + 1 < end && p[1] == '*') {
-                p += 2;
-                while (p + 1 < end && !(p[0] == '*' && p[1] == '/')) p++;
-                p += 2;
-                continue;
-            }
-            if (*p == '/' && p + 1 < end && p[1] == '/') {
-                while (p < end && *p != '\n') p++;
-                continue;
-            }
-            if (*p != '#') return;
-            const char* hash = p++;
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            const char* w = p;
-            while (p < end && ((*p >= 'a' && *p <= 'z') || *p == '_')) p++;
-            const size_t wn = (size_t)(p - w);
-            while (p < end && (*p == ' ' || *p == '\t')) p++;
-            const bool is_include = (wn == 7 && memcmp(w, "include", 7) == 0) || (wn == 12 && memcmp(w, "include_next", 12) == 0);
-            const bool is_pr_fmt  = wn == 6 && memcmp(w, "define", 6) == 0 && p + 6 < end && memcmp(p, "pr_fmt", 6) == 0 && (p[6] == '(' || p[6] == ' ' || p[6] == '\t');
-            if (is_include) {
-                if (p >= end || (*p != '"' && *p != '<')) return; // the name comes from a macro
-                const char close = (*p == '"') ? '"' : '>';
-                for (p++; p < end && *p != close && *p != '\n'; p++) {}
-                if (p >= end || *p != close) return;
-                p++;
-                out.push_back(hash);
-            } else if (is_pr_fmt) {
-                while (p < end && *p != '\n') p += (*p == '\\' && p + 1 < end) ? 2 : 1;
-            } else return;
-        }
-    }
-
     // Finds the names in `__has_include(<x>)` and `#define NAME <x.h>`, so that they are loaded.
     static void find_mentioned_headers(const char* p, const char* le, bool is_define, std::vector<VfsIncReq>& reqs) {
         auto add = [&](const char* ns, const char* ne, bool quoted, bool next) {
-            if (ne > ns) reqs.push_back({quoted, next, false, std::string(ns, (size_t)(ne - ns)), true});
+            if (ne > ns) reqs.push_back({quoted, next, std::string(ns, (size_t)(ne - ns)), true});
         };
         if (is_define) {
             while (le > p && (src_is_blank(le[-1]) || le[-1] == '\n')) le--;
@@ -612,10 +551,6 @@ struct HostVfsBuilder {
         if (rd >= 3 && memcmp(buf, "\xEF\xBB\xBF", 3) == 0) memset(buf, ' ', 3); // byte order mark
         char* const base = buf;
         char* const end = buf + rd;
-        // `#`s of the includes that nothing but comments and other includes precede.
-        std::vector<const char*> lead;
-        find_leading_includes(base, end, lead);
-        size_t next_lead = 0;
 
         auto handle_hash = [&](const char* hp) {
             const char* b = hp;
@@ -657,9 +592,7 @@ struct HostVfsBuilder {
             const char* ns = p;
             const char* ne = (const char*)memchr(p, close_ch, (size_t)(le - p));
             if (!ne || ne == ns) return;
-            bool is_lead = next_lead < lead.size() && lead[next_lead] == hp;
-            if (is_lead) next_lead++;
-            reqs.push_back({open_ch == '"', is_next, is_lead, std::string(ns, (size_t)(ne - ns))});
+            reqs.push_back({open_ch == '"', is_next, std::string(ns, (size_t)(ne - ns))});
         };
 
         // Line splices next to a space are handled on the GPU, the others when they split a token.
@@ -1078,7 +1011,6 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
-        file_leading_incs.emplace_back();
         path_to_id[rf.np] = id;
         bfs.push(id);
         return id;
@@ -1164,7 +1096,6 @@ struct HostVfsBuilder {
         payloads.push_back(std::move(pl));
 
         file_direct_incs.emplace_back();
-        file_leading_incs.emplace_back();
         path_to_id[vpath] = id;
         return id;
     }
@@ -1398,27 +1329,19 @@ struct HostVfsBuilder {
         for (size_t i = 0; i < L; i++) {
             int32_t fid = level[i];
             const auto& rq_vec = get_file_incs(fid);
-            std::vector<int32_t> resolved_all, resolved_pre;
+            std::vector<int32_t> resolved_all;
             resolved_all.reserve(rq_vec.size());
-            resolved_pre.reserve(rq_vec.size());
-            bool lead_ok = true;
             for (size_t r = 0; r < rq_vec.size(); r++) {
                 int64_t ref = req_ref[i][r];
                 int32_t target = (ref <= -2) ? job_fid[(size_t)(-2 - ref)] : (int32_t)ref;
-                if (target < 0 && rq_vec[r].leading) lead_ok = false; // the sequence ends at a missing file
                 if (target >= 0) set_display_name(target, fid, rq_vec[r]);
                 if (ref <= -2) for (int32_t other : job_more[(size_t)(-2 - ref)]) {
                     set_display_name(other, fid, rq_vec[r]);
                     if (!rq_vec[r].maybe) resolved_all.push_back(other);
-                    lead_ok = false; // which one it is differs
                 }
-                if (target >= 0 && !rq_vec[r].maybe) {
-                    resolved_all.push_back(target);
-                    if (rq_vec[r].leading && lead_ok) resolved_pre.push_back(target);
-                }
+                if (target >= 0 && !rq_vec[r].maybe) resolved_all.push_back(target);
             }
             file_direct_incs[fid] = std::move(resolved_all);
-            file_leading_incs[fid] = std::move(resolved_pre);
         }
     }
 
@@ -1477,148 +1400,6 @@ struct HostVfsBuilder {
             if (probe(p)) return p;
         }
         return "";
-    }
-
-    // Chooses which headers to compile once and share. A header may depend on everything
-    // included before it (types, macros such as GCC's GTY()), so only an identical leading
-    // sequence of includes is shared, never a header on its own.
-    void plan_multi_pch(
-        const std::vector<int32_t>& tu_fids,
-        const std::vector<int32_t>& force_fids,
-        uint32_t max_pchs,
-        MultiPchPlan& plan)
-    {
-        plan.anchor_fids.clear();
-        plan.anchor_groups.clear();
-        plan.synth_fids.clear();
-        plan.tu_pch_id.assign(tu_fids.size(), -1);
-        if (max_pchs == 0 || tu_fids.size() < 16 || files.empty()) return;
-
-        const uint32_t nf = (uint32_t)files.size();
-        const uint32_t nt = (uint32_t)tu_fids.size();
-
-        // Prefix tree over the include sequences: a node is one sequence.
-        struct Node {
-            int32_t               hdr;
-            uint32_t              parent;
-            uint64_t              bytes;    // size of all files the sequence pulls in
-            std::vector<uint64_t> closure;  // those files, one bit each
-            std::vector<uint32_t> tus;      // files that start with the sequence
-            std::unordered_map<int32_t, uint32_t> kids;
-        };
-        std::vector<Node> nodes(1);
-        std::vector<int32_t> stk;
-        auto add_closure = [&](Node& n, const std::vector<int32_t>& roots, bool count) {
-            stk = roots;
-            while (!stk.empty()) {
-                int32_t u = stk.back(); stk.pop_back();
-                if (u < 0 || (uint32_t)u >= nf) continue;
-                uint64_t& w = n.closure[(uint32_t)u >> 6];
-                const uint64_t bit = 1ULL << ((uint32_t)u & 63u);
-                if (w & bit) continue;
-                w |= bit;
-                if (count) n.bytes += files[u].data_len;
-                for (int32_t v : file_direct_incs[u]) stk.push_back(v);
-            }
-        };
-        nodes[0].hdr = -1; nodes[0].parent = 0; nodes[0].bytes = 0;
-        nodes[0].closure.assign((nf + 63u) / 64u, 0);
-        add_closure(nodes[0], force_fids, false); // -include files come first and are shared separately
-        // Units share a header only with those that define the same macros, because it can ask whether there is one.
-        std::map<std::string, uint32_t> starts;
-
-        for (uint32_t t = 0; t < nt; t++) {
-            uint32_t cur = 0;
-            if (tu_fids[t] < 0 || (!units.empty() && !units[t].precompiled)) continue;
-            if (!units.empty()) {
-                const auto [it, is_new] = starts.emplace(units[t].names(), (uint32_t)nodes.size());
-                if (is_new) { nodes.push_back(nodes[0]); nodes.back().kids.clear(); }
-                cur = it->second;
-            }
-            for (int32_t h : file_leading_incs[tu_fids[t]]) {
-                // The file still includes the header itself, so its include guard has to skip it.
-                if (files[h].guard_hash == 0) break;
-                auto it = nodes[cur].kids.find(h);
-                if (it != nodes[cur].kids.end()) cur = it->second;
-                else {
-                    const uint32_t id = (uint32_t)nodes.size();
-                    nodes.emplace_back();
-                    Node& n = nodes.back();
-                    n.hdr = h; n.parent = cur; n.bytes = nodes[cur].bytes; n.closure = nodes[cur].closure;
-                    add_closure(n, {h}, true);
-                    nodes[cur].kids.emplace(h, id);
-                    cur = id;
-                }
-                nodes[cur].tus.push_back(t);
-            }
-        }
-
-        const uint64_t min_bytes = force_fids.empty() ? 24576ULL : 65536ULL;
-        const uint64_t max_bytes = 10ULL * 1024 * 1024;
-        const uint64_t min_gain  = (nt >= 256) ? (2ULL * 1024 * 1024) : (1ULL * 1024 * 1024);
-        std::vector<uint64_t> tu_saved(nt, 0);
-
-        for (uint32_t k = 0; k < max_pchs; k++) {
-            uint32_t best = 0;
-            uint64_t best_gain = 0;
-            for (uint32_t i = 1; i < (uint32_t)nodes.size(); i++) {
-                const Node& n = nodes[i];
-                if (n.hdr < 0 || n.tus.size() < 3 || n.bytes < min_bytes || n.bytes > max_bytes) continue;
-                uint64_t gain = 0;
-                for (uint32_t t : n.tus) if (n.bytes > tu_saved[t]) gain += n.bytes - tu_saved[t];
-                if (gain > best_gain) { best_gain = gain; best = i; }
-            }
-            if (best == 0 || best_gain < min_gain) break;
-
-            std::vector<int32_t> seq;
-            for (uint32_t i = best; nodes[i].hdr >= 0; i = nodes[i].parent) seq.push_back(nodes[i].hdr);
-            std::reverse(seq.begin(), seq.end());
-
-            const int8_t pid = (int8_t)plan.anchor_fids.size();
-            uint32_t cnt = 0;
-            for (uint32_t t : nodes[best].tus) {
-                if (nodes[best].bytes <= tu_saved[t]) continue;
-                tu_saved[t] = nodes[best].bytes;
-                plan.tu_pch_id[t] = pid;
-                cnt++;
-            }
-            std::string vsrc, names;
-            std::map<std::string, std::string> values; // what the units give their macros, if they agree
-            for (uint32_t t = 0; t < nt && !units.empty(); t++) {
-                if (plan.tu_pch_id[t] != pid) continue;
-                for (const auto& d : units[t].defines) {
-                    const std::string name = Predefines::option_name(d);
-                    const auto it = values.emplace(name, d).first;
-                    if (it->second != d) it->second = name + "=" + UNIT_MARK_VALUE;
-                }
-            }
-            for (const auto& v : values) vsrc += VfsUnit::source(v.second);
-            for (int32_t h : seq) {
-                std::string path(paths_buf.c_str() + files[h].path_off, files[h].path_len);
-                vsrc += "#include \"" + path + "\"\n";
-                if (!names.empty()) names += " + ";
-                names += path.substr(path.rfind('/') + 1);
-            }
-            plan.anchor_fids.push_back(seq[0]);
-            plan.anchor_groups.push_back(std::move(seq));
-            plan.synth_fids.push_back(add_virtual_file(VIRTUAL_FILE_PREFIX "pch_" + std::to_string((int)pid) + ".c", vsrc));
-            if (own_hi > own_lo) { // the directories of its units, if these are the same for all
-                uint32_t from = 0, len = VFS_OWN_DIRS_UNKNOWN;
-                bool first = true;
-                for (uint32_t t = 0; t < nt; t++) {
-                    if (plan.tu_pch_id[t] != pid) continue;
-                    const VfsFileEntry& u = files[(size_t)tu_fids[t]];
-                    if (first) { from = u.guard_off; len = u.guard_len; first = false; }
-                    else if (u.guard_off != from || u.guard_len != len) len = VFS_OWN_DIRS_UNKNOWN;
-                }
-                files.back().guard_off = from;
-                files.back().guard_len = len;
-            }
-            if (getenv("HIP_CC_TRACE")) {
-                fprintf(stderr, "[TRACE-PCH] PCH %2d: [%s] (%.0fKB -> +%.1fMB, %u TUs)\n",
-                        (int)pid, names.c_str(), nodes[best].bytes / 1024.0, best_gain / 1048576.0, cnt);
-            }
-        }
     }
 
     static bool scan_dir_headers_posix(const std::string& root, std::vector<std::string>& found, size_t limit) {
@@ -1727,8 +1508,6 @@ struct HostVfsBuilder {
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
         uint32_t compile_flags = 0,
-        MultiPchPlan* out_pch_plan = nullptr,
-        uint32_t max_pchs = 0,
         DaemonVfsCache* dcache = nullptr)
     {
         daemon_cache = dcache;
@@ -1777,8 +1556,6 @@ struct HostVfsBuilder {
             if (!err.empty()) option_errors.push_back(err);
         }
         predefs = pre.source();
-        pre.undef("__TIME__");
-        predefs_sig = pre.source();
 
         paths_buf.reserve(tu_paths.size() >= 256 ? (1024 * 1024) : (128 * 1024));
         files.reserve(tu_paths.size() + 512);
@@ -1860,15 +1637,10 @@ struct HostVfsBuilder {
             macros_in_forced = own_macros_in_forced(forced);
             if (!macros_in_forced.empty()) return tu_file_ids; // these units can't be merged
         }
-        for (size_t i = 0; i < units.size(); i++) if (c_files[i] >= 0) { // the unit's file starts with what the C file starts with
-            auto &leading = file_leading_incs[(size_t)tu_file_ids[i]], &direct = file_direct_incs[(size_t)tu_file_ids[i]];
-            leading = direct = own_forced[i];
-            for (int32_t f : file_leading_incs[(size_t)c_files[i]]) leading.push_back(f);
+        for (size_t i = 0; i < units.size(); i++) if (c_files[i] >= 0) {
+            auto& direct = file_direct_incs[(size_t)tu_file_ids[i]];
+            direct = own_forced[i];
             direct.push_back(c_files[i]);
-        }
-
-        if (out_pch_plan && max_pchs > 0) {
-            plan_multi_pch(tu_file_ids, built_force_fids, max_pchs, *out_pch_plan);
         }
 
         // Build open-addressing hash table
@@ -1996,13 +1768,10 @@ struct HostVfsBuilder {
         GpuVfs& out_vfs,
         const std::vector<std::string>& force_includes = {},
         bool nostdinc = false,
-        uint32_t compile_flags = 0,
-        MultiPchPlan* out_pch_plan = nullptr,
-        uint32_t max_pchs = 0)
+        uint32_t compile_flags = 0)
     {
         auto fids = build_host(tu_paths, user_inc_dirs, builtin_inc_dir, cli_defines,
-                               force_includes, nostdinc, compile_flags,
-                               out_pch_plan, max_pchs, nullptr);
+                               force_includes, nostdinc, compile_flags, nullptr);
         if (fids.empty() && !tu_paths.empty()) exit(1);
         upload_to_gpu(out_vfs, nullptr);
         return fids;
@@ -2052,19 +1821,13 @@ struct HostVfsBuilder {
         }, 32);
     }
 
-    // Collect 100%-sound tracked file/dir metadata AND compute 128-bit PCH content+mtime signature!
-    bool collect_tracking_and_pch_sig(
-        const std::string& env_key,
-        const MultiPchPlan& plan,
+    // Collect 100%-sound tracked file/dir metadata!
+    bool collect_tracking(
         std::vector<VfsTrackedFile>& out_files,
-        std::vector<VfsTrackedDir>& out_dirs,
-        uint64_t& out_pch_sig_lo,
-        uint64_t& out_pch_sig_hi)
+        std::vector<VfsTrackedDir>& out_dirs)
     {
         out_files.clear();
         out_dirs.clear();
-        out_pch_sig_lo = 0;
-        out_pch_sig_hi = 0;
 
         std::unordered_set<std::string> dir_set;
         dir_set.reserve(inc_dirs.size() + 256);
@@ -2077,7 +1840,7 @@ struct HostVfsBuilder {
         out_files.reserve(nf);
         for (size_t i = 0; i < nf; i++) {
             const auto& pl = payloads[i];
-            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file (e.g. /__hip_cc_pch_0.c)
+            if (!pl.virt_bytes.empty()) continue; // synthetic virtual file 
             if (!pl.cached) return false;         // only snapshot when backed by DaemonCachedFile stats
             VfsTrackedFile tf;
             tf.path.assign(paths_buf.data() + files[i].path_off, files[i].path_len);
@@ -2098,87 +1861,6 @@ struct HostVfsBuilder {
         std::sort(out_dirs.begin(), out_dirs.end(), [](const VfsTrackedDir& a, const VfsTrackedDir& b) {
             return a.path < b.path;
         });
-
-        // Compute 128-bit PCH signature over (env_key, inc_dirs stats, and each PCH's transitive header closure!)
-        uint64_t h1 = 14695981039346656037ULL;
-        uint64_t h2 = 0x9e3779b97f4a7c15ULL;
-        auto mix_bytes = [&](const void* p, size_t n) {
-            const uint8_t* b = (const uint8_t*)p;
-            for (size_t i = 0; i < n; i++) {
-                h1 ^= b[i]; h1 *= 1099511628211ULL;
-                h2 = (h2 ^ ((uint64_t)b[i] + 0x9e3779b97f4a7c15ULL + (h2 << 6) + (h2 >> 2))) * 0xbf58476d1ce4e5b9ULL;
-            }
-        };
-        auto mix_u64 = [&](uint64_t v) { mix_bytes(&v, sizeof(v)); };
-        auto mix_str = [&](const std::string& s) { mix_u64((uint64_t)s.size()); mix_bytes(s.data(), s.size()); };
-
-        mix_str(env_key);
-        mix_str(predefs_sig);
-        // Include inc_dirs directory mtimes so adding a shadowing header invalidates PCH too!
-        mix_u64((uint64_t)inc_dirs.size());
-        for (const auto& d : inc_dirs) {
-            DirStatInfo dsi = get_dir_stat(d);
-            mix_str(d);
-            mix_u64(dsi.exists ? 1ULL : 0ULL);
-            mix_u64((uint64_t)dsi.mtime_sec);
-            mix_u64((uint64_t)dsi.mtime_nsec);
-        }
-
-        const uint32_t K = (uint32_t)plan.anchor_fids.size();
-        mix_u64(K);
-        std::vector<uint8_t> vis(nf, 0);
-        std::vector<int32_t> stk;
-        std::vector<int32_t> closure;
-        for (uint32_t k = 0; k < K; k++) {
-            std::fill(vis.begin(), vis.end(), 0);
-            stk.clear();
-            closure.clear();
-            for (int32_t ff : built_force_fids) stk.push_back(ff);
-            if (k < plan.anchor_groups.size() && !plan.anchor_groups[k].empty()) {
-                mix_u64((uint64_t)plan.anchor_groups[k].size());
-                for (int32_t af : plan.anchor_groups[k]) {
-                    stk.push_back(af);
-                    std::string ap(paths_buf.data() + files[af].path_off, files[af].path_len);
-                    mix_str(ap);
-                }
-            } else {
-                stk.push_back(plan.anchor_fids[k]);
-                std::string ap(paths_buf.data() + files[plan.anchor_fids[k]].path_off, files[plan.anchor_fids[k]].path_len);
-                mix_str(ap);
-            }
-            while (!stk.empty()) {
-                int32_t u = stk.back(); stk.pop_back();
-                if (u < 0 || (size_t)u >= nf || vis[u]) continue;
-                vis[u] = 1;
-                closure.push_back(u);
-                for (int32_t v : file_direct_incs[u]) {
-                    if (v >= 0 && (size_t)v < nf && !vis[v]) stk.push_back(v);
-                }
-            }
-            // Sort closure by path for 100% determinism across different .c file subsets!
-            std::sort(closure.begin(), closure.end(), [&](int32_t a, int32_t b) {
-                std::string_view sa(paths_buf.data() + files[a].path_off, files[a].path_len);
-                std::string_view sb(paths_buf.data() + files[b].path_off, files[b].path_len);
-                return sa < sb;
-            });
-            mix_u64((uint64_t)closure.size());
-            for (int32_t fid : closure) {
-                std::string fp(paths_buf.data() + files[fid].path_off, files[fid].path_len);
-                mix_str(fp);
-                if (payloads[fid].cached) {
-                    const auto& cf = *payloads[fid].cached;
-                    mix_u64((uint64_t)cf.st_dev);
-                    mix_u64((uint64_t)cf.st_ino);
-                    mix_u64((uint64_t)cf.st_size);
-                    mix_u64((uint64_t)cf.mtime_sec);
-                    mix_u64((uint64_t)cf.mtime_nsec);
-                } else {
-                    mix_u64(files[fid].data_len);
-                }
-            }
-        }
-        out_pch_sig_lo = h1;
-        out_pch_sig_hi = h2;
         return true;
     }
 };

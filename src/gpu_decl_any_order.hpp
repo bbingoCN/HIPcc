@@ -46,7 +46,7 @@ struct AoRun {
     const uint32_t* file_chunks; // [n_files + 1]: the first chunk of each file
     TuEnv* envs;
     AoItem* info; AoName* names; int32_t* heads; uint32_t* bloom; AoCounts* counts; AoPacks* packs;
-    FuncJob* jobs; uint32_t max_jobs; uint32_t* num_jobs;
+    FuncJob* jobs; uint32_t* num_jobs;
     DeferredFuncDecl* funcs; uint32_t* num_funcs; uint32_t max_funcs;
     DeferredStructDef* structs; uint32_t* num_structs; uint32_t max_structs;
     DeferredGlobalInit* inits; uint32_t* num_inits; uint32_t max_inits;
@@ -271,7 +271,7 @@ __global__ __launch_bounds__(32) void k_ao_offsets(AoRun r) {
             at.syms += n.syms; at.types += n.types; at.jobs += n.jobs;
         }
         env.num_syms = at.syms; env.num_types = at.types; // past the end, the batch is compiled again with larger tables
-        if (at.jobs > r.max_jobs) { env.overflow |= 1u << TBL_JOBS; at.jobs = r.max_jobs; }
+        if (at.jobs > env.max_jobs) { env.overflow |= 1u << TBL_JOBS; at.jobs = env.max_jobs; }
         r.num_jobs[g] = at.jobs;
         env.any_order       = 1u;
         env.single_threaded = 0u;
@@ -527,7 +527,7 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
                 const uint16_t all = (uint16_t)(info->flags >> 8); // what any of its declarations says
                 const bool has_body = sub == 2u && it.aux1 > it.end_pos, gnu_inline = (q & SF_EXTERN) && (q & SF_INLINE), local = (q & SF_STATIC) || gnu_inline;
                 if (d >= r.max_funcs || name_sid >= env.max_syms) { if (d < r.max_funcs) r.funcs[d] = {tu, 0u, 0u, 0u, 0u, UINT32_MAX, 0, 1, 0}; good = true; s.name_len = 0u; // the batch is compiled again. Until then, the place of the function has something harmless
-                    if (has_body && info->job < r.max_jobs) { FuncJob j{}; j.tu_id = tu; j.sym_id = env.max_syms - 1u; j.func_flags = 1u; r.jobs[(size_t)tu * r.max_jobs + info->job] = j; } }
+                    if (has_body && info->job < env.max_jobs) { FuncJob j{}; j.tu_id = tu; j.sym_id = env.max_syms - 1u; j.func_flags = 1u; r.jobs[env.job_base + info->job] = j; } }
                 else {
                     s.type_id = UINT32_MAX; s.kind = SYM_FUNC; s.declared_static = all & SF_STATIC ? 1 : 0;
                     s.linkage = has_body ? (all & SF_STATIC || gnu_inline ? LINK_STATIC : LINK_GLOBAL) : all & SF_STATIC ? LINK_STATIC : LINK_EXTERN;
@@ -538,9 +538,9 @@ __global__ __launch_bounds__(32) void k_ao_round(AoRun r, uint32_t round) {
                         const uint32_t len = it.aux1 - it.end_pos + 1u;
                         const bool is_inline = local && (q & SF_INLINE) && !(q & SF_USED);
                         if (!(q & SF_WEAK) && len == 2u && __ldg(ts.d_kind + it.end_pos) == TK_LBRACE && __ldg(ts.d_kind + it.aux1) == TK_RBRACE) s.is_inline_asm = 3;
-                        if (info->job < r.max_jobs) {
+                        if (info->job < env.max_jobs) {
                             slot = info->job;
-                            FuncJob& j = r.jobs[(size_t)tu * r.max_jobs + slot];
+                            FuncJob& j = r.jobs[env.job_base + slot];
                             j.tu_id = tu; j.sym_id = name_sid; j.type_id = 0;
                             j.body_start = it.end_pos; j.body_end = it.aux1; j.tok_len = len;
                             j.code_off = 0; j.code_len = 0; j.reloc_off = 0; j.reloc_count = 0; j.text_sec_off = 0; j.error_code = 0;

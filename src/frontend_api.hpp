@@ -31,9 +31,6 @@ struct FrontendReport {
 FrontendReport gpu_frontend_report(const GpuVfs& vfs);
 // "file:line" of an offset in the text that the last gpu_run_frontend() made, for file `tu` of the batch.
 std::string gpu_frontend_location(const GpuVfs& vfs, uint32_t tu, uint32_t src_off);
-// Of the last gpu_run_frontend_pchs(); bit k is set if shared header k can't be used.
-uint32_t gpu_frontend_bad_pchs();
-
 // Three batches can keep their text and tokens at the same time: the next runs use the buffers of number 0, 1 or 2.
 void gpu_frontend_use_slot(int slot);
 
@@ -41,7 +38,6 @@ struct FrontendOptions {
     bool unsigned_char = false;
     bool assembler = false; // the files are assembly, where a line that starts with # may be a comment
     bool short_wchar = false;
-    bool units = false;     // the files are units, see VfsUnit
 };
 void gpu_frontend_set_options(const FrontendOptions& o);
 
@@ -49,9 +45,6 @@ void gpu_frontend_set_options(const FrontendOptions& o);
 // `no_markers`. With `macros` it returns the definitions at the end of each file instead (-dM).
 void gpu_run_preprocess_only(const GpuVfs& vfs, TuDesc* d_tus, uint32_t num_tus, TokenStreamSoA& ts,
                              bool no_markers, bool macros, std::vector<std::string>& out);
-
-// A bit for each file of the batch whose text has UNIT_MARK in it: it has to be compiled on its own.
-std::vector<uint32_t> gpu_find_unit_marks(const TokenStreamSoA& ts, const TuDesc* d_tus, uint32_t num_tus);
 
 // The files each file of the last batch includes, as ids, itself first (for -MD).
 std::vector<std::vector<int32_t>> gpu_frontend_included_files(uint32_t num_tus);

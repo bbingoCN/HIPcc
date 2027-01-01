@@ -14,7 +14,6 @@ static constexpr uint32_t MAX_FUNC_IR = 4u * 1024u * 1024u;
 template <bool ENABLE_ASM, bool KERNEL_MODEL>
 __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
     TokenStreamSoA ts,
-    TokenStreamSoA pch_ts,
     TuEnv* __restrict__ d_envs,
     FuncJob* __restrict__ d_jobs,
     const uint32_t* __restrict__ d_sorted_job_idx,
@@ -64,17 +63,30 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         *reinterpret_cast<FuncCompilerT<X64IrRec, ENABLE_ASM, KERNEL_MODEL>*>(s_fc_raw[w_in_blk]);
     FuncProf& local_prof = my_sc->prof_buf;
 
+    // How much room a function needs is only known afterwards, and the estimate is ten times too much for most. So a worker takes
+    // pieces of the arena that are large enough for several, and puts them there one after the other.
+    constexpr uint32_t PIECE = 8192u;
+    uint32_t room_at = 0u, room_left = 0u;
+    auto take_room = [&](uint32_t n, uint32_t& off) {
+        if (n > room_left) {
+            const uint32_t size = n > PIECE ? n : PIECE, at = atomicAdd(d_ir_bump, size);
+            if (at + size > ir_arena_cap) return false;
+            room_at = at; room_left = size;
+        }
+        off = room_at;
+        return true;
+    };
+    auto keep_room = [&](uint32_t used) { room_at += used; room_left -= used; };
+
     // Everything but what belongs to one function
     auto start = [&](uint32_t jid, uint32_t tok_s, uint32_t tok_e, uint32_t ir_off, uint32_t ir_cap, bool may_fork) {
         my_sc->dscr.field_sp = 0;
         my_sc->dscr.param_sp = 0;
         my_sc->if_jmp_sp     = 0;
         const FuncJob& fj = d_jobs[jid];
-        const bool in_pch = ((fj.func_flags & 256u) != 0) && (pch_ts.d_src != nullptr);
         fc = {};
-        fc.cur = {in_pch ? &pch_ts : &ts, tok_s, tok_e, &my_sc->dscr};
+        fc.cur = {&ts, tok_s, tok_e, &my_sc->dscr};
         fc.wave_ts = &ts;
-        fc.pch_ts  = pch_ts.d_src ? &pch_ts : nullptr;
         fc.env = &d_envs[fj.tu_id];
         fc.a   = {d_ir_arena + ir_off, 0, ir_cap, 0, false};
         fc.sc  = my_sc;
@@ -113,8 +125,8 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         // Grows with the tables if the code does not fit. Without its tasks, a function needs less.
         uint32_t est_ir = ((may_fork ? fj.tok_len * 3u / 2u : fj.tok_len * 6u) + 1536u) * table_mul;
         if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
-        uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
-        if (ir_off + est_ir > ir_arena_cap) {
+        uint32_t ir_off = 0u;
+        if (!take_room(est_ir, ir_off)) {
             fj.error_code = -99;
             d_meta[jid] = {0, 0, 0, 0};
             return;
@@ -123,6 +135,7 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         fc.compile_function();
 
         uint32_t actual_ir = (fc.a.pos <= est_ir) ? fc.a.pos : est_ir;
+        keep_room(actual_ir);
         d_meta[jid] = {ir_off, actual_ir, 0, 0};
         fj.error_code = fc.a.overflow ? -98 : fc.err_code;
         if (tu_was_too_deep(*fc.env, true)) fj.error_code = ERR_NESTING;
@@ -147,11 +160,12 @@ __global__ __launch_bounds__(64, 10) void k_parse_to_ir(
         const uint32_t tokens = t.tok_e - t.tok_s;
         uint32_t est_ir = (tokens * 3u + 256u) * table_mul;
         if (est_ir > MAX_FUNC_IR) est_ir = MAX_FUNC_IR;
-        const uint32_t ir_off = atomicAdd(d_ir_bump, est_ir);
-        if (ir_off + est_ir > ir_arena_cap) { t.code.status = FORK_FAILED; return; }
+        uint32_t ir_off = 0u;
+        if (!take_room(est_ir, ir_off)) { t.code.status = FORK_FAILED; return; }
         t.code.ir_off = ir_off;
         start(jid, t.tok_s, t.tok_e, ir_off, est_ir, true);
         fc.compile_task(no);
+        keep_room(fc.a.pos <= est_ir ? fc.a.pos : est_ir);
         if (d_trace) { t.began = (uint32_t)(t0 >> 10); t.ended = (uint32_t)(clock64() >> 10); note_time(t0, fj, t.tok_s, tokens, fc.a.pos); }
     };
 
